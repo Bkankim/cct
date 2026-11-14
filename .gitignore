@@ -8,6 +8,8 @@ tokens.env.tmp.*
 tokens.env.lock/
 .claude/tokens.env.lock/
 *.env
+.env.*
+!.env.example
 .credentials.json
 *.key
 *.pem
