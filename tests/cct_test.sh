@@ -629,10 +629,14 @@ test_cct(){
   export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   # shellcheck disable=SC2031
   export CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
+  # shellcheck disable=SC2031
+  export DISABLE_TELEMETRY=1   # 구버전 cct 가 export 하던 잔재 시뮬레이션
   cap="$(cct pick 2>&1 >/dev/null)"
   # 7번째 필드(NONESSENTIAL)=<unset> 는 마이그레이션 회귀 검증: 부모 셸이 구버전 잔재로
   # NONESSENTIAL=1 을 export(L512)했어도 기본 라벨 실행은 자식으로 상속시키지 않고 unset 한다.
-  chk_has "labeled run disables web-only feature calls" "web=[1,1,1,1,1,1,<unset>]" "$cap"
+  # 2번째 필드(DISABLE_TELEMETRY)=<unset>: Claude Code 기능 플래그 평가를 끄므로 export 하지 않고,
+  # 부모 셸의 구버전 잔재도 상속시키지 않는다.
+  chk_has "labeled run disables web-only feature calls" "web=[1,<unset>,1,1,1,1,<unset>]" "$cap"
   cap="$(CCT_DISABLE_WEB_FEATURES=0 cct pick 2>&1 >/dev/null)"
   chk_has "CCT_DISABLE_WEB_FEATURES=0 opt-out" "web=[<unset>,<unset>,<unset>,<unset>,<unset>,<unset>,<unset>]" "$cap"
   chk "opt-out preserves parent web disables" "1,1,1" \
@@ -776,13 +780,14 @@ test_sticky(){
 
   echo "-- Site A: 구버전 잔재 NONESSENTIAL 은 in-shell sticky 라벨 실행에서 unset + NEW export"
   export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1   # 구버전 cct 가 sticky 로 상속시킨 잔재 시뮬레이션
+  export DISABLE_TELEMETRY=1   # 구버전 cct 가 export 하던 잔재 시뮬레이션
   cct good >/dev/null 2>&1   # 명령치환 아닌 현재 셸 실행 → _cct_apply_env 가 harness 셸을 변경
   chk "Site A: 라벨 실행이 NONESSENTIAL 잔재를 harness 셸에서 해제" "" "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}"
   # shellcheck disable=SC2031
-  chk "Site A: 라벨 실행이 NEW 4종을 harness 셸에 남김" "1,1,1,1" \
+  chk "Site A: 라벨 실행이 DISABLE_TELEMETRY 잔재를 지우고 NEW 3종을 harness 셸에 남김" "<unset>,1,1,1" \
     "${DISABLE_TELEMETRY:-<unset>},${DISABLE_ERROR_REPORTING:-<unset>},${DISABLE_BUG_COMMAND:-<unset>},${DISABLE_FEEDBACK_COMMAND:-<unset>}"
   chk_has "Site A: 자식 claude 는 NONESSENTIAL 상속 없이(7번째 <unset>) NEW 관측" \
-    "web=[1,1,1,1,1,1,<unset>]" "$(claude 2>&1)"
+    "web=[1,<unset>,1,1,1,1,<unset>]" "$(claude 2>&1)"
 
   echo "-- 새 셸(source)도 활성 프로필 자동 로드"
   cap="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" CCT_ACTIVE_FILE="$sb/active" bash -c ". '$REPO/cct.sh'; claude" 2>&1)"
@@ -2831,6 +2836,8 @@ test_final4_runtime_security(){
           # 이렇게 해야 회전(Site B)의 unset 만이 이 값을 지울 수 있어 Site B 커버리지가 성립한다.
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
           export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+          DISABLE_TELEMETRY=1
+          export DISABLE_TELEMETRY
           cct add alpha <<< "$new_token" > "$root/captured" 2>&1
           add_rc=$?
           following=yes
@@ -2844,7 +2851,7 @@ test_final4_runtime_security(){
             token_exported=no
           fi
           if /usr/bin/env | /usr/bin/grep -q "^CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1$" &&
-             /usr/bin/env | /usr/bin/grep -q "^DISABLE_TELEMETRY=1$" &&
+             ! /usr/bin/env | /usr/bin/grep -q "^DISABLE_TELEMETRY=" &&
              /usr/bin/env | /usr/bin/grep -q "^DISABLE_ERROR_REPORTING=1$" &&
              /usr/bin/env | /usr/bin/grep -q "^DISABLE_BUG_COMMAND=1$" &&
              /usr/bin/env | /usr/bin/grep -q "^DISABLE_FEEDBACK_COMMAND=1$" &&

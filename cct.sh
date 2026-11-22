@@ -873,16 +873,16 @@ _cct_add() {
       /usr/bin/env | /usr/bin/grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' || return 1
     else
       # 상속된 NONESSENTIAL 을 지워 자식 claude 자동업데이트 차단 누수를 막고(존재하면 안 됨),
+      # 구버전이 export 한 DISABLE_TELEMETRY 도 지운다(Claude Code 기능 플래그 평가를 끄므로, 존재하면 안 됨).
       # 부재는 opt-out 분기와 같은 ${VAR+x} 가드로 검증한다.
-      unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-      export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
-      case "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC+x}" in
+      unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY
+      export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
+      case "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC+x}${DISABLE_TELEMETRY+x}" in
         "") ;;
         *) return 1 ;;
       esac
       /usr/bin/env | /usr/bin/grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' &&
         /usr/bin/env | /usr/bin/grep -q '^CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1$' &&
-        /usr/bin/env | /usr/bin/grep -q '^DISABLE_TELEMETRY=1$' &&
         /usr/bin/env | /usr/bin/grep -q '^DISABLE_ERROR_REPORTING=1$' &&
         /usr/bin/env | /usr/bin/grep -q '^DISABLE_BUG_COMMAND=1$' &&
         /usr/bin/env | /usr/bin/grep -q '^DISABLE_FEEDBACK_COMMAND=1$' &&
@@ -1335,8 +1335,9 @@ _cct_apply_env() {  # $1=token $2=label — 현재 셸에 토큰(+웹기능 차�
   else
     # 구버전 cct 가 sticky 로 상속시킨 NONESSENTIAL 을 unset. 안 지우면 자식 claude 로
     # 새어 자동업데이트가 계속 꺼진다. (DISABLE_AUTOUPDATER 는 사용자 탈출구라 건드리지 않음)
-    unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
+    # DISABLE_TELEMETRY 도 같은 이유로 지운다: Claude Code 가 이 값으로 기능 플래그 평가·원격 세션 인수를 끈다.
+    unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY
+    export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
   fi
 }
 
@@ -2023,8 +2024,8 @@ _cct_launch_label() {
       # 상속된 NONESSENTIAL 을 unset(자식 자동업데이트 차단 누수 방지)하고 NEW+ADVISOR/REFRESH 를
       # export 한 뒤 기존과 동일하게 claude 를 호출한다. 셸/디스크는 그대로(서브셸 국한).
       (
-        unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-        export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
+        unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY
+        export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
         CCT_LABEL="$label" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" "${command_args[@]}" "$@"
       )
     fi

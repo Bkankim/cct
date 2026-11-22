@@ -81,13 +81,14 @@ cct personal                  # personal 계정으로 전환
 | `CCT_DEFAULT_LABEL` | `main` | 활성 라벨이 없을 때 쓰는 라벨 |
 | `CCT_SKIP_PERMS` | `1` | claude를 `--dangerously-skip-permissions`로 실행 |
 | `CCT_CLAUDE_FLAGS` | 없음 | claude에 추가로 넘길 플래그 (공백 구분) |
-| `CCT_DISABLE_WEB_FEATURES` | `1` | Advisor·텔레메트리·에러 리포팅 등 비필수 웹 호출 차단. 자동업데이트는 유지 |
+| `CCT_DISABLE_WEB_FEATURES` | `1` | Advisor·에러 리포팅 등 비필수 웹 호출 차단. 자동업데이트와 기능 플래그 평가는 유지 |
 | `CCT_FIX_ONBOARDING` | `1` | env 토큰으로 실행할 때 로그인 마법사가 뜨지 않도록 Claude 설정의 `hasCompletedOnboarding`을 보정. 파일이 없거나 symlink·깨진 JSON이면 건드리지 않고 mode를 유지 |
 | `CCT_GJC_WARN` | `1` | gjc(가재코드)에 저장된 anthropic 자격증명이 env 토큰보다 우선할 때 경고만 출력 (삭제하지 않음) |
 
 - 이미 열린 터미널은 다른 터미널의 전환을 자동으로 따라가지 않는다. 그 셸에서 `cct refresh`를 실행한다.
 - 계정을 적용·해제할 때 `CLAUDE_CODE_OAUTH_TOKEN`과 함께 `ANTHROPIC_OAUTH_TOKEN`도 같은 값으로 export·해제해, env를 상속하는 다른 도구(gjc, aside 등)도 활성 계정을 따라간다.
-- 웹 호출 차단에 쓰는 `DISABLE_TELEMETRY` 등은 범용 변수명이다. 같은 변수를 직접 쓰고 있었다면 `cct off`, 활성 계정의 `cct rm`, 활성 라벨이 없을 때의 `cct refresh`, opt-out이 그 셸에서 해제하고, `cct <라벨>`은 `1`로 덮어쓴다. 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
+- 웹 호출 차단에 쓰는 `DISABLE_ERROR_REPORTING` 등은 범용 변수명이다. 같은 변수를 직접 쓰고 있었다면 `cct off`, 활성 계정의 `cct rm`, 활성 라벨이 없을 때의 `cct refresh`, opt-out이 그 셸에서 해제하고, `cct <라벨>`은 `1`로 덮어쓴다.<br>
+  `DISABLE_TELEMETRY`는 export하지 않고 `cct <라벨>`이 그 셸에서 해제한다. Claude Code가 이 값을 "기능 플래그 평가 끔"으로 읽어 캐시된 플래그 대신 기본값을 쓰고, 원격에서 시작한 세션을 이 기기에서 이어받지 못하게 되기 때문이다(2026-11-23, Claude Code 2.1.330). 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
 - env 상속 대신 명령값 시크릿을 받는 도구에는 설치기가 함께 놓는 `~/.claude/cct-token.sh`(mode `700`)를 쓴다. 활성 계정의 setup-token을 stdout으로만 출력하고, 활성 계정·토큰이 없으면 출력 없이 비제로 종료한다. 예: aside `models.json`의 `"apiKey": "!<홈경로>/.claude/cct-token.sh"`는 호출 시점의 활성 계정을 따라간다.
 
 ## 대시보드 (선택)

@@ -81,13 +81,14 @@ Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z
 | `CCT_DEFAULT_LABEL` | `main` | Label used when nothing is active |
 | `CCT_SKIP_PERMS` | `1` | Launch claude with `--dangerously-skip-permissions` |
 | `CCT_CLAUDE_FLAGS` | none | Extra claude flags (space-separated) |
-| `CCT_DISABLE_WEB_FEATURES` | `1` | Block nonessential web calls (Advisor, telemetry, error reporting); auto-update keeps working |
+| `CCT_DISABLE_WEB_FEATURES` | `1` | Block nonessential web calls (Advisor, error reporting); auto-update and feature-flag evaluation keep working |
 | `CCT_FIX_ONBOARDING` | `1` | Fix `hasCompletedOnboarding` in the Claude config so an env-token launch skips the login wizard. Missing, symlinked, or malformed configs are left alone and the file mode is preserved |
 | `CCT_GJC_WARN` | `1` | Warn (never delete) when gjc's stored anthropic credentials would override the env token |
 
 - An already-open terminal does not follow a switch made elsewhere; run `cct refresh` in that shell.
 - When applying or clearing an account, cct exports and unsets `ANTHROPIC_OAUTH_TOKEN` alongside `CLAUDE_CODE_OAUTH_TOKEN`, so env-inheriting tools (gjc, aside, ...) follow the active account.
-- The web-blocking flags (`DISABLE_TELEMETRY` and friends) are generic names. If you set them yourself, `cct off`, `cct rm` of the active account, `cct refresh` with no active label, and the opt-out clear them in that shell, and `cct <label>` overwrites them with `1`. To turn auto-update off, set `DISABLE_AUTOUPDATER=1` yourself; cct never reads or writes it.
+- The web-blocking flags (`DISABLE_ERROR_REPORTING` and friends) are generic names. If you set them yourself, `cct off`, `cct rm` of the active account, `cct refresh` with no active label, and the opt-out clear them in that shell, and `cct <label>` overwrites them with `1`.<br>
+  `DISABLE_TELEMETRY` is not exported, and `cct <label>` clears it in that shell. Claude Code reads it as "feature-flag evaluation is off": it uses default flag values instead of the cached ones, and a session started remotely cannot be taken on this machine (2026-11-23, Claude Code 2.1.330). To turn auto-update off, set `DISABLE_AUTOUPDATER=1` yourself; cct never reads or writes it.
 - For tools that take command-valued secrets instead of inheriting env, the installer ships `~/.claude/cct-token.sh` (mode `700`). It prints the active account's setup-token to stdout only, and exits non-zero with no output when there is no active account or token. Example: aside's `models.json` with `"apiKey": "!<home>/.claude/cct-token.sh"` follows the active account at call time.
 
 ## Dashboard (optional)

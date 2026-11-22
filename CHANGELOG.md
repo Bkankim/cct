@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased - keep Claude Code feature flags
+
+- **Labeled runs no longer set `DISABLE_TELEMETRY`** - Claude Code reads this variable as
+  "feature-flag evaluation is off": flags fall back to defaults instead of the cached values,
+  and a session started remotely cannot be taken on this machine. The default web-feature
+  block now exports only `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, `DISABLE_ERROR_REPORTING`,
+  `DISABLE_BUG_COMMAND`, `DISABLE_FEEDBACK_COMMAND`, and
+  `CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH`. All three default paths (`_cct_apply_env`,
+  sticky rotation, `CCT_STICKY=0` launch) also unset an inherited `DISABLE_TELEMETRY`, the same
+  migration as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, so a value left by an older cct in a
+  long-lived shell does not reach the child `claude`. Telemetry-on runs with a `setup-token`
+  token were checked to exit 0 without 401s. Set `DISABLE_TELEMETRY=1` per command if you still
+  want it off; note that a labeled launch clears it in that shell.
+
 ## Unreleased - bento dashboard
 
 - Dashboard: redesigned as a bento grid (6 / 4 / 2 columns). A hero row adds tiles for
