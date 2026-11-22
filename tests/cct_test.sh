@@ -808,13 +808,15 @@ test_sticky(){
   chk "refresh 사용법 오류 rc=2" "2" "$(cct refresh extra >/dev/null 2>&1; echo $?)"
 
   echo "-- cct off 로 해제 (파일 삭제 + 현재 셸 env 해제)"
+  # 라벨 실행은 DISABLE_TELEMETRY 를 export 하지 않으므로, off 가 지우는지 보려면 직접 심는다.
+  export DISABLE_TELEMETRY=stale
   cct off >/dev/null 2>&1
   chk "active 파일 제거" "no" "$([ -e "$sb/active" ] && echo yes || echo no)"
   chk "현재 셸 토큰 해제" "" "${CLAUDE_CODE_OAUTH_TOKEN:-}"
   chk "현재 셸 ANTHROPIC 미러 해제" "" "${ANTHROPIC_OAUTH_TOKEN:-}"
-  # off 는 NEW 4종 비필수 웹 차단 플래그도 해제한다(앞선 cct 실행이 1 로 export 해 둔 상태).
+  # off 는 비필수 웹 차단 플래그(앞선 cct 실행이 export 한 3종)와 위에서 심은 DISABLE_TELEMETRY 를 해제한다.
   # shellcheck disable=SC2031
-  chk "off: DISABLE_TELEMETRY 해제" "" "${DISABLE_TELEMETRY:-}"
+  chk "off: DISABLE_TELEMETRY 해제" "" "${DISABLE_TELEMETRY+set}"
   # shellcheck disable=SC2031
   chk "off: DISABLE_ERROR_REPORTING 해제" "" "${DISABLE_ERROR_REPORTING:-}"
   # shellcheck disable=SC2031

@@ -88,7 +88,8 @@ cct personal                  # personal 계정으로 전환
 - 이미 열린 터미널은 다른 터미널의 전환을 자동으로 따라가지 않는다. 그 셸에서 `cct refresh`를 실행한다.
 - 계정을 적용·해제할 때 `CLAUDE_CODE_OAUTH_TOKEN`과 함께 `ANTHROPIC_OAUTH_TOKEN`도 같은 값으로 export·해제해, env를 상속하는 다른 도구(gjc, aside 등)도 활성 계정을 따라간다.
 - 웹 호출 차단에 쓰는 `DISABLE_ERROR_REPORTING` 등은 범용 변수명이다. 같은 변수를 직접 쓰고 있었다면 `cct off`, 활성 계정의 `cct rm`, 활성 라벨이 없을 때의 `cct refresh`, opt-out이 그 셸에서 해제하고, `cct <라벨>`은 `1`로 덮어쓴다.<br>
-  `DISABLE_TELEMETRY`는 export하지 않고 `cct <라벨>`이 그 셸에서 해제한다. Claude Code가 이 값을 "기능 플래그 평가 끔"으로 읽어 캐시된 플래그 대신 기본값을 쓰고, 원격에서 시작한 세션을 이 기기에서 이어받지 못하게 되기 때문이다(2026-11-23, Claude Code 2.1.330). 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
+  `DISABLE_TELEMETRY`는 export하지 않는다. 활성 계정을 현재 셸에 적용하는 경로(셸 시작, `cct <라벨>`, `cct use`, `cct refresh`, 활성 라벨의 `cct add`)는 이 값을 지우고, `CCT_STICKY=0`은 자식 claude에서만 뺀다.<br>
+  Claude Code 2.1.330은 이 값을 "기능 플래그 평가 끔"으로 읽어 플래그를 기본값으로 쓰고, 원격에서 시작한 세션 인수를 막는다. 한 번만 끄려면 `DISABLE_TELEMETRY=1 claude ...`처럼 claude 앞에 붙인다(2026-11-23). 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
 - env 상속 대신 명령값 시크릿을 받는 도구에는 설치기가 함께 놓는 `~/.claude/cct-token.sh`(mode `700`)를 쓴다. 활성 계정의 setup-token을 stdout으로만 출력하고, 활성 계정·토큰이 없으면 출력 없이 비제로 종료한다. 예: aside `models.json`의 `"apiKey": "!<홈경로>/.claude/cct-token.sh"`는 호출 시점의 활성 계정을 따라간다.
 
 ## 대시보드 (선택)

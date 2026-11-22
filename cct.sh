@@ -25,7 +25,7 @@
 # 환경변수 노브:
 #   CCT_SKIP_PERMS=0     → --dangerously-skip-permissions 끄기 (기본 1=켜짐)
 #   CCT_CLAUDE_FLAGS     → claude 에 추가로 넘길 플래그(공백 구분)
-#   CCT_DISABLE_WEB_FEATURES=0 → 라벨 실행에서도 Advisor/텔레메트리 등 비필수 웹 호출 허용 (기본 1=차단, 자동업데이트는 유지)
+#   CCT_DISABLE_WEB_FEATURES=0 → 라벨 실행에서도 Advisor/에러 리포팅 등 비필수 웹 호출 허용 (기본 1=차단, 자동업데이트는 유지)
 #   CCT_DEFAULT_LABEL=main → 라벨 없는 'cct' 가 쓸 기본 setup-token 라벨 (기본 main)
 #   CCT_STICKY=0         → sticky 끄기 (기존 inline 주입, 셸/디스크 미변경)
 #   CCT_ACTIVE_FILE      → 활성 프로필 저장 경로 (기본 tokens.env 옆 cct-active)

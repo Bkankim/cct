@@ -2,17 +2,25 @@
 
 ## Unreleased - keep Claude Code feature flags
 
-- **Labeled runs no longer set `DISABLE_TELEMETRY`** - Claude Code reads this variable as
-  "feature-flag evaluation is off": flags fall back to defaults instead of the cached values,
-  and a session started remotely cannot be taken on this machine. The default web-feature
+- **Labeled runs no longer set `DISABLE_TELEMETRY`** - Claude Code 2.1.330 treats this variable
+  (like `DO_NOT_TRACK`) as "feature-flag evaluation is off". Flags then fall back to defaults
+  unless `CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` is set, and taking a session started
+  remotely fails with "cannot be received while feature-flag evaluation is off". Removing the
+  variable lifts that one blocker; whether flags are refreshed and remote takeover works with a
+  `setup-token` token is not verified yet. The default web-feature
   block now exports only `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, `DISABLE_ERROR_REPORTING`,
   `DISABLE_BUG_COMMAND`, `DISABLE_FEEDBACK_COMMAND`, and
   `CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH`. All three default paths (`_cct_apply_env`,
   sticky rotation, `CCT_STICKY=0` launch) also unset an inherited `DISABLE_TELEMETRY`, the same
   migration as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, so a value left by an older cct in a
-  long-lived shell does not reach the child `claude`. Telemetry-on runs with a `setup-token`
-  token were checked to exit 0 without 401s. Set `DISABLE_TELEMETRY=1` per command if you still
-  want it off; note that a labeled launch clears it in that shell.
+  long-lived shell does not reach the child `claude`. Every path that applies the active account
+  to the current shell clears it: shell start-up, `cct <label>`, `cct use`, `cct refresh`, and
+  `cct add` of the active label; `CCT_STICKY=0` removes it from the child only. Three short
+  `claude -p` runs with a `setup-token` token and telemetry on exited 0, and their debug logs
+  showed no 401 (only the bootstrap 403 for a token without the profile scope, which also
+  appears with telemetry off). To keep telemetry off for one run, put it on `claude` itself
+  (`DISABLE_TELEMETRY=1 claude ...`); in bash, a prefix on `cct` itself
+  (`DISABLE_TELEMETRY=... cct <label>`) can leak the parent shell's value to the child.
 
 ## Unreleased - bento dashboard
 
