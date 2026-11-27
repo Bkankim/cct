@@ -2190,7 +2190,7 @@ EOF
 # 지갑 변경(add·rm·rename) 뒤 폴백 상태를 맞춘다. 상태 디렉터리가 없으면 아무것도 안 한다.
 #   store  : 그 라벨의 막힘을 지운다(새 토큰).
 #   remove : order·blocked 에서 지운다. 그 라벨을 쓰는 런은 다음 헬퍼 호출의 사다리로 대체된다.
-#   rename : order(위치·제외 유지)·blocked·런 파일의 label/force/issued 를 바꾼다.
+#   rename : order(위치·제외 유지)·blocked·런 파일의 label/force/issued/force_from/prev_issued/start_label 을 바꾼다(history 는 기록이라 그대로).
 _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
   local op="$1" old="$2" new="${3-}" d f name k rc=0
   d="$(_cct_fb_dir)"
@@ -2217,7 +2217,7 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
         _cct_fb_valid_run "$name" || continue
         f="$d/runs/$name"
         [ -f "$f" ] && [ ! -L "$f" ] || continue
-        for k in label force issued; do
+        for k in label force issued force_from prev_issued start_label; do
           [ "$(_cct_fb_run_get "$f" "$k")" != "$old" ] || _cct_fb_run_set "$f" "$k=$new"
         done
       done

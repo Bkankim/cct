@@ -3509,6 +3509,7 @@ fb_wallet_tests(){
   printf '%s\n' beta -alpha gamma > "$d/order"
   printf 'alpha\t0\tauth\t1000\tx\nbeta\t0\tauth\t1000\ty\n' > "$d/blocked"
   fb_set "$rf" force alpha; fb_set "$rf" issued alpha
+  fb_set "$rf" force_from alpha; fb_set "$rf" prev_issued alpha
   fbw(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"; }
   fbw 'cct rename alpha omega' >/dev/null 2>&1
   chk "rename: order 위치·제외 유지" "$(printf 'beta\n-omega\ngamma')" "$(cat "$d/order")"
@@ -3516,6 +3517,9 @@ fb_wallet_tests(){
   chk "rename: 런 label" "omega" "$(fb_get "$rf" label)"
   chk "rename: 런 force" "omega" "$(fb_get "$rf" force)"
   chk "rename: 런 issued" "omega" "$(fb_get "$rf" issued)"
+  chk "rename: 런 force_from" "omega" "$(fb_get "$rf" force_from)"
+  chk "rename: 런 prev_issued" "omega" "$(fb_get "$rf" prev_issued)"
+  chk "rename: 런 start_label" "omega" "$(fb_get "$rf" start_label)"
   fbw 'cct rm beta --force' >/dev/null 2>&1
   chk "rm: order 에서 지움" "$(printf -- '-omega\ngamma')" "$(cat "$d/order")"
   chk "rm: blocked 에서 지움" "omega" "$(cut -f1 "$d/blocked")"
