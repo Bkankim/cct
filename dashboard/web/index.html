@@ -31,6 +31,7 @@
         </select>
       </label>
       <button class="btn" id="btn-refresh" title="cct usage --all - 등록된 모든 계정을 실프로브">전체 갱신</button>
+      <button class="btn" id="btn-fallback" type="button" title="cct fallback - 429 때 넘어갈 계정 순서 (프로브 0회)">폴백 설정</button>
       <details class="menu" id="menu-settings">
         <summary class="btn icon" title="설정" aria-label="설정" role="button">&#8943;</summary>
         <div class="pop">
@@ -144,6 +145,34 @@
 <div class="app" id="detail" hidden></div>
 <div class="tip" id="dt-tip" hidden></div>
 <div class="toast" id="toast"></div>
+
+<!-- 폴백 설정 (cct fallback order·unblock) - 순서는 429 를 받은 세션이 그때 읽는다. 켜진 세션은 바로 옮기지 않는다. -->
+<dialog class="dlg" id="dlg-fallback" aria-labelledby="fb-title" closedby="any">
+  <h1 id="fb-title">폴백 순서</h1>
+  <p class="hint">cct 로 켠 세션이 429(사용량 초과)를 받으면 위에서부터 막히지 않은 다음 계정으로 넘어갑니다. 바꾼 순서는 켜진 세션에 바로 적용되지 않고, 그 세션이 다음에 429 를 받을 때 쓰입니다.</p>
+  <ol class="fb-list" id="fb-list"><li class="hint">불러오는 중…</li></ol>
+  <p class="visually-hidden" id="fb-status" role="status"></p>
+  <p class="hint write-hint">쓰기 모드에서 저장·막힘 해제를 할 수 있습니다 (⋯ → 쓰기 모드).</p>
+  <div class="dlg-act">
+    <button class="btn ghost" id="fb-reset" type="button" data-needs-write>이름순으로 되돌리기</button>
+    <span class="grow"></span>
+    <button class="btn" id="fb-close" type="button" autofocus>닫기</button>
+    <button class="btn accent" id="fb-save" type="button" data-needs-write>저장</button>
+  </div>
+</dialog>
+
+<!-- 강제 전환 (cct fallback switch) - 활성 계정으로 고른 세션을 옮긴다. 캐시가 깨진다. -->
+<dialog class="dlg" id="dlg-switch" aria-labelledby="sw-title" closedby="any">
+  <h1 id="sw-title">강제 전환</h1>
+  <p class="warnline">고른 세션의 캐시가 깨집니다. 다음 요청 한 번은 지금 계정으로 갑니다.</p>
+  <ul class="fb-list" id="sw-list"><li class="hint">불러오는 중…</li></ul>
+  <div class="dlg-act">
+    <button class="btn" id="sw-cancel" type="button" autofocus>취소</button>
+    <span class="grow"></span>
+    <button class="btn" id="sw-all" type="button" data-needs-write>모두 전환</button>
+    <button class="btn accent" id="sw-picked" type="button" data-needs-write>선택 전환</button>
+  </div>
+</dialog>
 <script src="app.js"></script>
 </body>
 </html>

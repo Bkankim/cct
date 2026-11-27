@@ -58,3 +58,57 @@ def test_card_unprobed_when_no_windows(tmp_path):
     html = render_cards(tmp_path, [account("fresh", {"5h": None, "7d": None})])["fresh"]
     assert '<span class="badge">미확인</span>' in html
     assert "아직 프로브하지 않았습니다" in html
+
+
+def render_fallback(tmp_path: Path, data: dict) -> dict:
+    p = tmp_path / "fallback.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "fallback"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+FB = {
+    "now": 1789400000,
+    "order": [
+        {"label": "main", "included": True, "blocked": None},
+        {"label": "alt5", "included": True,
+         "blocked": {"until": 1789405400, "reason": "rate_limit", "since": 1789399400}},
+        {"label": "alt2", "included": False, "blocked": None},
+    ],
+    "runs": [
+        {"run": "a1b2c3d4e5f60718", "session": "5e55a0a1", "label": "main", "start_label": "main",
+         "force": None, "project": "web-<app>", "last_active": 1789399880, "history": []},
+    ],
+}
+
+
+def test_active_card_has_force_switch_instead_of_copy(tmp_path):
+    a = account("main", {"5h": None, "7d": None})
+    a["active"] = True
+    html = render_cards(tmp_path, [a])["main"]
+    assert 'data-act="fb-force"' in html and "강제 전환" in html
+    assert "data-needs-write" in html            # 쓰기 모드가 아니면 비활성
+    assert "cct main 복사</button>" not in html   # 복사는 ⋯ 메뉴의 명령 복사로
+    assert "명령 복사" in html
+
+
+def test_fallback_panel_rows(tmp_path):
+    out = render_fallback(tmp_path, FB)
+    rows = out["list"]
+    assert rows.index('data-l="main"') < rows.index('data-l="alt5"') < rows.index('data-l="alt2"')
+    assert rows.count("checked") == 2              # main·alt5 포함, alt2 제외
+    assert "막힘" in rows and 'data-fb="unblock"' in rows
+    assert 'aria-label="main 위로"' in rows and 'aria-label="alt2 아래로"' in rows
+    read = out["listRead"]
+    unblock = read[read.index('data-fb="unblock"'):].split(">", 1)[0]
+    assert "disabled" in unblock                   # 읽기 모드: 막힘 해제 비활성
+    assert out["canSave"] == [False, False, True]  # 포함 0개·읽기 모드면 저장 꺼짐
+
+
+def test_switch_dialog_sessions(tmp_path):
+    html = render_fallback(tmp_path, FB)["sessions"]
+    assert 'value="a1b2c3d4e5f60718"' in html
+    assert "web-&lt;app&gt;" in html and "web-<app>" not in html
+    assert "main" in html

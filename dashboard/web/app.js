@@ -437,7 +437,7 @@ function accountCard(a, dups, rec){
   var dis = a.token ? '' : ' disabled';
   var act = '<div class="ac-act">'
     + (a.isActive
-        ? '<button class="btn sm" data-act="copy" data-l="'+esc(a.label)+'">cct '+esc(a.label)+' 복사</button>'
+        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 옮깁니다 (쓰기 모드)">강제 전환</button>'
         : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+dis+'>이 계정으로 전환</button>')
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">갱신</button>'
     + '</div>';
@@ -822,7 +822,104 @@ function render(skipCards){
   if(!skipCards) renderCards();
   renderProviders(); renderTimeline(); renderDoctor(); renderLog();
   if(DET_LABEL) renderDetail();
+  syncWrite();
   motion();
+}
+
+// ── 폴백 설정·강제 전환 (cct fallback, 프로브 0회) ────────────────────
+// 쓰기가 필요한 버튼은 data-needs-write 로 표시하고 쓰기 모드가 아니면 비활성으로 둔다(보이기는 한다).
+var FB = null;   // 마지막 /api/fallback
+function syncWrite(){
+  var on = writeOn();
+  each(document, '[data-needs-write]', function(b){ b.disabled = !on; });
+  if(el('dlg-fallback').open) fbSyncSave();
+  if(el('dlg-switch').open) swSync();
+}
+function fbCanSave(included, write){ return !!write && included > 0; }
+function fbUntil(b){ return b.until === 0 ? '무기한' : '해제 '+clock(b.until*1000, true); }
+function fallbackList(data, write){
+  var order = (data && data.order) || [];
+  if(!order.length) return '<li class="hint">등록된 계정이 없습니다.</li>';
+  var dis = write ? '' : ' disabled';
+  return order.map(function(o){
+    var l = esc(o.label);
+    var blocked = o.blocked
+      ? '<span class="badge bad" title="'+esc(o.blocked.reason)+'">막힘 · '+esc(fbUntil(o.blocked))+'</span>'
+        + '<button class="btn sm ghost" type="button" data-fb="unblock" data-l="'+l+'" data-needs-write'+dis+'>막힘 해제</button>'
+      : '';
+    return '<li class="fb-row" data-l="'+l+'">'
+      + '<label class="fb-inc"><input type="checkbox"'+(o.included ? ' checked' : '')+' aria-label="'+l+' 포함"><span class="mono">'+l+'</span></label>'
+      + blocked
+      + '<span class="fb-mv"><button class="btn sm icon" type="button" data-fb="up" aria-label="'+l+' 위로">&#8593;</button>'
+      + '<button class="btn sm icon" type="button" data-fb="down" aria-label="'+l+' 아래로">&#8595;</button></span>'
+      + '</li>';
+  }).join('');
+}
+function switchList(data, write){
+  var runs = (data && data.runs) || [];
+  if(!runs.length) return '<li class="hint">cct 로 켠 실행 중 세션이 없습니다.</li>';
+  return runs.map(function(r){
+    var id = esc(r.run);
+    var pending = r.force ? ' <span class="badge acc">전환 대기 '+esc(r.force)+'</span>' : '';
+    return '<li class="fb-row"><label class="fb-inc"><input type="checkbox" value="'+id+'"'+(write ? '' : ' disabled')+'>'
+      + '<span class="mono">'+esc(r.label || '-')+'</span>'
+      + '<span>'+esc(r.project || '-')+'</span>'
+      + '<span class="hint">'+esc(r.session || id.slice(0, 8))+' · '+esc(ago((r.last_active || 0)*1000))+'</span></label>'+pending+'</li>';
+  }).join('');
+}
+function fbIncluded(){ return el('fb-list').querySelectorAll('input[type=checkbox]:checked').length; }
+function fbSyncSave(){ el('fb-save').disabled = !fbCanSave(fbIncluded(), writeOn()); }
+function fbRender(data){
+  FB = data;
+  el('fb-list').innerHTML = fallbackList(data, writeOn());
+  fbSyncSave();
+}
+function fbLoad(){
+  return api('/api/fallback').then(fbRender).catch(function(e){
+    el('fb-list').innerHTML = '<li class="hint">불러오지 못함: '+esc(e.message)+'</li>';
+  });
+}
+// 순서 바꾸기는 노드를 새로 만들지 않고 옮긴다(포커스 유지). 바뀐 결과는 role=status 로 한 번 알린다.
+function fbMove(li, dir){
+  var list = li.parentNode;
+  var rows = Array.prototype.slice.call(list.children);
+  var i = rows.indexOf(li), j = i + dir;
+  if(j < 0 || j >= rows.length) return;
+  rows.splice(i, 1); rows.splice(j, 0, li);
+  var move = Object.hasOwn(Element.prototype, 'moveBefore')
+    ? function(n){ list.moveBefore(n, null); } : function(n){ list.append(n); };
+  rows.forEach(move);
+  el('fb-status').textContent = li.getAttribute('data-l')+' 을(를) '+(j+1)+'번째로 옮김';
+}
+function swSelected(){
+  return Array.prototype.map.call(el('sw-list').querySelectorAll('input[type=checkbox]:checked'), function(c){ return c.value; });
+}
+function swSync(){
+  var on = writeOn(), runs = (FB && FB.runs) || [];
+  el('sw-picked').disabled = !on || !swSelected().length;
+  el('sw-all').disabled = !on || !runs.length;
+}
+var SW_LABEL = '';
+function openSwitch(label){
+  SW_LABEL = label;
+  el('sw-title').textContent = '강제 전환 → '+label;
+  el('sw-list').innerHTML = '<li class="hint">불러오는 중…</li>';
+  el('dlg-switch').showModal();
+  swSync();
+  api('/api/fallback').then(function(data){
+    FB = data;
+    el('sw-list').innerHTML = switchList(data, writeOn());
+    swSync();
+  }).catch(function(e){ el('sw-list').innerHTML = '<li class="hint">불러오지 못함: '+esc(e.message)+'</li>'; });
+}
+function swSend(btn, body){
+  if(!writeOn()) return;
+  btn.disabled = true;
+  api('/api/fallback/switch', body).then(function(r){
+    var res = r.result || {}, n = (res.marked || []).length, sk = (res.skipped || []).length;
+    toast(n+'개 세션 → '+SW_LABEL+' 표시'+(sk ? ' · '+sk+'개는 실행 중이 아니라 건너뜀' : '')+' · 둘째 요청부터 적용', !r.ok);
+    el('dlg-switch').close();
+  }).catch(function(e){ toast('강제 전환 실패: '+e.message, true); swSync(); });
 }
 function renderHero(){ renderActiveBar(); renderRec(); renderKpiAlerts(); renderKpiReset(); renderKpiDiag(); }
 
@@ -892,6 +989,7 @@ document.addEventListener('click', function(e){
     return act(b, '연결 해제', function(){ return api('/api/providers/logout', {provider: pid3}); });
   }
   if(a==='copy'){ copy('cct '+l); return; }
+  if(a==='fb-force'){ if(writeOn()) openSwitch(l); return; }
   if(a==='usage') return act(b, l+' 갱신', function(){ return api('/api/refresh', {label:l}); }).then(loadHist);
   if(a==='check') return act(b, l+' 점검', function(){ return api('/api/check', {label:l}); });
   if(a==='use'){
@@ -951,6 +1049,7 @@ el('sel-auto').addEventListener('change', function(){
 });
 el('chk-write').addEventListener('change', function(){
   document.body.classList.toggle('write', this.checked);
+  syncWrite();
   try { sessionStorage.setItem('cct-write', this.checked ? '1':'0'); } catch(_){}
   toast(this.checked ? '쓰기 모드 켬 - 토큰 값은 화면·로그에 표시되지 않음' : '쓰기 모드 끔 (읽기 전용)');
 });
@@ -1259,14 +1358,64 @@ el('cards').addEventListener('click', function(e){
 window.addEventListener('hashchange', detRoute);
 window.addEventListener('resize', function(){ if(DET && DET_LABEL) detChart(); });
 
+// 폴백 설정 창
+el('btn-fallback').addEventListener('click', function(){
+  el('dlg-fallback').showModal();
+  fbLoad();
+});
+el('fb-close').addEventListener('click', function(){ el('dlg-fallback').close(); });
+el('fb-list').addEventListener('change', fbSyncSave);
+el('fb-list').addEventListener('click', function(e){
+  var b = e.target.closest ? e.target.closest('button[data-fb]') : null; if(!b) return;
+  var li = b.closest('li'), what = b.getAttribute('data-fb');
+  if(what === 'up') return fbMove(li, -1);
+  if(what === 'down') return fbMove(li, 1);
+  if(what === 'unblock' && writeOn()){
+    b.disabled = true;
+    api('/api/fallback/unblock', {label: b.getAttribute('data-l')})
+      .then(function(r){ fbRender(r.fallback); toast(b.getAttribute('data-l')+' 막힘 해제'); })
+      .catch(function(e){ b.disabled = false; toast('막힘 해제 실패: '+e.message, true); });
+  }
+});
+el('fb-save').addEventListener('click', function(){
+  var labels = Array.prototype.map.call(el('fb-list').querySelectorAll('li.fb-row'), function(li){
+    var c = li.querySelector('input[type=checkbox]'); return c && c.checked ? li.getAttribute('data-l') : null;
+  }).filter(Boolean);
+  if(!fbCanSave(labels.length, writeOn())) return;
+  var btn = this; btn.disabled = true;
+  api('/api/fallback/order', {labels: labels})
+    .then(function(r){ fbRender(r.fallback); toast('폴백 순서 저장 - 켜진 세션은 다음 429 때부터'); })
+    .catch(function(e){ toast('저장 실패: '+e.message, true); fbSyncSave(); });
+});
+el('fb-reset').addEventListener('click', function(){
+  if(!writeOn()) return;
+  var btn = this; btn.disabled = true;
+  api('/api/fallback/order', {reset: true})
+    .then(function(r){ fbRender(r.fallback); toast('이름순 전체 포함으로 되돌림'); })
+    .catch(function(e){ toast('되돌리기 실패: '+e.message, true); })
+    .then(function(){ btn.disabled = !writeOn(); });
+});
+// 강제 전환 창
+el('sw-cancel').addEventListener('click', function(){ el('dlg-switch').close(); });
+el('sw-list').addEventListener('change', swSync);
+el('sw-picked').addEventListener('click', function(){
+  var runs = swSelected(); if(!runs.length) return;
+  swSend(this, {label: SW_LABEL, runs: runs});
+});
+el('sw-all').addEventListener('click', function(){ swSend(this, {label: SW_LABEL, all: true}); });
+
 // 테스트 하네스(tests/web_harness.js)가 window.__cctTest 를 미리 두면 렌더 함수를 노출한다.
-if(window.__cctTest){ window.__cctTest.toView = toView; window.__cctTest.accountCard = accountCard; }
+if(window.__cctTest){
+  window.__cctTest.toView = toView; window.__cctTest.accountCard = accountCard;
+  window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
+}
 
 // ── 기동 ──────────────────────────────────────────────────────────
 var w0 = false;
 try { w0 = sessionStorage.getItem('cct-write')==='1'; } catch(_){}
 if(/[?&]write=1/.test(location.search)) w0 = true;
 if(w0){ el('chk-write').checked = true; document.body.classList.add('write'); }
+syncWrite();
 load().then(provAutoRefresh).catch(function(){});
 detRoute();
 loadHist(); loadTok();

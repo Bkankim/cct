@@ -494,6 +494,25 @@ tr.dt-sub td{background:var(--bg);padding:0}
   .m .mr{font-size:10px}
   .m .mv{font-size:14px}
 }
+/* ── 폴백 설정·강제 전환 창 (native <dialog>, showModal) ───────────────── */
+.dlg{width:min(560px,calc(100vw - 32px));max-height:calc(100vh - 48px);padding:18px;border:1px solid var(--line-strong);border-radius:var(--r-panel);background:var(--surface);color:var(--fg)}
+.dlg[open]{display:flex;flex-direction:column;gap:10px}
+.dlg h1{font-size:15px}
+.dlg::backdrop{background:rgba(4,8,11,.62)}
+/* 창 안 스크롤이 뒤 페이지로 번지지 않게 (overflow 를 html/body 에 걸지 않는다) */
+.dlg:modal{overscroll-behavior:contain}
+.dlg::backdrop{overflow:hidden;overscroll-behavior:contain}
+.dlg .hint{margin:0}
+.dlg .warnline{margin:0;padding:8px 10px;border-radius:var(--r-sm);background:var(--warn-tint);color:var(--warn);font-size:12px}
+.fb-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
+.fb-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border-radius:var(--r-sm);background:var(--surface-2)}
+.fb-inc{display:inline-flex;align-items:center;gap:8px;min-width:0;cursor:pointer;flex-wrap:wrap}
+.dlg-act .grow{flex:1}
+.fb-mv{display:inline-flex;gap:6px;margin-left:auto}
+.dlg-act{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+body.write .write-hint{display:none}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{transition:none!important;animation:none!important}
 }

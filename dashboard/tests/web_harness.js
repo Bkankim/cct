@@ -37,6 +37,15 @@ vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(appPath, 'utf8'), ctx, {filename: 'app.js'});
 
 const T = ctx.__cctTest;
+// 폴백 화면 모드: node web_harness.js <app.js> <fallback.json> fallback  ->  {list, listRead, sessions, canSave}
+if(process.argv[4] === 'fallback'){
+  process.stdout.write(JSON.stringify({
+    list: T.fallbackList(state, true), listRead: T.fallbackList(state, false),
+    sessions: T.switchList(state, true),
+    canSave: [T.fbCanSave(0, true), T.fbCanSave(2, false), T.fbCanSave(2, true)],
+  }));
+  process.exit(0);
+}
 const v = T.toView(state);
 // renderCards 의 dupMap 과 같은 규칙(org|7d_reset)으로 중복 맵을 만든다
 const dups = {};
