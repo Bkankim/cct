@@ -2946,7 +2946,7 @@ _cct_launch_label() {
   # 폴백 준비: 헬퍼를 --settings 로만 붙이고(사용자 --settings 와 하나로 합침) 런 상태를 만든다.
   # 헬퍼가 없거나 준비가 실패하면 경고 한 줄 뒤 예전 방식(환경변수 토큰, 폴백 없음)으로 켠다.
   local fb=0 fbs fbw="" fbjson="" rc_set user_set="" has_set=0 skip=0 a prev="" resume_id="" rl alt rid="" ttl
-  local extra_kept=() extra_post=() args_kept=() run_env=() dd=0
+  local extra_kept=() extra_post=() args_kept=() run_env=() dd=0 restored=0
   fbs="${CCT_FALLBACK_SCRIPT:-$HOME/.claude/cct-fallback.sh}"
   if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
     fb=1
@@ -2999,8 +2999,9 @@ _cct_launch_label() {
     if [ "${_CCT_LABEL_EXPLICIT:-0}" != "1" ] && [ -n "$resume_id" ]; then
       rl="$(_cct_fb_resume_label "$resume_id")"
       if [ -n "$rl" ] && [ "$rl" != "$label" ]; then
-        echo "↺ 세션 ${resume_id} 의 마지막 계정 '$rl' 로 시작" >&2
+        echo "↺ 세션 ${resume_id} 의 마지막 계정 '$rl' 로 시작 (활성 계정은 그대로)" >&2
         label="$rl"
+        restored=1
       fi
     fi
     if _cct_fb_is_blocked "$label"; then
@@ -3046,7 +3047,8 @@ _cct_launch_label() {
   fi
   _cct_ensure_onboarded
   echo "▶ $label 로 실행"
-  if [ "${CCT_STICKY:-1}" = "0" ]; then
+  # --resume 복원은 이 실행에만 적용한다: sticky 활성 파일과 셸 env 는 사용자가 정한 그대로 둔다.
+  if [ "${CCT_STICKY:-1}" = "0" ] || [ "$restored" = 1 ]; then
     if [ "${CCT_DISABLE_WEB_FEATURES:-1}" = "0" ]; then
       (
         unset CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND

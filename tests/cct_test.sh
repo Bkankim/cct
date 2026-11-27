@@ -3649,8 +3649,13 @@ fb_launch_tests(){
     '{"ts":2,"session_id":"aaaa-1111","label":"gamma","source":"fallback"}' \
     '{"ts":3,"session_id":"bbbb-2222","label":"beta","source":"startup","cwd":"/w"}' > "$sb/sessions.jsonl"
   printf 'alpha\n' > "$sb/active"
-  fbl 'cct --resume aaaa-1111' >/dev/null
+  # shellcheck disable=SC2016
+  out="$(fbl 'cct --resume aaaa-1111; echo "SHELL_LABEL=${CCT_LABEL-unset} SHELL_TOK=${CLAUDE_CODE_OAUTH_TOKEN-unset}"')"
   chk "$sh: --resume <id> → 마지막 줄 라벨 gamma" "fb-tok-gamma" "$(cat "$log.tok")"
+  chk "$sh: 복원 라벨이 claude CCT_LABEL" "LABEL=gamma" "$(grep '^LABEL=' "$log.env")"
+  chk "$sh: 복원은 sticky 활성 파일을 바꾸지 않음" "alpha" "$(cat "$sb/active")"
+  chk_has "$sh: 복원은 셸 라벨을 바꾸지 않음" "SHELL_LABEL=alpha" "$out"
+  chk_not_has "$sh: 복원은 셸 토큰을 바꾸지 않음" "SHELL_TOK=fb-tok-gamma" "$out"
   printf 'alpha\n' > "$sb/active"
   fbl 'cct --resume=aaaa-1111' >/dev/null
   chk "$sh: --resume=<id> 도 복원" "fb-tok-gamma" "$(cat "$log.tok")"

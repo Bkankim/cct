@@ -109,7 +109,7 @@ cct로 켠 Claude Code 세션이 지금 계정에서 429(사용량 초과)를 �
 - **폴백 목록**은 하나다. 기본은 지갑의 모든 계정을 라벨 이름순으로 둔 것이고, 첫 실행 때 그 목록을 파일로 고정한다. 새로 `cct add`한 계정은 목록 끝에 포함된다. `cct fallback order` 또는 대시보드의 "폴백 설정"으로 빼거나 순서를 바꾼다. 바꿔도 켜진 세션은 바로 옮기지 않고, 그 세션이 다음에 429를 받을 때 그 시점의 목록을 쓴다.
 - **막힘**: 429를 받은 계정은 30분 막힘으로 적고, 뒤에서 `cct usage --json` 프로브 1회로 거부된 창의 리셋 시각까지 늘리거나(프리미엄 모델만 막혔으면 7d 리셋) 거부가 없으면 지운다. `cct add`로 토큰을 바꾸거나 `cct fallback unblock`으로 지울 수 있다. 시작 라벨이 막혀 있으면 경고 뒤 목록의 첫 사용 가능 계정으로 시작한다.
 - **강제 전환**: `cct fallback switch <라벨> <런ID>...|--all` 또는 대시보드 활성 카드의 "강제 전환"으로 실행 중 세션을 원하는 계정으로 옮긴다. 표시 뒤 첫 요청은 옛 계정으로 가고 둘째 요청부터 새 계정으로 간다.
-- **재개**: 라벨 없이 `cct --resume <세션ID>`(또는 `--resume=<ID>`, `-r <ID>`)로 열면 `cct-sessions.jsonl`에서 그 세션의 마지막 계정으로 시작한다. 라벨을 직접 주면 그 라벨이 이긴다. `-c`와 ID 없는 `--resume`은 복원하지 않는다.
+- **재개**: 라벨 없이 `cct --resume <세션ID>`(또는 `--resume=<ID>`, `-r <ID>`)로 열면 `cct-sessions.jsonl`에서 그 세션의 마지막 계정으로 시작한다. 이 복원은 그 실행에만 적용되고 sticky 활성 계정과 셸 환경은 바꾸지 않는다. 라벨을 직접 주면 그 라벨이 이긴다. `-c`와 ID 없는 `--resume`은 복원하지 않는다.
 - **범위**: 상태는 cct 실행(런)마다 따로다. 한 런이 넘어가도 다른 런은 따라가지 않는다. cct 밖에서 켠 claude와 세션 안에서 띄운 자식 도구(`claude -p`, gjc, aside)는 시작 계정을 그대로 쓴다.
 
 동작 방식: cct는 claude를 띄울 때 `--settings`로 `apiKeyHelper`(`cct-fallback.sh helper`)와 `StopFailure` 훅(`cct-fallback.sh stopfail`)을 붙인다. `~/.claude/settings.json`에는 아무것도 더하지 않는다. 사용자가 `--settings`를 주면(인자·`CCT_CLAUDE_FLAGS`, JSON 문자열·파일 경로) 하나로 합쳐 넘기고, 그 안에 `apiKeyHelper`가 이미 있으면 경고 뒤 폴백 없이 그것을 따른다. 런 ID(`CCT_RUN_ID`), 지갑 경로, 헬퍼 TTL은 claude 프로세스에만 넘기고 사용자 셸에는 export하지 않는다.
