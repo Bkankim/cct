@@ -3531,14 +3531,14 @@ print(o + "||" + r)' 2>&1)"
 }
 
 fb_wallet_tests(){
-  local sb d rf
+  local sb d rf out rc
   echo "-- 6: add·rm·rename 이 폴백 상태를 맞춘다"
   sb="$(mktemp -d)"; fb_setup "$sb"; d="$sb/tokens.env.fallback"; rf="$d/runs/$FB_RID"
   printf '%s\n' beta -alpha gamma > "$d/order"
   printf 'alpha\t0\tauth\t1000\tx\nbeta\t0\tauth\t1000\ty\n' > "$d/blocked"
   fb_set "$rf" force alpha; fb_set "$rf" issued alpha
   fb_set "$rf" force_from alpha; fb_set "$rf" prev_issued alpha
-  fbw(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"; }
+  fbw(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_LOCK_WAIT="${CCT_FALLBACK_LOCK_WAIT:-30}" bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"; }
   fbw 'cct rename alpha omega' >/dev/null 2>&1
   chk "rename: order 위치·제외 유지" "$(printf 'beta\n-omega\ngamma')" "$(cat "$d/order")"
   chk "rename: blocked 라벨 변경" "beta,omega" "$(cut -f1 "$d/blocked" | sort | paste -sd, -)"
@@ -3551,6 +3551,15 @@ fb_wallet_tests(){
   fbw 'cct rm beta --force' >/dev/null 2>&1
   chk "rm: order 에서 지움" "$(printf -- '-omega\ngamma')" "$(cat "$d/order")"
   chk "rm: blocked 에서 지움" "omega" "$(cut -f1 "$d/blocked")"
+  echo "-- 6: 폴백 잠금을 못 잡으면 지갑도 바꾸지 않고 알린다(제외가 조용히 사라지지 않게)"
+  printf '%s\n' -omega gamma > "$d/order"
+  mkdir "$d/.lock"; printf '%s %s\n' "$$" 1000 > "$d/.lock/owner"
+  out="$(CCT_FALLBACK_LOCK_WAIT=2 fbw 'cct rename omega zeta' 2>&1)"; rc=$?
+  chk "잠금 실패 rename rc=1" "1" "$rc"
+  chk_has "잠금 실패를 알림" "폴백" "$out"
+  chk "잠금 실패면 지갑 그대로(omega 유지)" "1" "$(grep -c '^CCT_TOKEN_OMEGA=' "$sb/tokens.env")"
+  chk "잠금 실패면 order 그대로" "$(printf -- '-omega\ngamma')" "$(cat "$d/order")"
+  rm -rf "$d/.lock"
   fbw "printf '%s\\n' fb-tok-new | cct add omega" >/dev/null 2>&1
   chk "add 성공: 그 라벨 막힘 지움" "" "$(cat "$d/blocked")"
   chk "상태 파일 mode 600 유지" "600" "$(wallet_mode "$d/order")"

@@ -508,6 +508,7 @@ _cct_wallet_mutate() (
   umask 077
   _cct_wallet_cleanup() {
     local original_status=$? cleanup_status=0 candidate_owner
+    if [ "${fb_locked:-0}" -eq 1 ]; then _cct_fb_unlock; fb_locked=0; fi
     [ -z "$tmp" ] || /bin/rm -f -- "$tmp" 2>/dev/null
     [ -z "$backup_tmp" ] || /bin/rm -f -- "$backup_tmp" 2>/dev/null
     [ -z "$rollback_tmp" ] || /bin/rm -f -- "$rollback_tmp" 2>/dev/null
@@ -572,6 +573,16 @@ _cct_wallet_mutate() (
     { [ "$operation" != "store" ] && [ "$wallet_state" -ne 0 ]; }; then
     echo "❌ wallet 경로가 읽을 수 있는 일반 파일이 아님: $CCT_ENV_FILE" >&2
     exit 1
+  fi
+  # 폴백 상태가 있으면 지갑을 바꾸기 전에 폴백 잠금도 잡는다(순서: 지갑 → 폴백). 못 잡으면 지갑도 바꾸지
+  # 않는다 - 지갑만 바뀌면 rename 뒤 제외(-라벨)가 사라지는 식으로 상태가 조용히 어긋난다.
+  fb_locked=0
+  if [ -d "$(_cct_fb_dir)" ] && [ ! -L "$(_cct_fb_dir)" ]; then
+    _cct_fb_lock || {
+      echo "❌ 폴백 상태가 잠겨 있어 지갑을 바꾸지 않음 ($(_cct_fb_dir)/.lock) - 잠시 뒤 다시 시도" >&2
+      exit 1
+    }
+    fb_locked=1
   fi
   case "$operation" in
     remove)
@@ -743,7 +754,7 @@ _cct_wallet_mutate() (
     trap '_cct_wallet_on_signal' HUP INT TERM
   fi
   # 폴백 상태 정합(지갑 잠금 안에서 폴백 잠금, 한 방향). 실패해도 지갑 변경은 유지한다.
-  _cct_fb_on_wallet_change "$operation" "$old_label" "$new_label" || true
+  [ "$fb_locked" -eq 0 ] || _cct_fb_on_wallet_change "$operation" "$old_label" "$new_label" || true
   [ -z "$active_action" ] || success_rc=10
   trap '' HUP INT TERM
   trap - EXIT
@@ -2192,11 +2203,10 @@ EOF
 #   store  : 그 라벨의 막힘을 지운다(새 토큰).
 #   remove : order·blocked 에서 지운다. 그 라벨을 쓰는 런은 다음 헬퍼 호출의 사다리로 대체된다.
 #   rename : order(위치·제외 유지)·blocked·런 파일의 label/force/issued/force_from/prev_issued/start_label 을 바꾼다(history 는 기록이라 그대로).
-_cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
+_cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨 (폴백 잠금은 호출자가 잡고 있다)
   local op="$1" old="$2" new="${3-}" d f name k rc=0
   d="$(_cct_fb_dir)"
   [ -d "$d" ] && [ ! -L "$d" ] || return 0
-  _cct_fb_lock || return 1
   case "$op" in
     store)
       [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
@@ -2224,7 +2234,6 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
       done
       ;;
   esac
-  _cct_fb_unlock
   return "$rc"
 }
 
