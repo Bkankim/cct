@@ -9,6 +9,10 @@ set -u
 export CCT_GJC_WARN=0   # 호스트의 gjc 상태가 테스트 출력에 새지 않게 기본 차단 (전용 블록에서만 켬)
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# 실행 시험이 실제 HOME 의 설치본 유무에 흔들리지 않게 폴백 헬퍼는 리포 사본으로 고정한다.
+export CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh"
+# cct 가 claude 앞에 붙이는 인자(--settings 와 헬퍼 JSON). 정확한 인자 목록 기대값에 쓴다.
+FB_SETTINGS_ARG="--settings {\"apiKeyHelper\":\"$CCT_FALLBACK_SCRIPT helper\",\"hooks\":{\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$CCT_FALLBACK_SCRIPT stopfail\",\"timeout\":10}]}]}}"
 PASS=0; FAIL=0
 chk(){ # name expected actual
   if [ "$2" = "$3" ]; then printf '  PASS %s\n' "$1"; PASS=$((PASS+1))
@@ -1586,7 +1590,7 @@ test_accounts(){
   echo "-- characterization: normal labels and sticky selection"
   cap="$(cct alpha --version 2>&1 >/dev/null)"; rc=$?
   chk "characterization direct label launch rc=0" "0" "$rc"
-  chk_has "characterization direct label forwards args" "args=[--dangerously-skip-permissions --version]" "$cap"
+  chk_has "characterization direct label forwards args" "args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --version] argc=[4]" "$cap"
   chk_has "characterization direct label injects token" "tok=[fixture-alpha]" "$cap"
   export CCT_STICKY=1
   cct alpha --version >/dev/null 2>&1; rc=$?
@@ -1892,7 +1896,7 @@ SHIM
   )"; rc=$?
   chk "fixture F3 non-version flow -> 0" "0" "$rc"
   chk_has "fixture non-version flow keeps argv" \
-    "CLAUDE args=[--dangerously-skip-permissions --model sonnet]" "$cap"
+    "CLAUDE args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --model sonnet]" "$cap"
   chk_has "fixture non-version flow reports auth presence only" "auth=[set]" "$cap"
   chk_not_has "fixture non-version flow never prints credential" "fixture-token-main" "$cap"
   bash "$REPO/tests/cct_test.sh" fixture "$fixture_target" >/dev/null 2>&1
@@ -2324,20 +2328,20 @@ test_runtime_regressions(){
     bash -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
   chk "Bash 3 set -u whitespace-only flags launch -> 0" "0" "$rc"
   chk_has "Bash 3 whitespace-only flags append no argv" \
-    "args=[--model sonnet] argc=[2]" "$out"
+    "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$out"
   if command -v zsh >/dev/null 2>&1; then
     out="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" \
       CCT_SKIP_PERMS=0 CCT_STICKY=0 CCT_CLAUDE_FLAGS='--extra-flag' \
       zsh -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
     chk "Zsh nounset opt-out launch -> 0" "0" "$rc"
     chk_has "Zsh launch preserves exact extra flag and user argv" \
-      "args=[--extra-flag --model sonnet]" "$out"
+      "args=[--extra-flag $FB_SETTINGS_ARG --model sonnet] argc=[5]" "$out"
     out="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" \
       CCT_SKIP_PERMS=0 CCT_STICKY=0 CCT_CLAUDE_FLAGS=' 	  ' \
       zsh -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
     chk "Zsh nounset whitespace-only flags launch -> 0" "0" "$rc"
     chk_has "Zsh whitespace-only flags append no argv" \
-      "args=[--model sonnet] argc=[2]" "$out"
+      "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$out"
   fi
 
   echo "-- errexit+pipefail: failed version probe is status data, not shell control flow"
@@ -2972,7 +2976,9 @@ test_lock_active_races(){
   owner_before="$(wallet_sha "$CCT_ENV_FILE.lock/owner")"
   cap="$(
     (
+      # shellcheck disable=SC2329
       kill(){ return 1; }
+      # shellcheck disable=SC2329
       _cct_wallet_kill0_state(){ return 2; }
       cct doctor
       printf 'doctor-rc=%s\n' "$?"
@@ -3299,6 +3305,146 @@ test_fallback(){
   if command -v zsh >/dev/null 2>&1; then fb_state_tests zsh; fi
   fb_helper_tests
   fb_stopfail_tests
+  fb_launch_tests bash
+  if command -v zsh >/dev/null 2>&1; then fb_launch_tests zsh; fi
+}
+
+# 가짜 claude: 인자는 한 줄씩 $FBC_LOG 에, 런 관련 env 는 $FBC_LOG.env 에, 토큰은 $FBC_LOG.tok 에(누출 검사와 분리).
+fb_mk_claude(){ # $1 bin dir
+  mkdir -p "$1"
+  cat > "$1/claude" <<'SHIM'
+#!/bin/sh
+: > "$FBC_LOG"
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> "$FBC_LOG"; done
+{
+  printf 'RUN=%s\n' "${CCT_RUN_ID-<unset>}"
+  printf 'TTL=%s\n' "${CLAUDE_CODE_API_KEY_HELPER_TTL_MS-<unset>}"
+  printf 'ENVF=%s\n' "${CCT_ENV_FILE-<unset>}"
+  printf 'ACTF=%s\n' "${CCT_ACTIVE_FILE-<unset>}"
+  printf 'LABEL=%s\n' "${CCT_LABEL-<unset>}"
+} > "$FBC_LOG.env"
+printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-}" > "$FBC_LOG.tok"
+exit 0
+SHIM
+  chmod 700 "$1/claude"
+}
+
+# 실행 경로: $1 = bash|zsh. 셸 하나에서 cct.sh 를 source 하고 여러 번 실행한 뒤 셸 상태를 찍는다.
+fb_launch_tests(){
+  local sh="$1" sb out rc rid json fbsp="$REPO/cct-fallback.sh" log
+  echo "-- 5($sh): 실행 - 런 ID·TTL·지갑 경로는 claude 에만, --settings 로만 헬퍼, 시작 라벨"
+  sb="$(mktemp -d)"; fb_setup "$sb"; rm -rf "$sb/tokens.env.fallback"; fb_mk_claude "$sb/bin"
+  log="$sb/claude.log"
+  fbl(){ # $1 셸 스크립트 → stdout+stderr
+    env -i HOME="$sb" PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" CCT_ACTIVE_FILE="$sb/active" \
+      CCT_FALLBACK_SCRIPT="$fbsp" CCT_SESSIONS_FILE="$sb/sessions.jsonl" FBC_LOG="$log" CCT_GJC_WARN=0 CCT_FIX_ONBOARDING=0 \
+      "$sh" -c ". '$REPO/cct.sh'; $1" 2>&1
+  }
+  # shellcheck disable=SC2016
+  out="$(fbl 'cct alpha --model m; echo "SHELL_RUN=${CCT_RUN_ID-unset} SHELL_TTL=${CLAUDE_CODE_API_KEY_HELPER_TTL_MS-unset} SHELL_LABEL=${CCT_LABEL-unset}"')"; rc=$?
+  chk "$sh: sticky 실행 rc=0" "0" "$rc"
+  chk_has "$sh: sticky 셸에 런 ID 없음" "SHELL_RUN=unset" "$out"
+  chk_has "$sh: sticky 셸에 TTL 없음" "SHELL_TTL=unset" "$out"
+  chk_has "$sh: sticky 셸 라벨은 그대로 export" "SHELL_LABEL=alpha" "$out"
+  rid="$(sed -n 's/^RUN=//p' "$log.env")"
+  chk "$sh: claude 가 16자리 런 ID 받음" "yes" "$(printf '%s' "$rid" | grep -qE '^[0-9a-f]{16}$' && echo yes || echo no)"
+  chk "$sh: claude TTL 기본 1000" "TTL=1000" "$(grep '^TTL=' "$log.env")"
+  chk "$sh: claude 지갑 경로 절대" "ENVF=$sb/tokens.env" "$(grep '^ENVF=' "$log.env")"
+  chk "$sh: claude 활성 파일 경로" "ACTF=$sb/active" "$(grep '^ACTF=' "$log.env")"
+  chk "$sh: 시작 토큰 alpha" "fb-tok-alpha" "$(cat "$log.tok")"
+  chk "$sh: 인자 = 권한 플래그, --settings JSON, 사용자 인자" "ARG=--dangerously-skip-permissions|ARG=--settings|ARG=--model|ARG=m" \
+    "$(grep -v '^ARG={' "$log" | paste -sd'|' -)"
+  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+  chk "$sh: --settings JSON 의 apiKeyHelper" "$fbsp helper" \
+    "$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiKeyHelper"])' 2>&1)"
+  chk "$sh: --settings JSON 의 StopFailure 훅" "$fbsp stopfail" \
+    "$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hooks"]["StopFailure"][0]["hooks"][0]["command"])' 2>&1)"
+  chk "$sh: 런 파일 label" "alpha" "$(fb_get "$sb/tokens.env.fallback/runs/$rid" label)"
+  chk "$sh: 런 파일 start_label" "alpha" "$(fb_get "$sb/tokens.env.fallback/runs/$rid" start_label)"
+  chk_has "$sh: 런 파일 history 시작" "alpha@" "$(fb_get "$sb/tokens.env.fallback/runs/$rid" history)"
+  chk "$sh: 첫 실행이 order 고정" "$(printf 'alpha\nbeta\ngamma')" "$(cat "$sb/tokens.env.fallback/order")"
+
+  # shellcheck disable=SC2016
+  out="$(fbl 'CCT_STICKY=0 cct beta; echo "SHELL_RUN=${CCT_RUN_ID-unset} SHELL_TTL=${CLAUDE_CODE_API_KEY_HELPER_TTL_MS-unset}"')"
+  chk_has "$sh: 비sticky 셸에 런 ID 없음" "SHELL_RUN=unset" "$out"
+  chk_has "$sh: 비sticky 셸에 TTL 없음" "SHELL_TTL=unset" "$out"
+  chk "$sh: 비sticky claude 도 런 ID 받음" "yes" "$(sed -n 's/^RUN=//p' "$log.env" | grep -qE '^[0-9a-f]{16}$' && echo yes || echo no)"
+  chk "$sh: 비sticky 시작 토큰 beta" "fb-tok-beta" "$(cat "$log.tok")"
+
+  echo "-- 5($sh): 막힌 시작 라벨은 폴백 목록 첫 사용 가능 계정으로 바꾸고 모든 곳에 쓴다"
+  printf 'alpha\t0\tauth\t1000\tx\n' > "$sb/tokens.env.fallback/blocked"
+  # shellcheck disable=SC2016
+  out="$(fbl 'cct alpha; echo "SHELL_LABEL=${CCT_LABEL-unset}"')"
+  chk_has "$sh: 막힘 경고" "막혀" "$out"
+  chk "$sh: 바뀐 라벨 토큰" "fb-tok-beta" "$(cat "$log.tok")"
+  chk "$sh: 바뀐 라벨이 claude CCT_LABEL" "LABEL=beta" "$(grep '^LABEL=' "$log.env")"
+  chk "$sh: 바뀐 라벨이 sticky 기록" "beta" "$(cat "$sb/active")"
+  chk_has "$sh: 바뀐 라벨이 셸 CCT_LABEL" "SHELL_LABEL=beta" "$out"
+  chk "$sh: 바뀐 라벨이 런 label" "beta" "$(fb_get "$sb/tokens.env.fallback/runs/$(sed -n 's/^RUN=//p' "$log.env")" label)"
+  printf '%s\n' alpha -beta -gamma > "$sb/tokens.env.fallback/order"
+  out="$(fbl 'cct alpha')"
+  chk "$sh: 후보가 없으면 고른 라벨 그대로" "fb-tok-alpha" "$(cat "$log.tok")"
+  printf '%s\n' alpha beta gamma > "$sb/tokens.env.fallback/order"
+  rm -f "$sb/tokens.env.fallback/blocked"
+
+  echo "-- 5($sh): --resume <id> 복원 - 라벨을 직접 주지 않았을 때만, 명시 ID 만"
+  printf '%s\n' \
+    '{"ts":1,"session_id":"aaaa-1111","label":"alpha","source":"startup","cwd":"/w"}' \
+    '{"ts":2,"session_id":"aaaa-1111","label":"gamma","source":"fallback"}' \
+    '{"ts":3,"session_id":"bbbb-2222","label":"beta","source":"startup","cwd":"/w"}' > "$sb/sessions.jsonl"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'cct --resume aaaa-1111' >/dev/null
+  chk "$sh: --resume <id> → 마지막 줄 라벨 gamma" "fb-tok-gamma" "$(cat "$log.tok")"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'cct --resume=aaaa-1111' >/dev/null
+  chk "$sh: --resume=<id> 도 복원" "fb-tok-gamma" "$(cat "$log.tok")"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'cct -r bbbb-2222' >/dev/null
+  chk "$sh: -r <id> 도 복원" "fb-tok-beta" "$(cat "$log.tok")"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'CCT_CLAUDE_FLAGS="--resume aaaa-1111" cct' >/dev/null
+  chk "$sh: CCT_CLAUDE_FLAGS 의 --resume 도 본다" "fb-tok-gamma" "$(cat "$log.tok")"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'cct alpha --resume aaaa-1111' >/dev/null
+  chk "$sh: 라벨을 직접 주면 그 라벨이 이김" "fb-tok-alpha" "$(cat "$log.tok")"
+  fbl 'cct -c' >/dev/null
+  chk "$sh: -c 는 복원 안 함" "fb-tok-alpha" "$(cat "$log.tok")"
+  fbl 'cct --resume' >/dev/null
+  chk "$sh: ID 없는 --resume 은 복원 안 함" "fb-tok-alpha" "$(cat "$log.tok")"
+  printf 'gamma\t0\tauth\t1000\tx\n' > "$sb/tokens.env.fallback/blocked"
+  fbl 'cct --resume aaaa-1111' >/dev/null
+  chk "$sh: 복원 라벨이 막혔으면 복원 안 함" "fb-tok-alpha" "$(cat "$log.tok")"
+  rm -f "$sb/tokens.env.fallback/blocked"
+
+  echo "-- 5($sh): 사용자 --settings 는 하나로 합치고, apiKeyHelper 가 있으면 폴백 없이 따른다"
+  fbl "cct alpha --settings '{\"model\":\"x\",\"hooks\":{\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo u\"}]}]}}'" >/dev/null
+  chk "$sh: --settings 는 하나만" "1" "$(grep -c '^ARG=--settings$' "$log")"
+  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+  chk "$sh: 합친 JSON: 사용자 키 보존·훅 둘·헬퍼" "x|echo u,$fbsp stopfail|$fbsp helper" \
+    "$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["model"]+"|"+",".join(h["command"] for g in d["hooks"]["StopFailure"] for h in g["hooks"])+"|"+d["apiKeyHelper"])' 2>&1)"
+  printf '%s\n' '{"model":"fromfile"}' > "$sb/user-settings.json"
+  fbl "CCT_CLAUDE_FLAGS='--settings $sb/user-settings.json' cct alpha" >/dev/null
+  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+  chk "$sh: 파일 경로 --settings 도 합침" "fromfile|$fbsp helper" \
+    "$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["model"]+"|"+d["apiKeyHelper"])' 2>&1)"
+  out="$(fbl "cct alpha --settings='{\"apiKeyHelper\":\"/usr/bin/true\"}'")"
+  chk_has "$sh: 사용자 apiKeyHelper 경고" "apiKeyHelper" "$out"
+  chk "$sh: 사용자 apiKeyHelper 그대로 전달" "ARG=--settings={\"apiKeyHelper\":\"/usr/bin/true\"}" "$(grep '^ARG=--settings' "$log")"
+  chk "$sh: 사용자 apiKeyHelper 면 런 ID 없음" "RUN=<unset>" "$(grep '^RUN=' "$log.env")"
+
+  echo "-- 5($sh): TTL·헬퍼 미설치"
+  out="$(fbl 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS=5000 cct alpha')"
+  chk_has "$sh: TTL > 1000 경고" "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" "$out"
+  chk "$sh: 사용자 TTL 존중" "TTL=5000" "$(grep '^TTL=' "$log.env")"
+  out="$(fbl 'CCT_FALLBACK_SCRIPT=/nonexistent/cct-fallback.sh cct alpha --model m')"
+  chk_has "$sh: 헬퍼 없음 경고" "폴백" "$out"
+  chk "$sh: 헬퍼 없으면 예전 인자" "ARG=--dangerously-skip-permissions|ARG=--model|ARG=m" "$(paste -sd'|' - < "$log")"
+  chk "$sh: 헬퍼 없으면 런 ID 없음" "RUN=<unset>" "$(grep '^RUN=' "$log.env")"
+  chk "$sh: 헬퍼 없어도 예전처럼 토큰 주입" "fb-tok-alpha" "$(cat "$log.tok")"
+  chk "$sh: claude 인자·상태 파일에 토큰 없음" "0" \
+    "$(cat "$log" "$sb/tokens.env.fallback/order" "$sb/tokens.env.fallback/runs"/* "$sb/sessions.jsonl" 2>/dev/null | grep -c 'fb-tok-')"
+  unset -f fbl
+  rm -rf "$sb"
 }
 
 # 가짜 curl: 불린 순간의 런 label 을 기록하고 FB_CURL_MODE 에 맞는 응답 헤더를 낸다.

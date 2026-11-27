@@ -2477,6 +2477,113 @@ _cct_fb_main() {
   esac
 }
 
+# ── 실행 준비 (폴백) ──────────────────────────────────────────────────
+_cct_fb_abs() {  # 절대 경로로
+  case "$1" in /*) builtin printf '%s' "$1" ;; *) builtin printf '%s/%s' "$PWD" "$1" ;; esac
+}
+
+# settings 의 명령 문자열에 넣을 경로 한 단어. JSON·셸에 안전하지 않은 경로면 rc 1(폴백 끔).
+_cct_fb_cmd_word() {  # $1 절대 경로
+  local LC_ALL=C
+  case "${1-}" in /*) ;; *) return 1 ;; esac
+  case "$1" in *[\'\"\\]*|*[[:cntrl:]]*) return 1 ;; esac
+  case "$1" in
+    *[!A-Za-z0-9/._+@%,:=~-]*) builtin printf "'%s'" "$1" ;;
+    *) builtin printf '%s' "$1" ;;
+  esac
+}
+
+# claude 에 넘길 --settings JSON. $2(사용자 --settings 값: JSON 문자열 또는 파일 경로)가 있으면 하나로 합친다.
+# rc 1 사용자 설정을 읽지 못함 / rc 3 사용자 설정에 apiKeyHelper 가 이미 있음.
+_cct_fb_settings_json() {  # $1 명령 단어 $2 사용자 설정(없으면 빈 값) $3 사용자 설정 있음 1/0
+  local base
+  base="{\"apiKeyHelper\":\"$1 helper\",\"hooks\":{\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$1 stopfail\",\"timeout\":10}]}]}}"
+  if [ "${3:-0}" != "1" ]; then
+    builtin printf '%s' "$base"
+    return 0
+  fi
+  command -v python3 >/dev/null 2>&1 || return 1
+  CCT_FB_BASE="$base" CCT_FB_USER="$2" python3 -c '
+import json, os, sys
+base = json.loads(os.environ["CCT_FB_BASE"])
+raw = os.environ["CCT_FB_USER"].strip()
+try:
+    if raw.startswith("{"):
+        d = json.loads(raw)
+    else:
+        with open(os.path.expanduser(raw), encoding="utf-8") as fh:
+            d = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+if "apiKeyHelper" in d:
+    sys.exit(3)
+hooks = d.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    sys.exit(1)
+sf = hooks.setdefault("StopFailure", [])
+if not isinstance(sf, list):
+    sys.exit(1)
+sf.extend(base["hooks"]["StopFailure"])
+d["apiKeyHelper"] = base["apiKeyHelper"]
+sys.stdout.write(json.dumps(d, separators=(",", ":"), ensure_ascii=False))
+' 2>/dev/null
+}
+
+# --resume <id> 복원: cct-sessions.jsonl 에서 그 세션의 마지막 줄 라벨. 지갑에 있고 막히지 않았을 때만.
+_cct_fb_resume_label() {  # $1 세션 ID
+  local file="${CCT_SESSIONS_FILE:-$HOME/.claude/cct-sessions.jsonl}" lbl
+  case "${1-}" in ""|-*|*[!A-Za-z0-9-]*) return 0 ;; esac
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  lbl="$(_cct_system awk -v s="\"session_id\":\"$1\"" 'index($0, s) { line = $0 } END { print line }' "$file" 2>/dev/null |
+    _cct_system sed -n 's/.*"label":"\([a-z0-9_]*\)".*/\1/p')"
+  _cct_label_is_valid "$lbl" || return 0
+  [ -n "$(_cct_fb_tok "$lbl")" ] || return 0
+  ! _cct_fb_is_blocked "$lbl" || return 0
+  builtin printf '%s' "$lbl"
+}
+
+# 죽었고 하루 넘게 손대지 않은 런 파일을 지운다. 산 런은 지우지 않는다. 잠금 안에서.
+_cct_fb_gc() {
+  local d name f now t
+  d="$(_cct_fb_dir)/runs"
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  now="$(_cct_fb_now)"
+  _cct_system ls -1 "$d" 2>/dev/null | while IFS= read -r name; do
+    _cct_fb_valid_run "$name" || continue
+    f="$d/$name"
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    ! _cct_fb_run_alive "$f" || continue
+    t="$(_cct_fb_run_get "$f" updated)"
+    [ -n "$t" ] || t="$(_cct_fb_run_get "$f" created)"
+    case "$t" in ''|*[!0-9]*) t=0 ;; esac
+    [ $((now - t)) -gt 86400 ] || continue
+    _cct_system rm -f -- "$f" 2>/dev/null
+  done
+  return 0
+}
+
+# 런 파일 만들기(서브셸: 잠금 주인이 이 서브셸이라 Ctrl-C 로 끊겨도 회수된다).
+_cct_fb_launch_prepare() (
+  label="$1"
+  rid="$2"
+  _cct_fb_ensure_dir || exit 1
+  _cct_fb_lock || exit 1
+  _cct_fb_order_init
+  _cct_fb_gc
+  now="$(_cct_fb_now)"
+  f="$(_cct_fb_run_file "$rid")"
+  rc=0
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    rc=1
+  else
+    _cct_fb_run_set "$f" "label=$label" "start_label=$label" "created=$now" "updated=$now" "history=$label@$now:start" || rc=1
+  fi
+  _cct_fb_unlock
+  exit "$rc"
+)
+
 _cct_launch_label() {
   local label="$1" key tok cb
   shift
@@ -2488,21 +2595,105 @@ _cct_launch_label() {
   }
   local command_args=("$cb")
   [ "${CCT_SKIP_PERMS:-1}" = "0" ] || command_args+=(--dangerously-skip-permissions)
+  local _extra=()
   case "${CCT_CLAUDE_FLAGS:-}" in
   *[![:space:]]*)
-    local _extra
     if [ -n "${ZSH_VERSION:-}" ]; then
       read -rA _extra <<< "$CCT_CLAUDE_FLAGS"
     else
       read -ra _extra <<< "$CCT_CLAUDE_FLAGS"
     fi
-    command_args+=("${_extra[@]}")
     ;;
   esac
+
+  # 폴백 준비: 헬퍼를 --settings 로만 붙이고(사용자 --settings 와 하나로 합침) 런 상태를 만든다.
+  # 헬퍼가 없거나 준비가 실패하면 경고 한 줄 뒤 예전 방식(환경변수 토큰, 폴백 없음)으로 켠다.
+  local fb=0 fbs fbw="" fbjson="" rc_set user_set="" has_set=0 skip=0 a prev="" resume_id="" rl alt rid="" ttl
+  local extra_kept=() args_kept=() run_env=()
+  fbs="${CCT_FALLBACK_SCRIPT:-$HOME/.claude/cct-fallback.sh}"
+  if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
+    fb=1
+  else
+    echo "⚠️  폴백 헬퍼를 쓸 수 없음($fbs) — 폴백 없이 실행" >&2
+  fi
+  for a in ${_extra[@]+"${_extra[@]}"} ${1+"$@"}; do
+    case "$prev" in --resume|-r) case "$a" in -*) ;; *) resume_id="$a" ;; esac ;; esac
+    case "$a" in --resume=*) resume_id="${a#--resume=}" ;; esac
+    prev="$a"
+  done
+  for a in ${_extra[@]+"${_extra[@]}"}; do
+    if [ "$skip" = 1 ]; then user_set="$a"; has_set=1; skip=0; continue; fi
+    case "$a" in
+      --settings) skip=1; continue ;;
+      --settings=*) user_set="${a#--settings=}"; has_set=1; continue ;;
+    esac
+    extra_kept+=("$a")
+  done
+  if [ "$skip" = 1 ]; then fb=0; skip=0; fi
+  for a in ${1+"$@"}; do
+    if [ "$skip" = 1 ]; then user_set="$a"; has_set=1; skip=0; continue; fi
+    case "$a" in
+      --settings) skip=1; continue ;;
+      --settings=*) user_set="${a#--settings=}"; has_set=1; continue ;;
+    esac
+    args_kept+=("$a")
+  done
+  [ "$skip" = 0 ] || fb=0
+  if [ "$fb" = 1 ]; then
+    if fbjson="$(_cct_fb_settings_json "$fbw" "$user_set" "$has_set")"; then
+      :
+    else
+      rc_set=$?
+      fb=0
+      if [ "$rc_set" -eq 3 ]; then
+        echo "⚠️  사용자 --settings 에 apiKeyHelper 가 있어 그것을 따름 — 폴백 없이 실행" >&2
+      else
+        echo "⚠️  사용자 --settings 를 읽지 못해 합칠 수 없음 — 폴백 없이 실행" >&2
+      fi
+    fi
+  fi
+  if [ "$fb" = 1 ]; then
+    if [ "${_CCT_LABEL_EXPLICIT:-0}" != "1" ] && [ -n "$resume_id" ]; then
+      rl="$(_cct_fb_resume_label "$resume_id")"
+      if [ -n "$rl" ] && [ "$rl" != "$label" ]; then
+        echo "↺ 세션 ${resume_id} 의 마지막 계정 '$rl' 로 시작" >&2
+        label="$rl"
+      fi
+    fi
+    if _cct_fb_is_blocked "$label"; then
+      if alt="$(_cct_fb_pick_next "$label")" && [ -n "$alt" ]; then
+        echo "⚠️  '$label' 는 폴백 목록에서 막혀 있음 → '$alt' 로 시작" >&2
+        label="$alt"
+      else
+        echo "⚠️  '$label' 는 막혀 있지만 쓸 다른 계정이 없음 — 그대로 시작" >&2
+      fi
+    fi
+  fi
+
   key="$(_cct_key "$label")"; tok="$(_cct_envtok "$key")"
   if [ -z "$tok" ]; then
     { echo "❌ '$label' 토큰 없음 (키 $key). 등록된 계정:"; _cct_list; echo "→ 등록: cct add $label"; } >&2
     return 1
+  fi
+  if [ "$fb" = 1 ]; then
+    if ! rid="$(_cct_fb_new_run_id)" || ! _cct_fb_launch_prepare "$label" "$rid"; then
+      echo "⚠️  폴백 상태를 만들지 못함($(_cct_fb_dir)) — 폴백 없이 실행" >&2
+      fb=0
+    fi
+  fi
+  if [ "$fb" = 1 ]; then
+    ttl="${CLAUDE_CODE_API_KEY_HELPER_TTL_MS:-1000}"
+    case "$ttl" in
+      ''|*[!0-9]*) ;;
+      *) [ "$ttl" -le 1000 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>1000) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
+    esac
+    command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$fbjson")
+    set -- ${args_kept[@]+"${args_kept[@]}"}
+    # 런 ID·지갑 경로·TTL 은 claude 프로세스에만 준다(사용자 셸에 export 하지 않는다).
+    run_env=(/usr/bin/env "CCT_RUN_ID=$rid" "CCT_ENV_FILE=$(_cct_fb_abs "$CCT_ENV_FILE")"
+      "CCT_ACTIVE_FILE=$(_cct_fb_abs "$(_cct_active_file)")" "CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl")
+  else
+    command_args+=(${_extra[@]+"${_extra[@]}"})
   fi
   _cct_ensure_onboarded
   echo "▶ $label 로 실행"
@@ -2510,7 +2701,7 @@ _cct_launch_label() {
     if [ "${CCT_DISABLE_WEB_FEATURES:-1}" = "0" ]; then
       (
         unset CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
-        CCT_LABEL="$label" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" "${command_args[@]}" "$@"
+        CCT_LABEL="$label" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" ${run_env[@]+"${run_env[@]}"} "${command_args[@]}" ${1+"$@"}
       )
     else
       # env-prefix 로는 unset 이 안 되므로 opt-out 분기와 같은 서브셸 idiom 으로 재구성:
@@ -2519,7 +2710,7 @@ _cct_launch_label() {
       (
         unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY
         export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
-        CCT_LABEL="$label" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" "${command_args[@]}" "$@"
+        CCT_LABEL="$label" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" ${run_env[@]+"${run_env[@]}"} "${command_args[@]}" ${1+"$@"}
       )
     fi
   else
@@ -2529,19 +2720,19 @@ _cct_launch_label() {
     }
     _cct_apply_env "$tok" "$label"
     _cct_gjc_guard
-    "${command_args[@]}" "$@"
+    ${run_env[@]+"${run_env[@]}"} "${command_args[@]}" ${1+"$@"}
   fi
 }
 
 cct() {
-  local label=""
+  local label="" _CCT_LABEL_EXPLICIT=0   # 라벨을 사용자가 직접 줬는지(--resume 복원은 직접 주지 않았을 때만)
   case "${1-}" in
     help)     shift; [ "$#" -eq 0 ] || { echo "사용법: cct help" >&2; return 2; }; _cct_help; return ;;
     ls|list)  shift; [ "$#" -eq 0 ] || { echo "사용법: cct list" >&2; return 2; }; _cct_list; return ;;
     add)      shift; _cct_add "$@"; return ;;
     run)      shift
               [ -n "${1-}" ] || { echo "사용법: cct run <라벨> [claude 인자...]" >&2; return 2; }
-              label="$1"; shift
+              label="$1"; shift; _CCT_LABEL_EXPLICIT=1
               _cct_validate_label "$label" || return 2
               _cct_launch_label "$label" "$@"; return ;;
     rm)       shift; _cct_rm "$@"; return ;;
@@ -2560,7 +2751,7 @@ cct() {
               [ "${CCT_STICKY:-1}" = "0" ] || label="$(_cct_active_label)"
               [ -n "$label" ] || label="${CCT_DEFAULT_LABEL:-main}"
               _cct_validate_label "$label" || { echo "❌ 라벨 '$label' 가 유효하지 않음 (CCT_DEFAULT_LABEL/활성 프로필 확인)." >&2; return 2; } ;;
-    *)        label="$1"; shift
+    *)        label="$1"; shift; _CCT_LABEL_EXPLICIT=1
               _cct_reserved_label "$label" && { echo "❌ '$label' 는 예약어(서브커맨드)라 라벨로 쓸 수 없음." >&2; return 2; }
               _cct_validate_label "$label" || return 2 ;;
   esac
