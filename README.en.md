@@ -90,7 +90,7 @@ Subcommand names (including `fallback`) cannot be registered as new labels. Laun
 | `CCT_FIX_ONBOARDING` | `1` | Fix `hasCompletedOnboarding` in the Claude config so an env-token launch skips the login wizard. Missing, symlinked, or malformed configs are left alone and the file mode is preserved |
 | `CCT_GJC_WARN` | `1` | Warn (never delete) when gjc's stored anthropic credentials would override the env token |
 | `CCT_FALLBACK_SCRIPT` | `~/.claude/cct-fallback.sh` | Fallback helper path. If it is missing or not executable, cct warns once and launches the old way, without fallback |
-| `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `1000` (for claude launched by cct only) | How often Claude Code calls the helper again. Above 1000 the retry after a 429 can still go to the old account, so the launch warns |
+| `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `0` (for claude launched by cct only) | How often Claude Code calls the helper again. `0` re-calls it in the background on every request. Above 0 the retry after a 429 can still go to the old account, so the launch warns |
 | `CCT_FALLBACK_DEBUG` | `0` | `1` writes labels, times, and reasons only (no tokens) to `<wallet>.fallback/debug.log` |
 
 - An already-open terminal does not follow a switch made elsewhere; run `cct refresh` in that shell.
@@ -124,7 +124,7 @@ Known limits:
 - A 401 (revoked token) is not switched automatically. Claude Code keeps calling the helper with growing gaps, so move the session with a forced switch.
 - If a 429 and a forced switch land within a few seconds, cct can blame the wrong account and switch once more (the probe corrects the block).
 - In helper mode the start screen shows "API Usage Billing". Requests still follow the subscription limits (429).
-- The helper re-call behavior is undocumented in Claude Code (measured on 2.1.332, [docs/fallback-spike.md](docs/fallback-spike.md)). A new version can change how well the 2-second delay works.
+- The helper re-call behavior is undocumented in Claude Code (measured on 2.1.332, [docs/fallback-spike.md](docs/fallback-spike.md)). A new version can change how well the 3-second delay works.
 
 ## Dashboard (optional)
 
@@ -216,7 +216,7 @@ Pass a suite name, such as `bash tests/cct_test.sh install` or `bash tests/cct_t
 - **In-session utilization comes from the statusline cache (2026-09-25).** A setup-token cannot use the usage API, so instead of probe calls the dashboard attaches the cache Claude Code writes to accounts through the session-hook records.
 - **The fallback helper is attached only through `--settings` (2026-11-27).** Putting it in `~/.claude/settings.json` would make the helper override claude started outside cct. Claude Code uses only the last `--settings`, so cct merges yours into one.
 - **Automatic switching only on a 429 (2026-11-27).** A switch breaks the prompt cache, so resets, order changes, and utilization never move a running session. A 401 does not run the StopFailure hook (step 0 measurement), so it is handled by a forced switch.
-- **The helper waits 2 seconds after its first call, with a 1000 ms TTL (2026-11-27).** On a 429 Claude Code does not call the helper again, and a call made after the TTL expires uses the previous value. With a 1000 ms TTL the helper is also called on the request that got the 429; that call reads, 2 seconds later, the new account the hook wrote, so the first retry already uses it. Accepted cost: a forced switch applies from the second request, and every re-call carries 2 seconds (it runs in the background and does not block responses).
+- **The helper waits 3 seconds after its first call, with a TTL of 0 (2026-11-27).** On a 429 Claude Code does not call the helper again, and a value from a background re-call is used from the next request. With TTL 0 the helper is re-called in the background on every request; the call made on the request that got the 429 reads, 3 seconds later, the new account the hook wrote, so the first retry already uses it. The first choice, a 1000 ms TTL, skipped the helper when the 429 request came within 1 second of the previous call, and the first retry went to the old account (measured). Accepted cost: a forced switch applies from the second request, and every request starts one helper process that waits 3 seconds (it runs in the background and does not block responses).
 - **Not shipped as a Claude Code plugin (2026-09-25).** cct must change shell startup files and environment variables before claude starts, which does not fit the plugin model.
 
 ## Related projects

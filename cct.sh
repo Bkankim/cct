@@ -2330,9 +2330,9 @@ _cct_fb_helper() {
     issued="$(_cct_fb_run_get "$f" issued)"
     if [ -n "$issued" ]; then
       # 첫 호출이 아니면 StopFailure 훅이 새 계정을 적을 틈을 준다(429 를 낸 요청 때 불린 호출이
-      # 훅 기록 뒤의 상태를 읽어 첫 재시도부터 새 계정으로 가게 하는 2초).
-      delay="${CCT_FALLBACK_HELPER_DELAY:-2}"
-      case "$delay" in ''|*[!0-9.]*) delay=2 ;; esac
+      # 훅 기록 뒤의 상태를 읽어 첫 재시도부터 새 계정으로 가게 하는 3초).
+      delay="${CCT_FALLBACK_HELPER_DELAY:-3}"
+      case "$delay" in ''|*[!0-9.]*) delay=3 ;; esac
       [ "$delay" = "0" ] || _cct_system sleep "$delay" 2>/dev/null
     fi
     if _cct_fb_lock; then
@@ -3005,10 +3005,12 @@ _cct_launch_label() {
     fi
   fi
   if [ "$fb" = 1 ]; then
-    ttl="${CLAUDE_CODE_API_KEY_HELPER_TTL_MS:-1000}"
+    # TTL 0: 요청마다 헬퍼를 뒤에서 다시 부른다. 1000 이면 429 를 낸 요청이 직전 헬퍼 호출 1초 안일 때
+    # 헬퍼가 안 불려 첫 재시도가 옛 토큰으로 갔다(2026-11-27 실측).
+    ttl="${CLAUDE_CODE_API_KEY_HELPER_TTL_MS:-0}"
     case "$ttl" in
       ''|*[!0-9]*) ;;
-      *) [ "$ttl" -le 1000 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>1000) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
+      *) [ "$ttl" -le 0 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>0) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
     esac
     command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$fbjson")
     set -- ${args_kept[@]+"${args_kept[@]}"}

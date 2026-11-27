@@ -8,9 +8,9 @@
   current account gets a 429 (`"error":"rate_limit"`), the hook blocks it for 30 minutes,
   writes the first usable account from the fallback order into the run's state before any
   network call, and a background `cct usage --json` probe then extends or clears the block. The
-  helper waits 2 seconds after its first call and cct sets `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`
-  to 1000 for that claude only, so the first retry already uses the new account (measured on
-  Claude Code 2.1.332, see `docs/fallback-spike.md`). Only a 429 switches automatically: resets,
+  helper waits 3 seconds after its first call and cct sets `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`
+  to 0 for that claude only (a set value is kept, with a warning above 0), so the first retry
+  already uses the new account (measured on Claude Code 2.1.332, see `docs/fallback-spike.md`). Only a 429 switches automatically: resets,
   order changes, and utilization never move a running session, and a 401 is left to a forced
   switch. If every candidate is blocked the session stays put. The turn that got the 429 still
   fails; send it again.
