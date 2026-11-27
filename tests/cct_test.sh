@@ -3307,6 +3307,34 @@ test_fallback(){
   fb_stopfail_tests
   fb_launch_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_launch_tests zsh; fi
+  fb_wallet_tests
+}
+
+fb_wallet_tests(){
+  local sb d rf
+  echo "-- 6: add·rm·rename 이 폴백 상태를 맞춘다"
+  sb="$(mktemp -d)"; fb_setup "$sb"; d="$sb/tokens.env.fallback"; rf="$d/runs/$FB_RID"
+  printf '%s\n' beta -alpha gamma > "$d/order"
+  printf 'alpha\t0\tauth\t1000\tx\nbeta\t0\tauth\t1000\ty\n' > "$d/blocked"
+  fb_set "$rf" force alpha; fb_set "$rf" issued alpha
+  fbw(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"; }
+  fbw 'cct rename alpha omega' >/dev/null 2>&1
+  chk "rename: order 위치·제외 유지" "$(printf 'beta\n-omega\ngamma')" "$(cat "$d/order")"
+  chk "rename: blocked 라벨 변경" "beta,omega" "$(cut -f1 "$d/blocked" | sort | paste -sd, -)"
+  chk "rename: 런 label" "omega" "$(fb_get "$rf" label)"
+  chk "rename: 런 force" "omega" "$(fb_get "$rf" force)"
+  chk "rename: 런 issued" "omega" "$(fb_get "$rf" issued)"
+  fbw 'cct rm beta --force' >/dev/null 2>&1
+  chk "rm: order 에서 지움" "$(printf -- '-omega\ngamma')" "$(cat "$d/order")"
+  chk "rm: blocked 에서 지움" "omega" "$(cut -f1 "$d/blocked")"
+  fbw "printf '%s\\n' fb-tok-new | cct add omega" >/dev/null 2>&1
+  chk "add 성공: 그 라벨 막힘 지움" "" "$(cat "$d/blocked")"
+  chk "상태 파일 mode 600 유지" "600" "$(wallet_mode "$d/order")"
+  rm -rf "$d"
+  fbw "printf '%s\\n' fb-tok-x | cct add newone" >/dev/null 2>&1
+  chk "상태 디렉터리가 없으면 만들지 않음" "no" "$([ -e "$d" ] && echo yes || echo no)"
+  unset -f fbw
+  rm -rf "$sb"
 }
 
 # 가짜 claude: 인자는 한 줄씩 $FBC_LOG 에, 런 관련 env 는 $FBC_LOG.env 에, 토큰은 $FBC_LOG.tok 에(누출 검사와 분리).

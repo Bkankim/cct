@@ -741,6 +741,8 @@ _cct_wallet_mutate() (
     transaction_pending=0
     trap '_cct_wallet_on_signal' HUP INT TERM
   fi
+  # 폴백 상태 정합(지갑 잠금 안에서 폴백 잠금, 한 방향). 실패해도 지갑 변경은 유지한다.
+  _cct_fb_on_wallet_change "$operation" "$old_label" "$new_label" || true
   [ -z "$active_action" ] || success_rc=10
   trap '' HUP INT TERM
   trap - EXIT
@@ -2178,6 +2180,46 @@ _cct_fb_pick_next() {  # $1 실패 라벨(없으면 빈 값 - 시작 라벨 고�
 $lines
 EOF
   return 1
+}
+
+# 지갑 변경(add·rm·rename) 뒤 폴백 상태를 맞춘다. 상태 디렉터리가 없으면 아무것도 안 한다.
+#   store  : 그 라벨의 막힘을 지운다(새 토큰).
+#   remove : order·blocked 에서 지운다. 그 라벨을 쓰는 런은 다음 헬퍼 호출의 사다리로 대체된다.
+#   rename : order(위치·제외 유지)·blocked·런 파일의 label/force/issued 를 바꾼다.
+_cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
+  local op="$1" old="$2" new="${3-}" d f name k rc=0
+  d="$(_cct_fb_dir)"
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  _cct_fb_lock || return 1
+  case "$op" in
+    store)
+      [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
+      ;;
+    remove)
+      if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
+        _cct_system awk -v o="$old" '{ sub(/\r$/, "") } $0 != o && $0 != "-" o { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
+      fi
+      [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
+      ;;
+    rename)
+      if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
+        _cct_system awk -v o="$old" -v n="$new" '{ sub(/\r$/, "") } $0 == o { print n; next } $0 == "-" o { print "-" n; next } { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
+      fi
+      if [ -f "$d/blocked" ] && [ ! -L "$d/blocked" ]; then
+        _cct_system awk -F '\t' -v o="$old" -v n="$new" 'BEGIN { OFS = "\t" } $1 == o { $1 = n } { print }' "$d/blocked" | _cct_fb_write "$d/blocked" || rc=1
+      fi
+      _cct_system ls -1 "$d/runs" 2>/dev/null | while IFS= read -r name; do
+        _cct_fb_valid_run "$name" || continue
+        f="$d/runs/$name"
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        for k in label force issued; do
+          [ "$(_cct_fb_run_get "$f" "$k")" != "$old" ] || _cct_fb_run_set "$f" "$k=$new"
+        done
+      done
+      ;;
+  esac
+  _cct_fb_unlock
+  return "$rc"
 }
 
 # ── 런 파일 (runs/<런ID>) ─────────────────────────────────────────────
