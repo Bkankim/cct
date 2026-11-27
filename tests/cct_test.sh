@@ -3318,6 +3318,7 @@ test_fallback(){
   fb_wallet_tests
   fb_cmd_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_cmd_tests zsh; fi
+  fb_numeric_label_tests
   fb_hook_tests
   fb_install_tests
   fb_leak_tests
@@ -3412,6 +3413,33 @@ fb_install_tests(){
   chk_not_has "폴백 헬퍼 실패면 완료 안내 없음" "설치 완료" "$cap"
   chk "폴백 헬퍼 임시 파일 정리" "0" "$(find "$H/.claude" -maxdepth 1 -name '.cct-fallback.sh.install.*' | wc -l | tr -d ' ')"
   rm -rf "$H"
+}
+
+# 라벨 "1" 과 "01" 은 다른 계정이다(awk 숫자 비교 금지).
+fb_numeric_label_tests(){
+  local sb d
+  echo "-- 라벨은 문자열로 비교한다 (1 과 01)"
+  sb="$(mktemp -d)"; d="$sb/tokens.env.fallback"
+  write_account_fixture "$sb/tokens.env" 'CCT_TOKEN_1=fb-tok-one' '#cctlabel:CCT_TOKEN_1=1' \
+    'CCT_TOKEN_01=fb-tok-zone' '#cctlabel:CCT_TOKEN_01=01' 'CCT_TOKEN_X=fb-tok-x' '#cctlabel:CCT_TOKEN_X=x'
+  mkdir -p "$d/runs"; chmod 700 "$d" "$d/runs"
+  printf '%s\n' 01 1 x > "$d/order"
+  printf '01\t0\tauth\t1000\tq\n' > "$d/blocked"
+  fbn(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"; }
+  fbn '_cct_fb_is_blocked 1'; chk "01 막힘이 1 을 막지 않음" "1" "$?"
+  chk "1 의 막힘 줄 없음" "" "$(fbn '_cct_fb_blocked_line 1')"
+  fbn '_cct_fb_lock && _cct_fb_blocked_put 1 0 auth 1000 z; _cct_fb_unlock'
+  chk "1 막힘을 적어도 01 줄은 남음" "01,1" "$(cut -f1 "$d/blocked" | sort | paste -sd, -)"
+  fbn 'cct rename 1 one' >/dev/null 2>&1
+  chk "rename 1 → one 이 01 을 건드리지 않음(order)" "$(printf '01\none\nx')" "$(cat "$d/order")"
+  chk "rename 1 → one 이 01 을 건드리지 않음(blocked)" "01,one" "$(cut -f1 "$d/blocked" | sort | paste -sd, -)"
+  fbn 'cct rm one --force' >/dev/null 2>&1
+  printf '%s\n' 01 1 x > "$d/order"
+  printf '%s\n' 'CCT_TOKEN_1=fb-tok-one' '#cctlabel:CCT_TOKEN_1=1' >> "$sb/tokens.env"
+  fbn 'cct rm 1 --force' >/dev/null 2>&1
+  chk "rm 1 이 01 을 지우지 않음" "$(printf '01\nx')" "$(cat "$d/order")"
+  unset -f fbn
+  rm -rf "$sb"
 }
 
 fb_cmd_tests(){

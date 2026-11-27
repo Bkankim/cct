@@ -2115,12 +2115,13 @@ _cct_fb_order_store() {
   _cct_system awk -F '\t' 'NF >= 2 { if ($2 == "0") print "-" $1; else print $1 }' | _cct_fb_write "$(_cct_fb_dir)/order"
 }
 
+# 라벨은 awk 에서 늘 문자열로 비교한다($1 "" == l ""). 그냥 == 는 "1" 과 "01" 을 같게 본다.
 # blocked 줄: 라벨<TAB>해제epoch(0=무기한)<TAB>사유<TAB>기록epoch<TAB>토큰지문(sha256 앞 12자)
 _cct_fb_blocked_line() {  # $1 라벨 → 그 라벨의 줄(없으면 빈 출력)
   local f
   f="$(_cct_fb_dir)/blocked"
   [ -f "$f" ] && [ ! -L "$f" ] || return 0
-  _cct_system awk -F '\t' -v l="$1" '$1 == l { line = $0 } END { if (line != "") print line }' "$f" 2>/dev/null
+  _cct_system awk -F '\t' -v l="$1" '$1 "" == l "" { line = $0 } END { if (line != "") print line }' "$f" 2>/dev/null
 }
 
 _cct_fb_is_blocked() {  # $1 라벨 [$2 now] → rc 0 막힘(무기한 또는 해제 전)
@@ -2142,7 +2143,7 @@ _cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문]
   now="$(_cct_fb_now)"
   {
     [ ! -f "$f" ] || _cct_system awk -F '\t' -v l="$1" -v now="$now" '
-      $1 == l { next }
+      $1 "" == l "" { next }
       NF < 4 || $2 !~ /^[0-9]+$/ { next }
       $2 != "0" && ($2 + 0) <= (now + 0) { next }
       { print }
@@ -2202,16 +2203,16 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
       ;;
     remove)
       if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
-        _cct_system awk -v o="$old" '{ sub(/\r$/, "") } $0 != o && $0 != "-" o { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
+        _cct_system awk -v o="$old" '{ sub(/\r$/, "") } $0 "" != o "" && $0 != "-" o { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
       fi
       [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
       ;;
     rename)
       if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
-        _cct_system awk -v o="$old" -v n="$new" '{ sub(/\r$/, "") } $0 == o { print n; next } $0 == "-" o { print "-" n; next } { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
+        _cct_system awk -v o="$old" -v n="$new" '{ sub(/\r$/, "") } $0 "" == o "" { print n; next } $0 == "-" o { print "-" n; next } { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
       fi
       if [ -f "$d/blocked" ] && [ ! -L "$d/blocked" ]; then
-        _cct_system awk -F '\t' -v o="$old" -v n="$new" 'BEGIN { OFS = "\t" } $1 == o { $1 = n } { print }' "$d/blocked" | _cct_fb_write "$d/blocked" || rc=1
+        _cct_system awk -F '\t' -v o="$old" -v n="$new" 'BEGIN { OFS = "\t" } $1 "" == o "" { $1 = n } { print }' "$d/blocked" | _cct_fb_write "$d/blocked" || rc=1
       fi
       _cct_system ls -1 "$d/runs" 2>/dev/null | while IFS= read -r name; do
         _cct_fb_valid_run "$name" || continue
