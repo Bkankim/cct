@@ -2343,6 +2343,9 @@ _cct_fb_helper() {
       if [ -z "$pid" ] && [ -n "${CCT_FB_CALLER_PID-}" ]; then
         sets="pid=$CCT_FB_CALLER_PID
 pid_start=$(_cct_fb_pid_start "$CCT_FB_CALLER_PID")"
+      fi
+      # cwd 는 pid 와 따로 본다(SessionStart 훅이 pid 를 먼저 채워도 cwd 는 비어 있을 수 있다).
+      if [ -z "$(_cct_fb_run_get "$f" cwd)" ]; then
         case "$PWD" in *"
 "*) ;; *) sets="$sets
 cwd=$PWD" ;; esac
@@ -2516,8 +2519,8 @@ history=$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$next" "$now" rate
 
 # 세션 훅(SessionStart)에서: 기록할 라벨을 stdout 으로. 런 pid 가 비었거나 claude PID 와 같을 때만
 # 런의 지금 label 을 내고 session_id(비었거나 clear·resume 일 때)·pid 를 채운다. 그 밖은 CCT_LABEL.
-_cct_fb_session() {  # $1 claude PID $2 session_id $3 source
-  local cpid="${1-}" sid="${2-}" src="${3-}" rid="${CCT_RUN_ID-}" f pid label rsid sets now
+_cct_fb_session() {  # $1 claude PID $2 session_id $3 source [$4 cwd]
+  local cpid="${1-}" sid="${2-}" src="${3-}" hcwd="${4-}" rid="${CCT_RUN_ID-}" f pid label rsid sets now
   case "$sid" in *[!A-Za-z0-9-]*) sid="" ;; esac
   case "$cpid" in ''|*[!0-9]*) cpid="" ;; esac
   label="${CCT_LABEL-}"
@@ -2542,6 +2545,12 @@ session_id=$sid" ;;
 pid=$cpid
 pid_start=$(_cct_fb_pid_start "$cpid")"
         fi
+        case "$hcwd" in
+          /*"
+"*|"") ;;
+          /*) [ -n "$(_cct_fb_run_get "$f" cwd)" ] || sets="$sets
+cwd=$hcwd" ;;
+        esac
         _cct_fb_run_set "$f" "$sets"
         pid="$(_cct_fb_run_get "$f" label)"
         ! _cct_label_is_valid "$pid" || label="$pid"

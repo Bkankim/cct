@@ -3368,6 +3368,7 @@ fb_hook_tests(){
   chk_has "런이 있으면 런 label 로 기록" '"label":"gamma","source":"startup"' "$(cat "$sb/s.jsonl")"
   chk "훅이 session_id 채움" "$sid" "$(fb_get "$rf" session_id)"
   chk "훅이 pid 채움(claude = 훅의 부모)" "$$" "$(fb_get "$rf" pid)"
+  chk "훅이 cwd 채움(훅 입력의 cwd)" "/w" "$(fb_get "$rf" cwd)"
   fbk compact 11111111-aaaa-4bbb-8ccc-1234567890ab
   chk_has "compact 도 런 label(시작 계정 재기록 금지)" '"label":"gamma","source":"compact"' "$(tail -n 1 "$sb/s.jsonl")"
   chk "compact 는 session_id 유지" "$sid" "$(fb_get "$rf" session_id)"
@@ -3826,6 +3827,11 @@ fb_helper_tests(){
   out="$(fbh)"
   chk "둘째 호출도 같은 계정" "fb-tok-alpha" "$out"
   chk "prev_issued 기록" "alpha" "$(fb_get "$rf" prev_issued)"
+
+  echo "-- 3: pid 가 이미 있어도(SessionStart 가 먼저) cwd 가 없으면 helper 가 채운다"
+  awk '!/^(cwd|issued)=/' "$rf" > "$rf.t" && mv "$rf.t" "$rf"
+  fbh >/dev/null
+  chk "pid 있고 cwd 없음 → helper 가 cwd 기록" "$PWD" "$(fb_get "$rf" cwd)"
 
   echo "-- 3: 첫 호출이 아니면 3초 기다린 뒤 읽는다(기본값)"
   t0="$(date +%s)"

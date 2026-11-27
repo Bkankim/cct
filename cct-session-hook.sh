@@ -20,6 +20,8 @@ field() {  # 평탄한 "key":"value" 문자열 필드만 추출 (jq 의존 없�
 sid="$(field session_id)"
 src="$(field source)"
 cwd="$(field cwd)"
+# cwd 는 경로라 문자 집합을 좁힐 수 없다. JSON 이스케이프(\)가 섞였으면 되살릴 수 없으니 비운다.
+case "$cwd" in *\\*) cwd="" ;; esac
 
 label="${CCT_LABEL:-}"
 # 폴백 런: 런의 지금 계정(폴백 뒤 compact·resume 이 시작 계정을 다시 적지 않게).
@@ -27,7 +29,7 @@ if [ -n "${CCT_RUN_ID:-}" ]; then
   case "$0" in */*) hook_dir="${0%/*}" ;; *) hook_dir="." ;; esac
   fbs="${CCT_FALLBACK_SCRIPT:-$hook_dir/cct-fallback.sh}"
   if [ -f "$fbs" ] && [ -x "$fbs" ]; then
-    run_label="$("$fbs" session "$PPID" "$sid" "$src" 2>/dev/null </dev/null)"
+    run_label="$("$fbs" session "$PPID" "$sid" "$src" "$cwd" 2>/dev/null </dev/null)"
     case "$run_label" in ""|*[!a-z0-9_]*) ;; *) label="$run_label" ;; esac
   fi
 fi
@@ -36,8 +38,6 @@ fi
 case "$label" in ""|*[!a-z0-9_]*) exit 0 ;; esac
 case "$sid" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
 case "$src" in *[!a-z_]*) exit 0 ;; esac
-# cwd 는 경로라 문자 집합을 좁힐 수 없다. JSON 이스케이프(\)가 섞였으면 되살릴 수 없으니 비운다.
-case "$cwd" in *\\*) cwd="" ;; esac
 
 {
   umask 077
