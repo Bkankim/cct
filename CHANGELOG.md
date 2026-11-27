@@ -24,7 +24,7 @@
   label is replaced, with a warning, by the first usable account in the order. Without a label,
   `--resume <id>` / `--resume=<id>` / `-r <id>` starts on that session's last account from
   `cct-sessions.jsonl`. A user `--settings` (argument or `CCT_CLAUDE_FLAGS`, JSON or file) is
-  merged into one; if it already has `apiKeyHelper`, cct warns and runs without fallback. If the
+  merged into one and passed as a 0600 file in the run's state directory, never as JSON in argv; if it already has `apiKeyHelper`, cct warns and runs without fallback. If the
   helper is missing (`CCT_FALLBACK_SCRIPT`, default `~/.claude/cct-fallback.sh`), cct warns once
   and launches the old way. `CCT_FALLBACK_DEBUG=1` logs labels, times, and reasons only.
 - **Session hook** records the run's current account (so compact/resume after a fallback do not

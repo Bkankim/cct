@@ -2891,7 +2891,7 @@ _cct_fb_gc() {
     [ -n "$t" ] || t="$(_cct_fb_run_get "$f" created)"
     case "$t" in ''|*[!0-9]*) t=0 ;; esac
     [ $((now - t)) -gt 86400 ] || continue
-    _cct_system rm -f -- "$f" 2>/dev/null
+    _cct_system rm -f -- "$f" "$f.settings.json" 2>/dev/null
   done
   return 0
 }
@@ -3008,7 +3008,10 @@ _cct_launch_label() {
     return 1
   fi
   if [ "$fb" = 1 ]; then
-    if ! rid="$(_cct_fb_new_run_id)" || ! _cct_fb_launch_prepare "$label" "$rid"; then
+    # 설정 JSON 은 argv 에 싣지 않고(사용자 설정의 env 등 비밀이 ps 에 보이지 않게) 런 상태 디렉터리의
+    # 0600 파일로 넘긴다. 런 파일이 정리될 때 함께 지운다.
+    if ! rid="$(_cct_fb_new_run_id)" || ! _cct_fb_launch_prepare "$label" "$rid" ||
+      ! builtin printf '%s\n' "$fbjson" | _cct_fb_write "$(_cct_fb_run_file "$rid").settings.json"; then
       echo "⚠️  폴백 상태를 만들지 못함($(_cct_fb_dir)) — 폴백 없이 실행" >&2
       fb=0
     fi
@@ -3021,7 +3024,7 @@ _cct_launch_label() {
       ''|*[!0-9]*) ;;
       *) [ "$ttl" -le 0 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>0) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
     esac
-    command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$fbjson")
+    command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$(_cct_fb_abs "$(_cct_fb_run_file "$rid").settings.json")")
     set -- ${args_kept[@]+"${args_kept[@]}"}
     # 런 ID·지갑 경로·TTL 은 claude 프로세스에만 준다(사용자 셸에 export 하지 않는다).
     run_env=(/usr/bin/env "CCT_RUN_ID=$rid" "CCT_ENV_FILE=$(_cct_fb_abs "$CCT_ENV_FILE")"

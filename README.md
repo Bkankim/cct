@@ -114,7 +114,7 @@ cct로 켠 Claude Code 세션이 지금 계정에서 429(사용량 초과)를 �
 
 동작 방식: cct는 claude를 띄울 때 `--settings`로 `apiKeyHelper`(`cct-fallback.sh helper`)와 `StopFailure` 훅(`cct-fallback.sh stopfail`)을 붙인다. `~/.claude/settings.json`에는 아무것도 더하지 않는다. 사용자가 `--settings`를 주면(인자·`CCT_CLAUDE_FLAGS`, JSON 문자열·파일 경로) 하나로 합쳐 넘기고, 그 안에 `apiKeyHelper`가 이미 있으면 경고 뒤 폴백 없이 그것을 따른다. 런 ID(`CCT_RUN_ID`), 지갑 경로, 헬퍼 TTL은 claude 프로세스에만 넘기고 사용자 셸에는 export하지 않는다.
 
-상태는 지갑 파일 옆 `<지갑>.fallback/`(디렉터리 `700`, 파일 `600`)에 있다. `order`(한 줄에 라벨 하나, 제외는 `-라벨`), `blocked`(라벨·해제 시각·사유·기록 시각·토큰 지문 sha256 앞 12자), `runs/<런ID>`(지금 계정·이력·claude PID·폴더)다. 토큰 값은 어떤 상태 파일에도 쓰지 않는다. 죽은 런 파일은 하루 뒤 `cct <라벨>`·`cct fallback` 때 정리된다.
+상태는 지갑 파일 옆 `<지갑>.fallback/`(디렉터리 `700`, 파일 `600`)에 있다. `order`(한 줄에 라벨 하나, 제외는 `-라벨`), `blocked`(라벨·해제 시각·사유·기록 시각·토큰 지문 sha256 앞 12자), `runs/<런ID>`(지금 계정·이력·claude PID·폴더)와 claude에 `--settings`로 넘기는 `runs/<런ID>.settings.json`이다. 설정 JSON은 argv에 싣지 않는다(사용자 설정의 `env` 같은 값이 프로세스 목록에 보이지 않게). 토큰 값은 어떤 상태 파일에도 쓰지 않는다. 죽은 런 파일은 하루 뒤 `cct <라벨>`·`cct fallback` 때 정리된다.
 
 알려진 한계:
 

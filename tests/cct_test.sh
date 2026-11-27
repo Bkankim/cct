@@ -12,7 +12,9 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # 실행 시험이 실제 HOME 의 설치본 유무에 흔들리지 않게 폴백 헬퍼는 리포 사본으로 고정한다.
 export CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh"
 # cct 가 claude 앞에 붙이는 인자(--settings 와 헬퍼 JSON). 정확한 인자 목록 기대값에 쓴다.
-FB_SETTINGS_ARG="--settings {\"apiKeyHelper\":\"$CCT_FALLBACK_SCRIPT helper\",\"hooks\":{\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$CCT_FALLBACK_SCRIPT stopfail\",\"timeout\":10}]}]}}"
+# 설정 JSON 은 argv 가 아니라 런 상태 디렉터리의 0600 파일 경로로 넘긴다(경로의 런 ID 는 매번 달라 <SETTINGS> 로 바꿔 비교).
+FB_SETTINGS_ARG="--settings <SETTINGS>"
+fb_norm(){ sed -E 's#--settings [^ ]*/runs/[0-9a-f]{16}\.settings\.json#--settings <SETTINGS>#g'; }
 PASS=0; FAIL=0
 chk(){ # name expected actual
   if [ "$2" = "$3" ]; then printf '  PASS %s\n' "$1"; PASS=$((PASS+1))
@@ -1596,7 +1598,7 @@ test_accounts(){
   echo "-- characterization: normal labels and sticky selection"
   cap="$(cct alpha --version 2>&1 >/dev/null)"; rc=$?
   chk "characterization direct label launch rc=0" "0" "$rc"
-  chk_has "characterization direct label forwards args" "args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --version] argc=[4]" "$cap"
+  chk_has "characterization direct label forwards args" "args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --version] argc=[4]" "$(printf '%s' "$cap" | fb_norm)"
   chk_has "characterization direct label injects token" "tok=[fixture-alpha]" "$cap"
   export CCT_STICKY=1
   cct alpha --version >/dev/null 2>&1; rc=$?
@@ -1780,7 +1782,7 @@ SHIM
   direct="$(cct alpha --version 2>&1)"
   explicit="$(cct run alpha --version 2>&1)"
   chk "run normal rc=0" "0" "$?"
-  chk "run and direct output are identical" "$direct" "$explicit"
+  chk "run and direct output are identical" "$(printf '%s' "$direct" | fb_norm)" "$(printf '%s' "$explicit" | fb_norm)"
   cap="$(cct run rm --version 2>&1)"
   chk_has "run escapes reserved legacy label" "tok=[fixture-legacy-rm]" "$cap"
   # use 는 이제 서브커맨드 예약어다. 레거시 지갑에 남은 use 라벨은 run 으로만 실행된다.
@@ -1802,7 +1804,7 @@ SHIM
   rm -f "$CCT_ACTIVE_FILE"
   unset CLAUDE_CODE_OAUTH_TOKEN
   explicit="$(cct run beta --version 2>&1)"
-  chk "sticky run and direct output are identical" "$direct" "$explicit"
+  chk "sticky run and direct output are identical" "$(printf '%s' "$direct" | fb_norm)" "$(printf '%s' "$explicit" | fb_norm)"
   chk "sticky run and direct active state match" "$active_before" "$(cat "$CCT_ACTIVE_FILE" 2>/dev/null)"
   chk "sticky run and direct env match" "$env_before" "${CLAUDE_CODE_OAUTH_TOKEN:-}"
   chk "sticky active file mode 600" "600" "$(wallet_mode "$CCT_ACTIVE_FILE")"
@@ -1902,7 +1904,7 @@ SHIM
   )"; rc=$?
   chk "fixture F3 non-version flow -> 0" "0" "$rc"
   chk_has "fixture non-version flow keeps argv" \
-    "CLAUDE args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --model sonnet]" "$cap"
+    "CLAUDE args=[--dangerously-skip-permissions $FB_SETTINGS_ARG --model sonnet]" "$(printf '%s' "$cap" | fb_norm)"
   chk_has "fixture non-version flow reports auth presence only" "auth=[set]" "$cap"
   chk_not_has "fixture non-version flow never prints credential" "fixture-token-main" "$cap"
   bash "$REPO/tests/cct_test.sh" fixture "$fixture_target" >/dev/null 2>&1
@@ -2334,20 +2336,20 @@ test_runtime_regressions(){
     bash -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
   chk "Bash 3 set -u whitespace-only flags launch -> 0" "0" "$rc"
   chk_has "Bash 3 whitespace-only flags append no argv" \
-    "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$out"
+    "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$(printf '%s' "$out" | fb_norm)"
   if command -v zsh >/dev/null 2>&1; then
     out="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" \
       CCT_SKIP_PERMS=0 CCT_STICKY=0 CCT_CLAUDE_FLAGS='--extra-flag' \
       zsh -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
     chk "Zsh nounset opt-out launch -> 0" "0" "$rc"
     chk_has "Zsh launch preserves exact extra flag and user argv" \
-      "args=[--extra-flag $FB_SETTINGS_ARG --model sonnet] argc=[5]" "$out"
+      "args=[--extra-flag $FB_SETTINGS_ARG --model sonnet] argc=[5]" "$(printf '%s' "$out" | fb_norm)"
     out="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" \
       CCT_SKIP_PERMS=0 CCT_STICKY=0 CCT_CLAUDE_FLAGS=' 	  ' \
       zsh -uc ". '$REPO/cct.sh'; cct --model sonnet" 2>&1)"; rc=$?
     chk "Zsh nounset whitespace-only flags launch -> 0" "0" "$rc"
     chk_has "Zsh whitespace-only flags append no argv" \
-      "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$out"
+      "args=[$FB_SETTINGS_ARG --model sonnet] argc=[4]" "$(printf '%s' "$out" | fb_norm)"
   fi
 
   echo "-- errexit+pipefail: failed version probe is status data, not shell control flow"
@@ -3423,6 +3425,7 @@ fb_cmd_tests(){
     'cwd=/work/my "proj"' 'issued=beta' 'created=999990000' 'updated=999999000' 'history=alpha@999990000:start beta@999995000:rate_limit' > "$d/runs/$live"
   printf '%s\n' 'label=alpha' 'pid=999999' 'pid_start=Thu Jan  1 00:00:00 1970' 'cwd=/w/dead' 'created=999990000' 'updated=999990000' > "$d/runs/$dead"
   printf '%s\n' 'label=alpha' 'pid=999999' 'pid_start=x' 'cwd=/w/old' 'created=999000000' 'updated=999000000' > "$d/runs/$old"
+  printf '{}\n' > "$d/runs/$old.settings.json"
   chmod 600 "$d"/runs/*
   printf '%s\n' alpha beta -gamma > "$d/order"
   printf 'beta\t1000003600\trate_limit\t1000000000\tx\nalpha\t999990000\trate_limit\t999980000\tx\n' > "$d/blocked"
@@ -3443,6 +3446,7 @@ fb_cmd_tests(){
   chk_has "show: 세션 앞 8자" "0b1c2d3e" "$out"
   chk_has "show: 폴더 이름" 'my "proj"' "$out"
   chk "show: 하루 넘은 죽은 런 정리" "no" "$([ -e "$d/runs/$old" ] && echo yes || echo no)"
+  chk "show: 정리한 런의 설정 파일도 지움" "no" "$([ -e "$d/runs/$old.settings.json" ] && echo yes || echo no)"
   chk "show: 최근 죽은 런은 남김" "yes" "$([ -e "$d/runs/$dead" ] && echo yes || echo no)"
   chk "show: 산 런은 남김" "yes" "$([ -e "$d/runs/$live" ] && echo yes || echo no)"
   json="$(fbc '--json')"
@@ -3547,7 +3551,7 @@ SHIM
 
 # 실행 경로: $1 = bash|zsh. 셸 하나에서 cct.sh 를 source 하고 여러 번 실행한 뒤 셸 상태를 찍는다.
 fb_launch_tests(){
-  local sh="$1" sb out rc rid json fbsp="$REPO/cct-fallback.sh" log
+  local sh="$1" sb out rc rid json sf fbsp="$REPO/cct-fallback.sh" log
   echo "-- 5($sh): 실행 - 런 ID·TTL·지갑 경로는 claude 에만, --settings 로만 헬퍼, 시작 라벨"
   sb="$(mktemp -d)"; fb_setup "$sb"; rm -rf "$sb/tokens.env.fallback"; fb_mk_claude "$sb/bin"
   log="$sb/claude.log"
@@ -3569,8 +3573,12 @@ fb_launch_tests(){
   chk "$sh: claude 활성 파일 경로" "ACTF=$sb/active" "$(grep '^ACTF=' "$log.env")"
   chk "$sh: 시작 토큰 alpha" "fb-tok-alpha" "$(cat "$log.tok")"
   chk "$sh: 인자 = 권한 플래그, --settings JSON, 사용자 인자" "ARG=--dangerously-skip-permissions|ARG=--settings|ARG=--model|ARG=m" \
-    "$(grep -v '^ARG={' "$log" | paste -sd'|' -)"
-  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+    "$(grep -v '^ARG=/' "$log" | paste -sd'|' -)"
+  sf="$(fb_settings_file "$log")"
+  chk "$sh: --settings 는 런 상태 디렉터리의 파일" "$sb/tokens.env.fallback/runs/$rid.settings.json" "$sf"
+  chk "$sh: 설정 파일 mode 600" "600" "$(wallet_mode "$sf")"
+  chk "$sh: argv 에 JSON 없음" "0" "$(grep -c '^ARG={' "$log")"
+  json="$(cat "$sf")"
   chk "$sh: --settings JSON 의 apiKeyHelper" "$fbsp helper" \
     "$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiKeyHelper"])' 2>&1)"
   chk "$sh: --settings JSON 의 StopFailure 훅" "$fbsp stopfail" \
@@ -3635,14 +3643,15 @@ fb_launch_tests(){
   echo "-- 5($sh): 사용자 --settings 는 하나로 합치고, apiKeyHelper 가 있으면 폴백 없이 따른다"
   fbl "cct alpha --settings '{\"model\":\"x\",\"hooks\":{\"StopFailure\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo u\"}]}]}}'" >/dev/null
   chk "$sh: --settings 는 하나만" "1" "$(grep -c '^ARG=--settings$' "$log")"
-  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+  json="$(cat "$(fb_settings_file "$log")")"
   chk "$sh: 합친 JSON: 사용자 키 보존·훅 둘·헬퍼" "x|echo u,$fbsp stopfail|$fbsp helper" \
     "$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["model"]+"|"+",".join(h["command"] for g in d["hooks"]["StopFailure"] for h in g["hooks"])+"|"+d["apiKeyHelper"])' 2>&1)"
-  printf '%s\n' '{"model":"fromfile"}' > "$sb/user-settings.json"
+  printf '%s\n' '{"model":"fromfile","env":{"SECRET_X":"user-secret-value"}}' > "$sb/user-settings.json"
   fbl "CCT_CLAUDE_FLAGS='--settings $sb/user-settings.json' cct alpha" >/dev/null
-  json="$(sed -n 's/^ARG=\({.*\)$/\1/p' "$log")"
+  json="$(cat "$(fb_settings_file "$log")")"
   chk "$sh: 파일 경로 --settings 도 합침" "fromfile|$fbsp helper" \
     "$(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["model"]+"|"+d["apiKeyHelper"])' 2>&1)"
+  chk "$sh: 사용자 설정의 비밀 값이 argv 에 없음" "0" "$(grep -c 'user-secret-value' "$log")"
   out="$(fbl "cct alpha --settings='{\"apiKeyHelper\":\"/usr/bin/true\"}'")"
   chk_has "$sh: 사용자 apiKeyHelper 경고" "apiKeyHelper" "$out"
   chk "$sh: 사용자 apiKeyHelper 그대로 전달" "ARG=--settings={\"apiKeyHelper\":\"/usr/bin/true\"}" "$(grep '^ARG=--settings' "$log")"
@@ -3804,6 +3813,7 @@ fb_setup(){
   printf '%s\n' 'label=alpha' 'start_label=alpha' 'created=1000' 'history=alpha@1000:start' > "$sb/tokens.env.fallback/runs/$FB_RID"
   chmod 600 "$sb/tokens.env.fallback/order" "$sb/tokens.env.fallback/runs/$FB_RID"
 }
+fb_settings_file(){ sed -n '/^ARG=--settings$/{n;s/^ARG=//p;}' "$1"; }
 fb_get(){ awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1"; }
 fb_set(){ # $1 run file, $2 key, $3 value (시험 전용 직접 수정)
   awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { next } { print } END { print k "=" v }' "$1" > "$1.t" && mv "$1.t" "$1"
