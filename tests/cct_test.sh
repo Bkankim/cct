@@ -3781,6 +3781,20 @@ fb_stopfail_tests(){
   chk "프로브가 만료를 거부 창의 가장 늦은 reset 으로" "alpha	1000135000	rate_limit	1000000000" "$(printf '%s\n' "$bl" | cut -f1-4)"
   chk "막힘 줄에 토큰 지문" "$(printf '%s' fb-tok-alpha | shasum -a 256 | cut -c1-12)" "$(printf '%s\n' "$bl" | cut -f5)"
 
+  echo "-- 4: /clear 뒤(훅 없음) 입력 session_id 가 다르고 런 pid 가 호출자면 session_id 를 고친다"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked" "$sb/sessions.jsonl"
+  fb_set "$rf" pid "$$"
+  printf '%s' '{"session_id":"99999999-aaaa-4bbb-8ccc-1234567890ab","error":"rate_limit"}' > "$sb/in.json"
+  fbs < "$sb/in.json" >/dev/null 2>&1
+  chk "pid 일치: session_id 갱신" "99999999-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
+  chk_has "전환 줄은 새 session_id" '"session_id":"99999999-aaaa-4bbb-8ccc-1234567890ab","label":"beta"' "$(cat "$sb/sessions.jsonl" 2>/dev/null)"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
+  fb_set "$rf" pid 1
+  printf '%s' '{"session_id":"88888888-aaaa-4bbb-8ccc-1234567890ab","error":"rate_limit"}' > "$sb/in.json"
+  fbs < "$sb/in.json" >/dev/null 2>&1
+  chk "pid 다름: session_id 그대로" "99999999-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
+  fb_set "$rf" pid ""
+
   echo "-- 4: 프로브 판정 - 거부 없음은 해제, 프리미엄만 429 는 7d reset, 과거 reset·실패는 기본 30분"
   fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
   printf '%s' "$rl" | fbs FB_CURL_MODE=allowed >/dev/null 2>&1

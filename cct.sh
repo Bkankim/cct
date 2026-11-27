@@ -2467,7 +2467,7 @@ _cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록epoch (네트워크 1회)
 # 2) 잠금 안에서 바로(네트워크 없이) 실패 계정을 30분 막고, 다음 계정을 런 label·history·jsonl 에 적는다.
 # 3) 그 뒤 분리된 백그라운드에서 실패 계정 프로브 1회로 만료를 고친다.
 _cct_fb_stopfail() {
-  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid
+  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid rpid
   input="$(_cct_system cat 2>/dev/null)"
   [ "$(_cct_fb_json_str "$input" error)" = "rate_limit" ] || return 0
   _cct_fb_valid_run "$rid" || return 0
@@ -2489,7 +2489,11 @@ _cct_fb_stopfail() {
     if [ -n "$ff" ] && [ $((now - fa)) -le 10 ]; then failed="$ff"; switch=0; fi ;;
   esac
   sets="updated=$now"
-  if [ -z "$rsid" ] && [ -n "$sid" ]; then
+  # session_id: 비었으면 채우고, /clear 뒤처럼 입력과 다르면 런의 claude(pid 일치)가 부른 경우에만 바꾼다
+  # (SessionStart 훅이 없을 때도 전환 줄이 지금 세션에 붙게).
+  rpid="$(_cct_fb_run_get "$f" pid)"
+  if [ -n "$sid" ] && [ "$sid" != "$rsid" ] &&
+    { [ -z "$rsid" ] || { [ -n "$rpid" ] && [ "$rpid" = "${CCT_FB_CALLER_PID-}" ]; }; }; then
     sets="$sets
 session_id=$sid"
     rsid="$sid"
