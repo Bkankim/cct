@@ -3726,6 +3726,19 @@ fb_launch_tests(){
   chk "$sh: 헬퍼 없으면 예전 인자" "ARG=--dangerously-skip-permissions|ARG=--model|ARG=m" "$(paste -sd'|' - < "$log")"
   chk "$sh: 헬퍼 없으면 런 ID 없음" "RUN=<unset>" "$(grep '^RUN=' "$log.env")"
   chk "$sh: 헬퍼 없어도 예전처럼 토큰 주입" "fb-tok-alpha" "$(cat "$log.tok")"
+  echo "-- 5($sh): rename 뒤에도 --resume 이 옮긴 이름을 따라가고, 같은 이름을 다시 쓴 새 계정은 고르지 않는다"
+  printf 'alpha\n' > "$sb/active"
+  fbl 'cct rename beta omega' >/dev/null 2>&1
+  fbl 'cct -r bbbb-2222' >/dev/null
+  chk "$sh: rename 뒤 복원 = 새 이름(omega)" "fb-tok-beta" "$(cat "$log.tok")"
+  chk "$sh: rename 뒤 복원 라벨" "LABEL=omega" "$(grep '^LABEL=' "$log.env")"
+  fbl "printf '%s\\n' fb-tok-newbeta | cct add beta" >/dev/null 2>&1
+  fbl 'cct -r bbbb-2222' >/dev/null
+  chk "$sh: 이름을 다시 쓴 새 beta 는 고르지 않음" "LABEL=omega" "$(grep '^LABEL=' "$log.env")"
+  fbl 'cct rename omega beta2' >/dev/null 2>&1
+  fbl 'cct -r bbbb-2222' >/dev/null
+  chk "$sh: 두 번 rename 도 따라감" "LABEL=beta2" "$(grep '^LABEL=' "$log.env")"
+
   chk "$sh: claude 인자·상태 파일에 토큰 없음" "0" \
     "$(cat "$log" "$sb/tokens.env.fallback/order" "$sb/tokens.env.fallback/runs"/* "$sb/sessions.jsonl" 2>/dev/null | grep -c 'fb-tok-')"
   unset -f fbl

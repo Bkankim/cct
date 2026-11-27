@@ -2218,6 +2218,8 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨 (
       [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
       ;;
     rename)
+      # --resume 복원이 cct-sessions.jsonl 의 옛 이름을 새 이름으로 따라가게 이름 바꾼 기록을 남긴다.
+      ( umask 077; builtin printf '%s\t%s\t%s\n' "$old" "$new" "$(_cct_fb_now)" >> "$d/renames" ) 2>/dev/null || rc=1
       if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
         _cct_system awk -v o="$old" -v n="$new" '{ sub(/\r$/, "") } $0 "" == o "" { print n; next } $0 == "-" o { print "-" n; next } { print }' "$d/order" | _cct_fb_write "$d/order" || rc=1
       fi
@@ -2890,9 +2892,19 @@ _cct_fb_resume_label() {  # $1 세션 ID
   local file="${CCT_SESSIONS_FILE:-$HOME/.claude/cct-sessions.jsonl}" lbl
   case "${1-}" in ""|-*|*[!A-Za-z0-9-]*) return 0 ;; esac
   [ -f "$file" ] && [ ! -L "$file" ] || return 0
-  lbl="$(_cct_system awk -v s="\"session_id\":\"$1\"" 'index($0, s) { line = $0 } END { print line }' "$file" 2>/dev/null |
-    _cct_system sed -n 's/.*"label":"\([a-z0-9_]*\)".*/\1/p')"
+  local line ts rn
+  line="$(_cct_system awk -v s="\"session_id\":\"$1\"" 'index($0, s) { line = $0 } END { print line }' "$file" 2>/dev/null)"
+  lbl="$(builtin printf '%s\n' "$line" | _cct_system sed -n 's/.*"label":"\([a-z0-9_]*\)".*/\1/p')"
+  ts="$(builtin printf '%s\n' "$line" | _cct_system sed -n 's/.*"ts":\([0-9]*\).*/\1/p')"
   _cct_label_is_valid "$lbl" || return 0
+  # 그 기록 뒤에 rename 된 이름이면 새 이름을 따라간다(같은 이름을 다시 쓴 다른 계정은 고르지 않는다).
+  rn="$(_cct_fb_dir)/renames"
+  if [ -f "$rn" ] && [ ! -L "$rn" ]; then
+    lbl="$(_cct_system awk -F '\t' -v cur="$lbl" -v ts="${ts:-0}" '
+      $1 "" == cur "" && ($3 + 0) >= (ts + 0) { cur = $2; ts = $3 }
+      END { print cur }' "$rn" 2>/dev/null)"
+    _cct_label_is_valid "$lbl" || return 0
+  fi
   [ -n "$(_cct_fb_tok "$lbl")" ] || return 0
   ! _cct_fb_is_blocked "$lbl" || return 0
   builtin printf '%s' "$lbl"
