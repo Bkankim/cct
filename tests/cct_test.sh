@@ -3298,6 +3298,131 @@ test_fallback(){
   fb_state_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_state_tests zsh; fi
   fb_helper_tests
+  fb_stopfail_tests
+}
+
+# 가짜 curl: 불린 순간의 런 label 을 기록하고 FB_CURL_MODE 에 맞는 응답 헤더를 낸다.
+fb_mk_curl(){ # $1 bin dir
+  mkdir -p "$1"
+  cat > "$1/curl" <<'SHIM'
+#!/bin/sh
+cat > /dev/null
+printf 'label-at-call=%s\n' "$(awk 'index($0, "label=") == 1 { print substr($0, 7); exit }' "$FB_RUN_FILE" 2>/dev/null)" >> "$FB_CURL_LOG"
+[ -z "${FB_CURL_SLEEP:-}" ] || sleep "$FB_CURL_SLEEP"
+premium=0
+case "$*" in *"You are Claude Code"*) premium=1 ;; esac
+case "${FB_CURL_MODE:-rejected}" in
+  fail) exit 7 ;;
+  allowed)
+    printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
+      'anthropic-ratelimit-unified-5h-utilization: 0.2' 'anthropic-ratelimit-unified-5h-reset: 1000005000' 'anthropic-ratelimit-unified-5h-status: allowed' \
+      'anthropic-ratelimit-unified-7d-utilization: 0.5' 'anthropic-ratelimit-unified-7d-reset: 1000135000' 'anthropic-ratelimit-unified-7d-status: allowed' ;;
+  rejected)
+    printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
+      'anthropic-ratelimit-unified-5h-utilization: 1.0' 'anthropic-ratelimit-unified-5h-reset: 1000005000' 'anthropic-ratelimit-unified-5h-status: rejected' \
+      'anthropic-ratelimit-unified-7d-utilization: 1.0' 'anthropic-ratelimit-unified-7d-reset: 1000135000' 'anthropic-ratelimit-unified-7d-status: rejected' ;;
+  pastreset)
+    printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
+      'anthropic-ratelimit-unified-5h-utilization: 1.0' 'anthropic-ratelimit-unified-5h-reset: 999990000' 'anthropic-ratelimit-unified-5h-status: rejected' ;;
+  premium)
+    if [ "$premium" = 1 ]; then printf '%s\n' 'HTTP/1.1 429 ' 'x-should-retry: true'; exit 0; fi
+    printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
+      'anthropic-ratelimit-unified-5h-utilization: 0.2' 'anthropic-ratelimit-unified-5h-reset: 1000005000' 'anthropic-ratelimit-unified-5h-status: allowed' \
+      'anthropic-ratelimit-unified-7d-utilization: 0.9' 'anthropic-ratelimit-unified-7d-reset: 1000200000' 'anthropic-ratelimit-unified-7d-status: allowed' ;;
+esac
+SHIM
+  chmod 700 "$1/curl"
+}
+
+fb_stopfail_tests(){
+  local sb rf out rc t0 t1 i fb="$REPO/cct-fallback.sh" bl
+  local rl='{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","hook_event_name":"StopFailure","error":"rate_limit","cwd":"/w"}'
+  echo "-- 4: stopfail - 429 때만, 네트워크 전에 다음 계정 기록, 프로브로 만료 갱신"
+  sb="$(mktemp -d)"; fb_setup "$sb"; rf="$sb/tokens.env.fallback/runs/$FB_RID"; fb_mk_curl "$sb/bin"
+  fb_set "$rf" issued alpha
+  fbs(){ env -i HOME="$sb" PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" CCT_RUN_ID="$FB_RID" CCT_LABEL=alpha \
+    CCT_SESSIONS_FILE="$sb/sessions.jsonl" CCT_FALLBACK_NOW=1000000000 CCT_FALLBACK_TEST_PATH_TOOLS=1 CCT_FALLBACK_PROBE_SYNC=1 \
+    FB_RUN_FILE="$rf" FB_CURL_LOG="$sb/curl.log" "$@" sh "$fb" stopfail; }
+  out="$(printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","error":"server_error"}' | fbs 2>&1)"; rc=$?
+  chk "다른 오류 rc=0" "0" "$rc"
+  chk "다른 오류 출력 없음" "" "$out"
+  chk "다른 오류는 런 그대로" "alpha" "$(fb_get "$rf" label)"
+  chk "다른 오류는 막힘 없음" "no" "$([ -e "$sb/tokens.env.fallback/blocked" ] && echo yes || echo no)"
+  printf 'not json' | fbs >/dev/null 2>&1; chk "깨진 입력 rc=0" "0" "$?"
+  printf '%s' "$rl" | fbs CCT_RUN_ID= >/dev/null 2>&1; chk "런 ID 없음 rc=0" "0" "$?"
+  chk "런 ID 없음은 아무것도 안 바꿈" "alpha" "$(fb_get "$rf" label)"
+
+  out="$(printf '%s' "$rl" | fbs 2>&1)"; rc=$?
+  chk "rate_limit rc=0" "0" "$rc"
+  chk "rate_limit 출력 없음" "" "$out"
+  chk "런 label = 다음 계정 beta" "beta" "$(fb_get "$rf" label)"
+  chk "curl 이 불리기 전에 런 파일이 바뀜" "label-at-call=beta" "$(head -n 1 "$sb/curl.log")"
+  chk_has "history 에 rate_limit 전환" "beta@1000000000:rate_limit" "$(fb_get "$rf" history)"
+  chk "session_id 채움" "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
+  chk_has "jsonl fallback 줄" '"label":"beta","source":"fallback"' "$(cat "$sb/sessions.jsonl" 2>/dev/null)"
+  bl="$(cat "$sb/tokens.env.fallback/blocked")"
+  chk "프로브가 만료를 거부 창의 가장 늦은 reset 으로" "alpha	1000135000	rate_limit	1000000000" "$(printf '%s\n' "$bl" | cut -f1-4)"
+  chk "막힘 줄에 토큰 지문" "$(printf '%s' fb-tok-alpha | shasum -a 256 | cut -c1-12)" "$(printf '%s\n' "$bl" | cut -f5)"
+
+  echo "-- 4: 프로브 판정 - 거부 없음은 해제, 프리미엄만 429 는 7d reset, 과거 reset·실패는 기본 30분"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
+  printf '%s' "$rl" | fbs FB_CURL_MODE=allowed >/dev/null 2>&1
+  chk "거부 없음 → 막힘 지움" "" "$(cat "$sb/tokens.env.fallback/blocked" 2>/dev/null)"
+  chk "그래도 런은 넘어감(전환 1회는 감수)" "beta" "$(fb_get "$rf" label)"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha
+  printf '%s' "$rl" | fbs FB_CURL_MODE=premium >/dev/null 2>&1
+  chk "프리미엄만 막힘 → 7d reset" "1000200000" "$(cut -f2 "$sb/tokens.env.fallback/blocked")"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
+  printf '%s' "$rl" | fbs FB_CURL_MODE=pastreset >/dev/null 2>&1
+  chk "reset 이 과거면 기본 만료" "1000001800" "$(cut -f2 "$sb/tokens.env.fallback/blocked")"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
+  printf '%s' "$rl" | fbs FB_CURL_MODE=fail >/dev/null 2>&1
+  chk "프로브 실패면 기본 만료 유지" "1000001800" "$(cut -f2 "$sb/tokens.env.fallback/blocked")"
+
+  echo "-- 4: 늦게 온 프로브는 다른 지문·더 새 기록을 건드리지 않는다"
+  printf 'alpha\t1000001800\trate_limit\t1000000000\tnot-this-fp\n' > "$sb/tokens.env.fallback/blocked"
+  env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":null,\"7d_oi\":null}}'"
+  chk "지문이 다르면 해제 안 함" "not-this-fp" "$(cut -f5 "$sb/tokens.env.fallback/blocked")"
+  printf 'alpha\t1000001800\trate_limit\t1000000500\t%s\n' "$(printf '%s' fb-tok-alpha | shasum -a 256 | cut -c1-12)" > "$sb/tokens.env.fallback/blocked"
+  env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":null,\"7d_oi\":null}}'"
+  chk "더 새 기록이면 해제 안 함" "1000000500" "$(cut -f4 "$sb/tokens.env.fallback/blocked")"
+
+  echo "-- 4: 강제 전환 직후(10초 안) 429 는 옛 계정 탓으로 보고 런을 안 옮긴다"
+  rm -f "$sb/tokens.env.fallback/blocked"
+  fb_set "$rf" label beta; fb_set "$rf" issued beta; fb_set "$rf" force_from alpha; fb_set "$rf" force_at 999999995
+  printf '%s' "$rl" | fbs >/dev/null 2>&1
+  chk "강제 전환 직후: 런 그대로 beta" "beta" "$(fb_get "$rf" label)"
+  chk "강제 전환 직후: 옛 계정 alpha 를 막음" "alpha" "$(cut -f1 "$sb/tokens.env.fallback/blocked")"
+  fb_set "$rf" force_at 999999000
+  rm -f "$sb/tokens.env.fallback/blocked"
+  printf '%s' "$rl" | fbs >/dev/null 2>&1
+  chk "10초가 지났으면 issued(beta) 가 실패 계정" "beta" "$(cut -f1 "$sb/tokens.env.fallback/blocked")"
+  chk "그리고 다음 계정 alpha 로" "alpha" "$(fb_get "$rf" label)"
+
+  echo "-- 4: 모든 후보가 막히면 지금 계정에 머문다"
+  rm -f "$sb/tokens.env.fallback/blocked"
+  printf '%s\n' alpha -beta -gamma > "$sb/tokens.env.fallback/order"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha
+  printf '%s' "$rl" | fbs >/dev/null 2>&1
+  chk "모두 막힘: 런 label 유지" "alpha" "$(fb_get "$rf" label)"
+  printf '%s\n' alpha beta gamma > "$sb/tokens.env.fallback/order"
+
+  echo "-- 4: 프로브는 백그라운드라 훅은 바로 끝난다"
+  rm -f "$sb/tokens.env.fallback/blocked" "$sb/curl.log"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha
+  t0="$(date +%s)"
+  printf '%s' "$rl" | fbs CCT_FALLBACK_PROBE_SYNC= FB_CURL_SLEEP=3 >/dev/null 2>&1; rc=$?
+  t1="$(date +%s)"
+  chk "비동기 stopfail rc=0" "0" "$rc"
+  chk "비동기 stopfail < 2초" "yes" "$([ $((t1 - t0)) -lt 2 ] && echo yes || echo no)"
+  chk "비동기라도 런은 바로 beta" "beta" "$(fb_get "$rf" label)"
+  i=0; while [ "$i" -lt 80 ] && [ "$(cut -f2 "$sb/tokens.env.fallback/blocked" 2>/dev/null)" != "1000135000" ]; do sleep 0.1; i=$((i + 1)); done
+  chk "백그라운드 프로브가 만료 갱신" "1000135000" "$(cut -f2 "$sb/tokens.env.fallback/blocked")"
+  chk "상태·로그에 토큰 없음" "0" "$(cat "$rf" "$sb/tokens.env.fallback/blocked" "$sb/sessions.jsonl" "$sb/curl.log" | grep -c 'fb-tok-')"
+  unset -f fbs
+  rm -rf "$sb"
 }
 
 FB_RID=0123456789abcdef

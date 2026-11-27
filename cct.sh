@@ -2363,9 +2363,116 @@ updated=$now"
   builtin printf '%s' "$tok"
 }
 
+_cct_fb_json_str() {  # $1 JSON 텍스트 $2 키 → 평탄한 "키":"값" 의 값 (jq 없이)
+  builtin printf '%s\n' "$1" | _cct_system sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | _cct_system awk 'NR == 1'
+}
+
+# 프로브 결과(cct usage --json 한 줄)로 막힘 만료를 고친다.
+# 거부: 5h·7d·7d_oi 중 status rejected 인 창, 또는 probe.denied 가 "429"(프리미엄 모델만 막힘).
+# 만료: 거부 창 reset 중 가장 늦은 값, 프리미엄만이면 7d reset, 지금보다 과거·없음이면 기본(지금+30분).
+# 거부가 전혀 없을 때만 막힘을 지운다. 프로브가 응답을 못 받았으면 손대지 않는다.
+# 같은 지문이고 프로브의 기록 epoch 가 막힘 줄의 기록과 같거나 더 최근일 때만 반영한다.
+_cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록epoch $4 JSON
+  local label="$1" fp="$2" rec="$3" json="$4" now w r s until="" rejected=0 premium=0 line lfp lrec r7=""
+  [ "$(_cct_fb_json_str "$json" state)" = "ok" ] || return 0
+  now="$(_cct_fb_now)"
+  for w in 5h 7d 7d_oi; do
+    r="$(builtin printf '%s\n' "$json" | _cct_system sed -n 's/.*"'"$w"'":{"utilization":[^,]*,"reset":\([0-9a-z]*\),"status":"\{0,1\}\([a-z_]*\)"\{0,1\}}.*/\1 \2/p')"
+    s="${r#* }"
+    r="${r%% *}"
+    case "$r" in ''|*[!0-9]*) r="" ;; esac
+    [ "$w" != 7d ] || r7="$r"
+    if [ "$s" = rejected ]; then
+      rejected=1
+      if [ -n "$r" ] && { [ -z "$until" ] || [ "$r" -gt "$until" ]; }; then until="$r"; fi
+    fi
+  done
+  [ "$(_cct_fb_json_str "$json" denied)" != "429" ] || premium=1
+  _cct_fb_lock || return 0
+  line="$(_cct_fb_blocked_line "$label")"
+  lrec="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $4 }')"
+  lfp="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $5 }')"
+  if [ -n "$line" ] && [ "$lfp" = "$fp" ] && [ -n "$lrec" ] && [ "$rec" -ge "$lrec" ]; then
+    if [ "$rejected" -eq 0 ] && [ "$premium" -eq 0 ]; then
+      _cct_fb_blocked_put "$label"
+      _cct_fb_debug "probe $label clear"
+    else
+      [ "$rejected" -eq 1 ] || until="$r7"
+      if [ -z "$until" ] || [ "$until" -le "$now" ]; then until=$((now + 1800)); fi
+      _cct_fb_blocked_put "$label" "$until" rate_limit "$lrec" "$fp"
+      _cct_fb_debug "probe $label until=$until"
+    fi
+  fi
+  _cct_fb_unlock
+}
+
+_cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록epoch (네트워크 1회)
+  _cct_fb_probe_apply "$1" "$2" "$3" "$(_cct_usage_one "$1" json 2>/dev/null)"
+}
+
+# StopFailure 훅: error 가 rate_limit 일 때만. 항상 0, 출력 없음.
+# 1) 실패 계정 = 런 issued(헬퍼가 마지막으로 낸 계정). 강제 전환 10초 안이면 force_from 이고 런은 안 옮긴다.
+# 2) 잠금 안에서 바로(네트워크 없이) 실패 계정을 30분 막고, 다음 계정을 런 label·history·jsonl 에 적는다.
+# 3) 그 뒤 분리된 백그라운드에서 실패 계정 프로브 1회로 만료를 고친다.
+_cct_fb_stopfail() {
+  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid
+  input="$(_cct_system cat 2>/dev/null)"
+  [ "$(_cct_fb_json_str "$input" error)" = "rate_limit" ] || return 0
+  _cct_fb_valid_run "$rid" || return 0
+  f="$(_cct_fb_run_file "$rid")"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  _cct_wallet_require_safe 2>/dev/null || return 0
+  sid="$(_cct_fb_json_str "$input" session_id)"
+  case "$sid" in *[!A-Za-z0-9-]*) sid="" ;; esac
+  _cct_fb_lock || { _cct_fb_debug "stopfail lock-busy"; return 0; }
+  now="$(_cct_fb_now)"
+  label="$(_cct_fb_run_get "$f" label)"
+  issued="$(_cct_fb_run_get "$f" issued)"
+  ff="$(_cct_fb_run_get "$f" force_from)"
+  fa="$(_cct_fb_run_get "$f" force_at)"
+  rsid="$(_cct_fb_run_get "$f" session_id)"
+  failed="$issued"
+  [ -n "$failed" ] || failed="$label"
+  case "$fa" in ''|*[!0-9]*) ;; *)
+    if [ -n "$ff" ] && [ $((now - fa)) -le 10 ]; then failed="$ff"; switch=0; fi ;;
+  esac
+  sets="updated=$now"
+  if [ -z "$rsid" ] && [ -n "$sid" ]; then
+    sets="$sets
+session_id=$sid"
+    rsid="$sid"
+  fi
+  fp=""
+  if _cct_label_is_valid "$failed"; then
+    fp="$(_cct_fb_fp "$failed")"
+    _cct_fb_blocked_put "$failed" "$((now + 1800))" rate_limit "$now" "$fp"
+    _cct_fb_debug "stopfail rate_limit failed=$failed"
+    if [ "$switch" -eq 1 ] && next="$(_cct_fb_pick_next "$failed")" && [ -n "$next" ] && [ "$next" != "$label" ]; then
+      sets="$sets
+label=$next
+history=$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$next" "$now" rate_limit)"
+      _cct_fb_session_line "$rsid" "$next"
+      _cct_fb_debug "switch $label -> $next (rate_limit)"
+    fi
+  fi
+  _cct_fb_run_set "$f" "$sets"
+  _cct_fb_unlock
+  [ -n "$fp" ] || return 0
+  if [ "${CCT_FALLBACK_PROBE_SYNC:-0}" = "1" ]; then
+    _cct_fb_probe "$failed" "$fp" "$now"
+  else
+    ( trap '' HUP; _cct_fb_probe "$failed" "$fp" "$now" ) </dev/null >/dev/null 2>&1 &
+  fi
+  return 0
+}
+
 _cct_fb_main() {
+  # 시험 전용: 절대 경로 도구 대신 PATH 의 가짜 curl 등을 쓴다.
+  # shellcheck disable=SC2329
+  [ "${CCT_FALLBACK_TEST_PATH_TOOLS:-0}" != "1" ] || _cct_system() { command "$@"; }
   case "${1-}" in
     helper) _cct_fb_helper ;;
+    stopfail) _cct_fb_stopfail >/dev/null 2>&1; return 0 ;;
     *) return 2 ;;
   esac
 }
