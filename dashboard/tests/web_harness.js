@@ -43,6 +43,7 @@ if(process.argv[4] === 'fallback'){
     list: T.fallbackList(state, true), listRead: T.fallbackList(state, false),
     sessions: T.switchList(state, true),
     canSave: [T.fbCanSave(0, true), T.fbCanSave(2, false), T.fbCanSave(2, true)],
+    merged: T.fbMergeBlocked([{label: 'alt2', included: true}, {label: 'main', included: false}, {label: 'gone', included: true}], state),
   }));
   process.exit(0);
 }

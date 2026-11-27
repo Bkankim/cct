@@ -112,3 +112,12 @@ def test_switch_dialog_sessions(tmp_path):
     assert 'value="a1b2c3d4e5f60718"' in html
     assert "web-&lt;app&gt;" in html and "web-<app>" not in html
     assert "main" in html
+
+
+def test_unblock_keeps_unsaved_local_order(tmp_path):
+    # 막힘 해제 응답(서버 순서)으로 다시 그려도 저장 전 로컬 순서·포함은 유지하고 막힘만 서버 값을 쓴다.
+    merged = render_fallback(tmp_path, FB)["merged"]
+    assert [(o["label"], o["included"]) for o in merged["order"]] == [
+        ("alt2", True), ("main", False), ("alt5", True)]   # 로컬에 없던 alt5 는 서버 값으로 끝에, gone 은 버림
+    assert merged["order"][2]["blocked"]["reason"] == "rate_limit"
+    assert merged["order"][0]["blocked"] is None

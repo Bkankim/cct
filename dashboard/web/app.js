@@ -867,6 +867,24 @@ function switchList(data, write){
       + '<span class="hint">'+esc(r.session || id.slice(0, 8))+' · '+esc(ago((r.last_active || 0)*1000))+'</span></label>'+pending+'</li>';
   }).join('');
 }
+// 서버 응답의 막힘 정보만 지금 화면(저장 전) 순서·포함에 덧입힌다. 서버에만 있는 계정은 서버 값으로 끝에, 사라진 계정은 뺀다.
+function fbMergeBlocked(local, data){
+  var byLabel = {}, seen = {}, order = [];
+  ((data && data.order) || []).forEach(function(o){ byLabel[o.label] = o; });
+  (local || []).forEach(function(l){
+    var o = byLabel[l.label]; if(!o || seen[l.label]) return;
+    seen[l.label] = true;
+    order.push({label: l.label, included: !!l.included, blocked: o.blocked || null});
+  });
+  ((data && data.order) || []).forEach(function(o){ if(!seen[o.label]) order.push(o); });
+  return {now: data && data.now, order: order, runs: (data && data.runs) || []};
+}
+function fbLocalOrder(){
+  return Array.prototype.map.call(el('fb-list').querySelectorAll('li.fb-row'), function(li){
+    var c = li.querySelector('input[type=checkbox]');
+    return {label: li.getAttribute('data-l'), included: !!(c && c.checked)};
+  });
+}
 function fbIncluded(){ return el('fb-list').querySelectorAll('input[type=checkbox]:checked').length; }
 function fbSyncSave(){ el('fb-save').disabled = !fbCanSave(fbIncluded(), writeOn()); }
 function fbRender(data){
@@ -1373,7 +1391,7 @@ el('fb-list').addEventListener('click', function(e){
   if(what === 'unblock' && writeOn()){
     b.disabled = true;
     api('/api/fallback/unblock', {label: b.getAttribute('data-l')})
-      .then(function(r){ fbRender(r.fallback); toast(b.getAttribute('data-l')+' 막힘 해제'); })
+      .then(function(r){ fbRender(fbMergeBlocked(fbLocalOrder(), r.fallback)); toast(b.getAttribute('data-l')+' 막힘 해제'); })
       .catch(function(e){ b.disabled = false; toast('막힘 해제 실패: '+e.message, true); });
   }
 });
@@ -1408,6 +1426,7 @@ el('sw-all').addEventListener('click', function(){ swSend(this, {label: SW_LABEL
 if(window.__cctTest){
   window.__cctTest.toView = toView; window.__cctTest.accountCard = accountCard;
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
+  window.__cctTest.fbMergeBlocked = fbMergeBlocked;
 }
 
 // ── 기동 ──────────────────────────────────────────────────────────
