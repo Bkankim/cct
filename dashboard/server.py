@@ -140,7 +140,13 @@ def today_str() -> str:
     return time.strftime("%Y-%m-%d", time.localtime())
 
 
+def label_format_ok(label: Any) -> bool:
+    """지갑에 이미 있는 라벨을 가리킬 때의 검사 - 형식만 본다(예약어가 되기 전에 등록한 라벨도 통과)."""
+    return isinstance(label, str) and bool(LABEL_RE.match(label))
+
+
 def valid_label(label: Any) -> bool:
+    """새로 등록할 수 있는 라벨인지 - 형식과 예약어를 함께 본다."""
     return isinstance(label, str) and bool(LABEL_RE.match(label)) and label not in RESERVED
 
 
@@ -1339,12 +1345,12 @@ class FakeCct(Cct):
             if not args or len(set(args)) != len(args):
                 return 2, "", "사용법: cct fallback order <라벨>... | --reset"
             for l in args:
-                if not valid_label(l) or l not in self.accounts:
+                if not label_format_ok(l) or l not in self.accounts:
                     return 2, "", "❌ '%s' 계정 없음" % l
             self.fb_order = list(args) + ["-" + l for l in sorted(self.order) if l not in args]
             return 0, self._fb_show(), ""
         if sub == "switch":
-            if len(args) < 2 or not valid_label(args[0]):
+            if len(args) < 2 or not label_format_ok(args[0]):
                 return 2, "", "사용법: cct fallback switch <라벨> <런ID>... | --all"
             label, targets = args[0], args[1:]
             acc = self.accounts.get(label)
@@ -1365,7 +1371,7 @@ class FakeCct(Cct):
             out = json.dumps({"label": label, "marked": marked, "skipped": skipped}) + "\n"
             return (1 if skipped else 0), out, ""
         if sub == "unblock":
-            if len(args) != 1 or not valid_label(args[0]):
+            if len(args) != 1 or not label_format_ok(args[0]):
                 return 2, "", "사용법: cct fallback unblock <라벨>"
             self.fb_blocked.pop(args[0], None)
             return 0, self._fb_show(), ""
@@ -1835,12 +1841,16 @@ class App:
             return self._err(400, "usage_error", result.message or "cct 사용법 오류")
         return self._err(409, "cct_failed", result.message or "cct 실행 실패 (rc=%d)" % result.rc)
 
-    def _require_label(self, body: dict, key: str = "label") -> tuple[str | None, tuple | None]:
+    def _require_label(self, body: dict, key: str = "label",
+                       existing: bool = False) -> tuple[str | None, tuple | None]:
+        """existing=True 는 지갑에 있는 라벨을 가리키는 호출 - 형식만 보고 예약어는 막지 않는다."""
         label = body.get(key)
         if not isinstance(label, str) or not label.strip():
             return None, self._err(400, "bad_request", "라벨이 필요합니다")
         label = label.strip()
-        if not valid_label(label):
+        if existing and not label_format_ok(label):
+            return None, self._err(400, "bad_label", "라벨은 [a-z0-9_] 형식이어야 합니다")
+        if not existing and not valid_label(label):
             return None, self._err(400, "bad_label",
                                    "라벨은 [a-z0-9_] 형식이어야 하고 예약어일 수 없습니다")
         return label, None
@@ -2096,7 +2106,7 @@ class App:
             labels = body.get("labels")
             if not isinstance(labels, list) or not labels:
                 return self._err(400, "bad_request", "포함할 계정이 하나 이상 필요합니다")
-            if not all(isinstance(l, str) and valid_label(l) for l in labels):
+            if not all(label_format_ok(l) for l in labels):
                 return self._err(400, "bad_label", "라벨은 [a-z0-9_] 형식이어야 하고 예약어일 수 없습니다")
             if len(set(labels)) != len(labels):
                 return self._err(400, "bad_request", "같은 계정이 두 번 들어 있습니다")
@@ -2108,7 +2118,7 @@ class App:
         return 200, {"ok": True, "fallback": data}
 
     def api_fallback_switch(self, body: dict) -> tuple[int, dict]:
-        label, err = self._require_label(body)
+        label, err = self._require_label(body, existing=True)
         if err:
             return err
         runs = body.get("runs")
@@ -2127,7 +2137,7 @@ class App:
         return 200, {"ok": r.rc == 0, "result": data, "fallback": show}
 
     def api_fallback_unblock(self, body: dict) -> tuple[int, dict]:
-        label, err = self._require_label(body)
+        label, err = self._require_label(body, existing=True)
         if err:
             return err
         data, r = self.cct.fallback_unblock(label)

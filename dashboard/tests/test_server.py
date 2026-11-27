@@ -1472,3 +1472,20 @@ def test_fallback_real_cct_contract(tmp_path):
     data, r = cct.fallback_unblock("beta")
     assert r.rc == 0 and data["order"][0]["blocked"] is None
     assert "fake-a" not in json.dumps(data)
+
+
+def test_fallback_accepts_existing_legacy_reserved_label(client, app):
+    # 예약어가 되기 전에 등록한 'fallback' 라벨도 지갑에 있으면 순서·해제·전환 대상으로 받는다.
+    fake = app.fake_cct
+    fake.accounts["fallback"] = {"has_token": True, "check_rc": 0}
+    fake.order.append("fallback")
+    code, body = client.post("/api/fallback/order", {"labels": ["fallback", "main"]}, WRITE)
+    assert code == 200, body
+    assert body["fallback"]["order"][0] == {"label": "fallback", "included": True, "blocked": None}
+    code, body = client.post("/api/fallback/unblock", {"label": "fallback"}, WRITE)
+    assert code == 200, body
+    code, body = client.post("/api/fallback/switch", {"label": "fallback", "runs": [RUN_A]}, WRITE)
+    assert code == 200 and body["result"]["marked"] == [RUN_A], body
+    # 새 등록(add)은 여전히 예약어를 거부한다
+    code, body = client.post("/api/add", {"label": "fallback", "token": "x"}, WRITE)
+    assert code == 400
