@@ -3294,6 +3294,69 @@ test_fallback(){
   chk "cct-fallback.sh 실행 비트" "yes" "$([ -x "$fb" ] && echo yes || echo no)"
   sh -n "$fb" 2>/dev/null; chk "sh -n cct-fallback.sh" "0" "$?"
   bash "$fb" nosuchcmd >/dev/null 2>&1; chk "알 수 없는 하위 명령 rc=2" "2" "$?"
+
+  fb_state_tests bash
+  if command -v zsh >/dev/null 2>&1; then fb_state_tests zsh; fi
+}
+
+# 상태 함수(_cct_fb_*)를 셸 하나에서 돌린다: $1 = bash|zsh
+fb_state_tests(){
+  local sh="$1" sb out rc d
+  echo "-- 2($sh): order·blocked·다음 계정·잠금"
+  sb="$(mktemp -d)"
+  write_account_fixture "$sb/tokens.env" \
+    'CCT_TOKEN_GAMMA=fb-tok-gamma' '#cctlabel:CCT_TOKEN_GAMMA=gamma' \
+    'CCT_TOKEN_ALPHA=fb-tok-alpha' '#cctlabel:CCT_TOKEN_ALPHA=alpha' \
+    'CCT_TOKEN_BETA=fb-tok-beta' '#cctlabel:CCT_TOKEN_BETA=beta'
+  d="$sb/tokens.env.fallback"
+  fbsh(){ # 상태 함수 한 줄 실행 (CCT_FALLBACK_NOW=1000 고정)
+    if [ "$sh" = zsh ]; then
+      env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000 \
+        CCT_FALLBACK_LOCK_WAIT="${CCT_FALLBACK_LOCK_WAIT:-30}" zsh -f -c ". '$REPO/cct.sh'; $1"
+    else
+      env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000 \
+        CCT_FALLBACK_LOCK_WAIT="${CCT_FALLBACK_LOCK_WAIT:-30}" bash --norc --noprofile -c ". '$REPO/cct.sh'; $1"
+    fi
+  }
+  chk "$sh: order 파일 없음 → 이름순 전체 포함" "$(printf 'alpha\t1\nbeta\t1\ngamma\t1')" "$(fbsh '_cct_fb_order_lines')"
+  fbsh '_cct_fb_ensure_dir && _cct_fb_lock && _cct_fb_order_init; _cct_fb_unlock'
+  chk "$sh: 상태 디렉터리 mode 700" "700" "$(wallet_mode "$d")"
+  chk "$sh: order 파일 mode 600" "600" "$(wallet_mode "$d/order")"
+  chk "$sh: order 고정 내용" "$(printf 'alpha\nbeta\ngamma')" "$(cat "$d/order")"
+  chk "$sh: 잠금 해제됨" "no" "$([ -e "$d/.lock" ] && echo yes || echo no)"
+  printf '%s\n' 'CCT_TOKEN_AAA=fb-tok-aaa' '#cctlabel:CCT_TOKEN_AAA=aaa' >> "$sb/tokens.env"
+  chk "$sh: 새 계정은 끝에 포함(첫 후보 유지)" "$(printf 'alpha\t1\nbeta\t1\ngamma\t1\naaa\t1')" "$(fbsh '_cct_fb_order_lines')"
+  printf '%s\n' 'gamma' '-beta' 'zzz' 'alpha' 'gamma' > "$d/order"
+  chk "$sh: 제외(-)·미등록 무시·중복 무시" "$(printf 'gamma\t1\nbeta\t0\nalpha\t1\naaa\t1')" "$(fbsh '_cct_fb_order_lines')"
+  chk "$sh: 다음 계정 = 목록 첫 사용 가능" "gamma" "$(fbsh '_cct_fb_pick_next alpha')"
+  chk "$sh: 실패 계정 자신은 건너뜀" "alpha" "$(fbsh '_cct_fb_pick_next gamma')"
+  fbsh '_cct_fb_lock && _cct_fb_blocked_put gamma 1100 rate_limit 1000 abc; _cct_fb_unlock'
+  chk "$sh: blocked mode 600" "600" "$(wallet_mode "$d/blocked")"
+  fbsh '_cct_fb_is_blocked gamma'; chk "$sh: 해제 전 막힘" "0" "$?"
+  fbsh '_cct_fb_is_blocked gamma 1100'; chk "$sh: 해제 시각이 지나면 풀림" "1" "$?"
+  chk "$sh: 막힌 계정 건너뜀" "alpha" "$(fbsh '_cct_fb_pick_next beta')"
+  fbsh '_cct_fb_lock && _cct_fb_blocked_put alpha 0 auth 1000 abc; _cct_fb_unlock'
+  fbsh '_cct_fb_is_blocked alpha 99999999'; chk "$sh: 0 = 무기한 막힘" "0" "$?"
+  chk "$sh: 제외(beta)는 고르지 않음" "aaa" "$(fbsh '_cct_fb_pick_next gamma')"
+  printf '%s\n' 'CCT_TOKEN_DUP=fb-tok-aaa' '#cctlabel:CCT_TOKEN_DUP=dup' >> "$sb/tokens.env"
+  printf '%s\n' 'aaa' 'dup' 'alpha' 'gamma' '-beta' > "$d/order"
+  chk "$sh: 실패 계정과 같은 토큰은 건너뜀" "" "$(fbsh '_cct_fb_pick_next aaa')"
+  fbsh '_cct_fb_pick_next aaa' >/dev/null; chk "$sh: 모두 막힘 rc=1" "1" "$?"
+  fbsh '_cct_fb_lock && _cct_fb_blocked_put alpha; _cct_fb_unlock'
+  chk "$sh: 막힘 지우기" "" "$(fbsh '_cct_fb_blocked_line alpha')"
+  chk "$sh: 다른 줄은 남음" "gamma" "$(cut -f1 "$d/blocked")"
+  chk "$sh: 지문은 sha256 앞 12자" "$(printf '%s' fb-tok-alpha | shasum -a 256 2>/dev/null | cut -c1-12)" "$(fbsh '_cct_fb_fp alpha')"
+
+  echo "-- 2($sh): 잠금 - 산 주인은 기다리다 실패, 죽은 주인은 회수"
+  mkdir "$d/.lock"; printf '%s %s\n' "$$" 1000 > "$d/.lock/owner"
+  CCT_FALLBACK_LOCK_WAIT=3 fbsh '_cct_fb_lock'; chk "$sh: 산 주인 잠금 → 실패" "1" "$?"
+  sleep 0 & wait $!; dead=$!
+  printf '%s %s\n' "$dead" 1000 > "$d/.lock/owner"
+  fbsh '_cct_fb_lock && _cct_fb_unlock'; chk "$sh: 죽은 주인 잠금 회수" "0" "$?"
+  chk "$sh: 회수 뒤 해제" "no" "$([ -e "$d/.lock" ] && echo yes || echo no)"
+  chk "$sh: 상태 파일에 토큰 없음" "0" "$(cat "$d"/order "$d"/blocked | grep -c 'fb-tok-')"
+  unset -f fbsh
+  rm -rf "$sb"
 }
 
 make_fixture(){

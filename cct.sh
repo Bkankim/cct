@@ -1984,6 +1984,202 @@ print("cct: 온보딩 플래그 보정됨 (로그인 마법사 스킵)")
 PYEOF
 }
 
+# ── 계정 폴백 상태 ────────────────────────────────────────────────────
+# cct 로 띄운 claude 가 429 를 받으면 폴백 순서상 다음 계정으로 넘어가게 하는 상태.
+# 지갑 파일 옆 <지갑>.fallback/ (700) 에 order·blocked·runs/<런ID> (600) 를 둔다.
+# cct-fallback.sh(apiKeyHelper·StopFailure 훅)와 cct 명령·대시보드가 모두 이 함수만 쓴다.
+# 잠금 순서는 지갑 → 폴백 한 방향뿐이다. 토큰 값은 어떤 상태 파일에도 쓰지 않는다.
+# 주의: _cct_fb_lock 을 $( ) 안에서 부르지 않는다(잠금 주인 PID 가 곧 죽는 서브셸이 된다).
+
+_cct_fb_dir() { builtin printf '%s.fallback' "$CCT_ENV_FILE"; }
+
+_cct_fb_now() {
+  case "${CCT_FALLBACK_NOW-}" in
+    ''|*[!0-9]*) _cct_system date +%s 2>/dev/null || builtin printf '0' ;;
+    *) builtin printf '%s' "$CCT_FALLBACK_NOW" ;;
+  esac
+}
+
+_cct_fb_ensure_dir() {
+  local d
+  d="$(_cct_fb_dir)"
+  [ ! -L "$d" ] && [ ! -L "$d/runs" ] || return 1
+  if [ ! -d "$d/runs" ]; then
+    ( umask 077; _cct_system mkdir -p "$d/runs" ) 2>/dev/null || return 1
+  fi
+  [ -d "$d" ] && [ -d "$d/runs" ] || return 1
+  _cct_system chmod 700 "$d" "$d/runs" 2>/dev/null
+}
+
+_cct_fb_debug() {  # CCT_FALLBACK_DEBUG=1 이면 라벨·시각·사유만 debug.log 에 남긴다(토큰 금지)
+  [ "${CCT_FALLBACK_DEBUG:-0}" = "1" ] || return 0
+  local d
+  d="$(_cct_fb_dir)"
+  [ -d "$d" ] && [ ! -L "$d" ] && [ ! -L "$d/debug.log" ] || return 0
+  ( umask 077; builtin printf '%s run=%s %s\n' "$(_cct_fb_now)" "${CCT_RUN_ID:--}" "$*" >> "$d/debug.log" ) 2>/dev/null
+  return 0
+}
+
+# 폴백 상태 잠금: <지갑>.fallback/.lock (mkdir). 최대 3초(CCT_FALLBACK_LOCK_WAIT 십분의 일 초 단위) 재시도.
+# 주인 PID 가 죽었으면 지갑 잠금과 같은 규칙으로 회수한다.
+_cct_fb_lock() {
+  local lock tries=0 max
+  lock="$(_cct_fb_dir)/.lock"
+  max="${CCT_FALLBACK_LOCK_WAIT:-30}"
+  case "$max" in ''|*[!0-9]*) max=30 ;; esac
+  _cct_fb_lock_owner=""
+  while :; do
+    if _cct_wallet_acquire_lock "$lock" 2>/dev/null; then
+      _cct_fb_lock_owner="$_cct_wallet_lock_owner"
+      _cct_wallet_lock_candidate=""
+      return 0
+    fi
+    _cct_wallet_lock_candidate=""
+    tries=$((tries + 1))
+    [ "$tries" -lt "$max" ] || return 1
+    _cct_system sleep 0.1 2>/dev/null || _cct_system sleep 1
+  done
+}
+
+_cct_fb_unlock() {
+  [ -n "${_cct_fb_lock_owner-}" ] || return 0
+  _cct_wallet_release_lock "$(_cct_fb_dir)/.lock" "$_cct_fb_lock_owner"
+  _cct_fb_lock_owner=""
+}
+
+# stdin 을 같은 디렉터리의 임시 파일(600)에 쓴 뒤 mv 로 원자적 교체.
+_cct_fb_write() {  # $1 = 대상 경로
+  local f="$1" tmp
+  [ ! -L "$f" ] || return 1
+  tmp="$(_cct_system mktemp "${f}.tmp.XXXXXX" 2>/dev/null)" || return 1
+  if _cct_system cat > "$tmp" 2>/dev/null &&
+    _cct_system chmod 600 "$tmp" 2>/dev/null &&
+    _cct_system mv "$tmp" "$f" 2>/dev/null; then
+    return 0
+  fi
+  _cct_system rm -f -- "$tmp" 2>/dev/null
+  return 1
+}
+
+_cct_fb_wallet_labels() { _cct_labels | LC_ALL=C _cct_system sort -u; }
+
+# 폴백 목록: "라벨<TAB>1(포함)|0(제외)" 한 줄씩, 순서대로.
+# order 파일이 없으면 지갑 전체 이름순. 지갑에 있는데 파일에 없는 라벨은 끝에 포함으로, 지갑에 없는 라벨은 버린다.
+_cct_fb_order_lines() {
+  local f labels
+  f="$(_cct_fb_dir)/order"
+  labels="$(_cct_fb_wallet_labels)"
+  [ -n "$labels" ] || return 0
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    CCT_FB_LABELS="$labels" _cct_system awk '
+      BEGIN {
+        n = split(ENVIRON["CCT_FB_LABELS"], w, "\n")
+        for (i = 1; i <= n; i++) if (w[i] != "") known[w[i]] = 1
+      }
+      {
+        sub(/\r$/, "")
+        name = $0; inc = 1
+        if (substr(name, 1, 1) == "-") { name = substr(name, 2); inc = 0 }
+        if (!(name in known) || (name in seen)) next
+        seen[name] = 1
+        printf "%s\t%d\n", name, inc
+      }
+      END {
+        for (i = 1; i <= n; i++) if (w[i] != "" && !(w[i] in seen)) printf "%s\t1\n", w[i]
+      }
+    ' "$f" 2>/dev/null
+  else
+    builtin printf '%s\n' "$labels" | _cct_system awk 'NF { printf "%s\t1\n", $0 }'
+  fi
+}
+
+# order 파일이 없으면 지금의 이름순 목록으로 고정한다(뒤에 이름이 앞서는 계정을 더해도 첫 후보가 안 바뀌게). 잠금 안에서.
+_cct_fb_order_init() {
+  local f labels
+  f="$(_cct_fb_dir)/order"
+  [ ! -e "$f" ] && [ ! -L "$f" ] || return 0
+  labels="$(_cct_fb_wallet_labels)"
+  [ -n "$labels" ] || return 0
+  builtin printf '%s\n' "$labels" | _cct_fb_write "$f"
+}
+
+# order 파일을 "라벨<TAB>포함" 줄(stdin)로 다시 쓴다. 제외는 -라벨. 잠금 안에서.
+_cct_fb_order_store() {
+  _cct_system awk -F '\t' 'NF >= 2 { if ($2 == "0") print "-" $1; else print $1 }' | _cct_fb_write "$(_cct_fb_dir)/order"
+}
+
+# blocked 줄: 라벨<TAB>해제epoch(0=무기한)<TAB>사유<TAB>기록epoch<TAB>토큰지문(sha256 앞 12자)
+_cct_fb_blocked_line() {  # $1 라벨 → 그 라벨의 줄(없으면 빈 출력)
+  local f
+  f="$(_cct_fb_dir)/blocked"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  _cct_system awk -F '\t' -v l="$1" '$1 == l { line = $0 } END { if (line != "") print line }' "$f" 2>/dev/null
+}
+
+_cct_fb_is_blocked() {  # $1 라벨 [$2 now] → rc 0 막힘(무기한 또는 해제 전)
+  local line until now
+  line="$(_cct_fb_blocked_line "$1")"
+  [ -n "$line" ] || return 1
+  until="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $2 }')"
+  case "$until" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$until" != "0" ] || return 0
+  now="${2:-$(_cct_fb_now)}"
+  [ "$until" -gt "$now" ]
+}
+
+# 그 라벨 줄을 지우고(만료 줄도 정리) 새 줄을 더한다. 새 줄 인자가 없으면 지우기만. 잠금 안에서.
+_cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문]
+  local f now
+  f="$(_cct_fb_dir)/blocked"
+  [ ! -L "$f" ] || return 1
+  now="$(_cct_fb_now)"
+  {
+    [ ! -f "$f" ] || _cct_system awk -F '\t' -v l="$1" -v now="$now" '
+      $1 == l { next }
+      NF < 4 || $2 !~ /^[0-9]+$/ { next }
+      $2 != "0" && ($2 + 0) <= (now + 0) { next }
+      { print }
+    ' "$f" 2>/dev/null
+    [ "$#" -lt 2 ] || builtin printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5-}"
+  } | _cct_fb_write "$f"
+}
+
+_cct_fb_fp() {  # $1 라벨 → 토큰 지문(sha256 앞 12자). 토큰이 없으면 빈 출력.
+  local tok sum
+  tok="$(_cct_envtok "$(_cct_key "$1")")"
+  [ -n "$tok" ] || return 0
+  if [ -x /usr/bin/shasum ]; then
+    sum="$(builtin printf '%s' "$tok" | /usr/bin/shasum -a 256 2>/dev/null)"
+  else
+    sum="$(builtin printf '%s' "$tok" | _cct_system sha256sum 2>/dev/null)"
+  fi
+  builtin printf '%.12s' "$sum"
+}
+
+# 다음 계정: 폴백 목록 맨 앞부터, 포함이고 막히지 않았고 토큰이 있으며 실패 계정과 토큰이 다른 첫 계정.
+# 모두 막혔으면 빈 출력·rc 1 (호출자는 지금 계정에 머문다).
+_cct_fb_pick_next() {  # $1 실패 라벨(없으면 빈 값 - 시작 라벨 고르기)
+  local failed="${1-}" ftok="" lc inc tok now tab lines
+  tab="$(builtin printf '\t')"
+  [ -z "$failed" ] || ftok="$(_cct_envtok "$(_cct_key "$failed")")"
+  now="$(_cct_fb_now)"
+  lines="$(_cct_fb_order_lines)"
+  [ -n "$lines" ] || return 1
+  while IFS="$tab" read -r lc inc; do
+    [ -n "$lc" ] && [ "$inc" = "1" ] || continue
+    [ "$lc" != "$failed" ] || continue
+    ! _cct_fb_is_blocked "$lc" "$now" || continue
+    tok="$(_cct_envtok "$(_cct_key "$lc")")"
+    [ -n "$tok" ] || continue
+    [ -z "$ftok" ] || [ "$tok" != "$ftok" ] || continue
+    builtin printf '%s' "$lc"
+    return 0
+  done <<EOF
+$lines
+EOF
+  return 1
+}
+
 _cct_launch_label() {
   local label="$1" key tok cb
   shift
