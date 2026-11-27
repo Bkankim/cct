@@ -2649,11 +2649,12 @@ EOF
     if [ "$mode" = json ]; then
       [ "$first" = 1 ] || builtin printf ','
       first=0
-      builtin printf '{"run":"%s","session":%s,"label":%s,"start_label":%s,"project":%s,"last_active":%s,"history":[' \
+      builtin printf '{"run":"%s","session":%s,"label":%s,"start_label":%s,"force":%s,"project":%s,"last_active":%s,"history":[' \
         "$rid" \
         "$([ -n "$sid" ] && builtin printf '"%s"' "$sid" || builtin printf 'null')" \
         "$([ -n "$lab" ] && builtin printf '"%s"' "$lab" || builtin printf 'null')" \
         "$(h="$(_cct_fb_run_get "$f" start_label)"; _cct_label_is_valid "$h" && builtin printf '"%s"' "$h" || builtin printf 'null')" \
+        "$(h="$(_cct_fb_run_get "$f" force)"; _cct_label_is_valid "$h" && builtin printf '"%s"' "$h" || builtin printf 'null')" \
         "$([ -n "$proj" ] && builtin printf '"%s"' "$(builtin printf '%s' "$proj" | _cct_fb_json_esc)" || builtin printf 'null')" \
         "$last"
       builtin printf '%s\n' "$hist" | _cct_system awk '
@@ -2668,6 +2669,8 @@ EOF
       builtin printf ']}'
     else
       builtin printf '  %s  세션 %s  계정 %s  폴더 %s  마지막 %s\n' "$rid" "${sid:--}" "${lab:--}" "${proj:--}" "$(_cct_usage_epoch_fmt "$last")"
+      h="$(_cct_fb_run_get "$f" force)"
+      ! _cct_label_is_valid "$h" || builtin printf '      전환 대기: %s (다음 요청 한 번 뒤부터)\n' "$h"
       [ -z "$hist" ] || builtin printf '      기록: %s\n' "$hist"
     fi
   done <<EOF

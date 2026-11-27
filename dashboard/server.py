@@ -85,6 +85,7 @@ LS_RE = re.compile(r"^\s*cct (\S+)(\s+\(비어있음\))?(\s+← 활성)?\s*$")
 DOCTOR_RE = re.compile(r"^(PASS|WARN|FAIL) (.+)$")
 LABEL_RE = re.compile(r"^[a-z0-9_]+$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,80}$")
+RUN_RE = re.compile(r"^[0-9a-f]{16}$")      # cct 폴백 런 ID
 
 # cct 예약어(라벨로 쓸 수 없다). use 는 WP1 에서 추가되는 서브커맨드다.
 RESERVED = {
@@ -204,6 +205,18 @@ def parse_ls(text: str) -> list[dict]:
             "active": m.group(3) is not None,
         })
     return entries
+
+
+def parse_json_tail(text: str) -> dict | None:
+    """cct --json 출력의 마지막 비지 않은 줄을 JSON 객체로. 실패하면 None."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return None
+    try:
+        obj = json.loads(lines[-1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def parse_usage_line(text: str, label: str) -> dict:
@@ -1018,6 +1031,24 @@ class Cct:
     def rename(self, old: str, new: str) -> CctResult:
         return self.run(["rename", old, new])
 
+    # -- 폴백(오프라인). 응답은 cct --json 그대로 - 경로는 폴더 이름만 담겨 온다.
+    def fallback_show(self) -> tuple[dict | None, CctResult]:
+        r = self.run(["fallback", "--json"])
+        return parse_json_tail(r.out), r
+
+    def fallback_order(self, labels: list[str] | None) -> tuple[dict | None, CctResult]:
+        args = ["fallback", "order", *(labels if labels else ["--reset"]), "--json"]
+        r = self.run(args)
+        return parse_json_tail(r.out), r
+
+    def fallback_switch(self, label: str, runs: list[str] | None) -> tuple[dict | None, CctResult]:
+        r = self.run(["fallback", "switch", label, *(runs if runs else ["--all"]), "--json"])
+        return parse_json_tail(r.out), r
+
+    def fallback_unblock(self, label: str) -> tuple[dict | None, CctResult]:
+        r = self.run(["fallback", "unblock", label, "--json"])
+        return parse_json_tail(r.out), r
+
 
 class FakeCct(Cct):
     """픽스처 기반 가짜 cct. run() 만 갈아끼워 파서·상위 로직은 실경로와 같은 길을 탄다.
@@ -1061,6 +1092,25 @@ class FakeCct(Cct):
             l for l in (self.fixtures / "doctor.txt").read_text(encoding="utf-8").splitlines()
             if l.strip()
         ]
+        # 폴백 상태: 시각은 지금 기준 오프셋으로 둔다(픽스처가 늘 "지금"처럼 보이게).
+        fb_path = self.fixtures / "fallback.json"
+        fb = json.loads(fb_path.read_text(encoding="utf-8")) if fb_path.exists() else {}
+        now = now_i()
+        self.fb_order: list[str] | None = list(fb["order"]) if "order" in fb else None
+        self.fb_blocked: dict[str, dict] = {
+            b["label"]: {"until": now + int(b["until_offset"]), "reason": b["reason"],
+                         "since": now + int(b["since_offset"])}
+            for b in fb.get("blocked", [])
+        }
+        self.fb_runs: list[dict] = []
+        for r in fb.get("runs", []):
+            self.fb_runs.append({
+                "run": r["run"], "session": r.get("session"), "label": r["label"],
+                "start_label": r.get("start_label"), "force": None, "project": r.get("project"),
+                "last_active": now + int(r.get("last_offset", 0)),
+                "history": [{"label": h["label"], "at": now + int(h["at_offset"]),
+                             "reason": h["reason"]} for h in r.get("history", [])],
+            })
 
     # -- 출력 조립(실제 cct 출력 형식을 그대로 흉내낸다)
     def _status_text(self) -> str:
@@ -1164,6 +1214,8 @@ class FakeCct(Cct):
             return self._rm(rest)
         if cmd == "rename":
             return self._rename(rest)
+        if cmd == "fallback":
+            return self._fallback(rest)
         return 2, "", "알 수 없는 명령"
 
     def _check_one(self, label: str) -> tuple[int, str, str]:
@@ -1243,6 +1295,81 @@ class FakeCct(Cct):
         if self.default == old:
             self.default = new
         return 0, "✓ [%s] -> [%s] 이름 변경 완료\n" % (old, new), ""
+
+    # -- 폴백(cct fallback 흉내: order 파일 + 지갑에 있고 파일에 없는 라벨은 이름순으로 끝에 포함)
+    def _fb_effective(self) -> list[tuple[str, bool]]:
+        out: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+        if self.fb_order is None:
+            return [(l, True) for l in sorted(self.order)]
+        for item in self.fb_order:
+            inc = not item.startswith("-")
+            name = item.lstrip("-")
+            if name in self.accounts and name not in seen:
+                seen.add(name)
+                out.append((name, inc))
+        out.extend((l, True) for l in sorted(self.order) if l not in seen)
+        return out
+
+    def _fb_blocked(self, label: str) -> dict | None:
+        b = self.fb_blocked.get(label)
+        if b and (b["until"] == 0 or b["until"] > now_i()):
+            return dict(b)
+        return None
+
+    def _fb_show(self) -> str:
+        data = {
+            "now": now_i(),
+            "order": [{"label": l, "included": inc, "blocked": self._fb_blocked(l)}
+                      for l, inc in self._fb_effective()],
+            "runs": json.loads(json.dumps(self.fb_runs)),
+        }
+        return json.dumps(data, ensure_ascii=False) + "\n"
+
+    def _fallback(self, rest: list[str]) -> tuple[int, str, str]:
+        rest = [a for a in rest if a != "--json"]
+        sub = rest[0] if rest else "show"
+        args = rest[1:]
+        if sub == "show":
+            return 0, self._fb_show(), ""
+        if sub == "order":
+            if args == ["--reset"]:
+                self.fb_order = sorted(self.order)
+                return 0, self._fb_show(), ""
+            if not args or len(set(args)) != len(args):
+                return 2, "", "사용법: cct fallback order <라벨>... | --reset"
+            for l in args:
+                if not valid_label(l) or l not in self.accounts:
+                    return 2, "", "❌ '%s' 계정 없음" % l
+            self.fb_order = list(args) + ["-" + l for l in sorted(self.order) if l not in args]
+            return 0, self._fb_show(), ""
+        if sub == "switch":
+            if len(args) < 2 or not valid_label(args[0]):
+                return 2, "", "사용법: cct fallback switch <라벨> <런ID>... | --all"
+            label, targets = args[0], args[1:]
+            acc = self.accounts.get(label)
+            if acc is None or not acc["has_token"]:
+                return 1, "", "❌ '%s' 토큰 없음" % label
+            if self._fb_blocked(label):
+                return 1, "", "❌ '%s' 는 막혀 있음" % label
+            if targets == ["--all"]:
+                targets = [r["run"] for r in self.fb_runs]
+            marked, skipped = [], []
+            for rid in targets:
+                run = next((r for r in self.fb_runs if r["run"] == rid), None)
+                if run is None:
+                    skipped.append(rid if RUN_RE.match(rid) else "invalid")
+                    continue
+                run["force"] = label
+                marked.append(rid)
+            out = json.dumps({"label": label, "marked": marked, "skipped": skipped}) + "\n"
+            return (1 if skipped else 0), out, ""
+        if sub == "unblock":
+            if len(args) != 1 or not valid_label(args[0]):
+                return 2, "", "사용법: cct fallback unblock <라벨>"
+            self.fb_blocked.pop(args[0], None)
+            return 0, self._fb_show(), ""
+        return 2, "", "사용법: cct fallback [show|order|switch|unblock] [--json]"
 
 
 
@@ -1955,6 +2082,61 @@ class App:
         self.state.save()
         return self._ok({"old": old, "new": new, "message": r.message})
 
+    # -- 폴백 순서·강제 전환 (cct fallback 을 그대로 부른다, 프로브 0회)
+    def api_fallback(self) -> tuple[int, dict]:
+        data, r = self.cct.fallback_show()
+        if r.rc != 0 or data is None:
+            return self._cct_err(r)
+        return 200, data
+
+    def api_fallback_order(self, body: dict) -> tuple[int, dict]:
+        if body.get("reset") is True:
+            labels = None
+        else:
+            labels = body.get("labels")
+            if not isinstance(labels, list) or not labels:
+                return self._err(400, "bad_request", "포함할 계정이 하나 이상 필요합니다")
+            if not all(isinstance(l, str) and valid_label(l) for l in labels):
+                return self._err(400, "bad_label", "라벨은 [a-z0-9_] 형식이어야 하고 예약어일 수 없습니다")
+            if len(set(labels)) != len(labels):
+                return self._err(400, "bad_request", "같은 계정이 두 번 들어 있습니다")
+        data, r = self.cct.fallback_order(labels)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc != 0 or data is None:
+            return self._cct_err(r)
+        return 200, {"ok": True, "fallback": data}
+
+    def api_fallback_switch(self, body: dict) -> tuple[int, dict]:
+        label, err = self._require_label(body)
+        if err:
+            return err
+        runs = body.get("runs")
+        all_runs = body.get("all") is True
+        if all_runs == (runs is not None):
+            return self._err(400, "bad_request", "runs 또는 all 중 하나만 주세요")
+        if not all_runs and (not isinstance(runs, list) or not runs
+                             or not all(isinstance(x, str) and RUN_RE.match(x) for x in runs)):
+            return self._err(400, "bad_request", "runs 는 16자리 런 ID 목록이어야 합니다")
+        data, r = self.cct.fallback_switch(label, None if all_runs else runs)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc not in (0, 1) or data is None:
+            return self._cct_err(r)
+        show, _ = self.cct.fallback_show()
+        return 200, {"ok": r.rc == 0, "result": data, "fallback": show}
+
+    def api_fallback_unblock(self, body: dict) -> tuple[int, dict]:
+        label, err = self._require_label(body)
+        if err:
+            return err
+        data, r = self.cct.fallback_unblock(label)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc != 0 or data is None:
+            return self._cct_err(r)
+        return 200, {"ok": True, "fallback": data}
+
     def api_settings(self, body: dict) -> tuple[int, dict]:
         """부분 갱신: auto_min / alert_warn / alert_crit / notify 중 온 것만 검증해 반영한다."""
         touched = False
@@ -2288,7 +2470,8 @@ class App:
 
 # ---------------------------------------------------------------- HTTP
 
-WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename"}   # X-CCT-Write: 1 필요
+WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename",   # X-CCT-Write: 1 필요
+               "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock"}
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -2423,6 +2606,10 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = self.app.api_tokens(parse_qs(url.query))
             self._send(code, payload)
             return
+        if path == "/api/fallback":
+            code, payload = self.app.api_fallback()
+            self._send(code, payload)
+            return
         if path.startswith("/api/"):
             self._error(404, "not_found", "없는 엔드포인트입니다")
             return
@@ -2461,6 +2648,12 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = app.api_rm(body)
             elif path == "/api/rename":
                 code, payload = app.api_rename(body)
+            elif path == "/api/fallback/order":
+                code, payload = app.api_fallback_order(body)
+            elif path == "/api/fallback/switch":
+                code, payload = app.api_fallback_switch(body)
+            elif path == "/api/fallback/unblock":
+                code, payload = app.api_fallback_unblock(body)
             elif path == "/api/settings":
                 code, payload = app.api_settings(body)
             elif path == "/api/tokens/scan":

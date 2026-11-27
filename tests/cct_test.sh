@@ -3438,6 +3438,7 @@ print(o + "||" + r)' 2>&1)"
   echo "-- 7($sh): switch·unblock"
   fbc "switch gamma $live" >/dev/null; chk "switch rc=0" "0" "$?"
   chk "switch: force 표시" "gamma" "$(fb_get "$d/runs/$live" force)"
+  chk "show --json 에 전환 대기" "gamma" "$(fbc '--json' | python3 -c 'import json,sys; print(json.load(sys.stdin)["runs"][0]["force"])' 2>&1)"
   out="$(fbc "switch gamma $dead --json")"; rc=$?
   chk "죽은 런 switch rc=1" "1" "$rc"
   chk "죽은 런은 건너뛰고 결과에 적음" "gamma||$dead" \

@@ -1,0 +1,15 @@
+{
+  "order": ["main", "alt4", "alt5", "-alt2", "alt4b", "team"],
+  "blocked": [
+    {"label": "alt5", "until_offset": 5400, "reason": "rate_limit", "since_offset": -600}
+  ],
+  "runs": [
+    {"run": "a1b2c3d4e5f60718", "session": "5e55a0a1", "label": "main", "start_label": "main",
+     "project": "web-app", "last_offset": -120,
+     "history": [{"label": "main", "at_offset": -3600, "reason": "start"}]},
+    {"run": "0f1e2d3c4b5a6978", "session": "7c0ffee1", "label": "alt4", "start_label": "alt5",
+     "project": "api-server", "last_offset": -30,
+     "history": [{"label": "alt5", "at_offset": -7200, "reason": "start"},
+                 {"label": "alt4", "at_offset": -600, "reason": "rate_limit"}]}
+  ]
+}

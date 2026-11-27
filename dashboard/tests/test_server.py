@@ -1379,3 +1379,96 @@ def test_fallback_is_reserved_label():
     assert "fallback" in srv.RESERVED
     app_js = (HERE.parent / "web" / "app.js").read_text(encoding="utf-8")
     assert "'fallback'" in app_js.split("var RESERVED", 1)[1].split(";", 1)[0]
+
+
+# ---------------------------------------------------------------- 폴백
+
+RUN_A = "a1b2c3d4e5f60718"
+RUN_B = "0f1e2d3c4b5a6978"
+
+
+def test_fallback_get_fake(client):
+    code, body = client.get("/api/fallback")
+    assert code == 200
+    labels = [(e["label"], e["included"]) for e in body["order"]]
+    # 지갑에 있는데 order 에 없는 spare 는 끝에 포함으로 붙는다
+    assert labels == [("main", True), ("alt4", True), ("alt5", True), ("alt2", False),
+                      ("alt4b", True), ("team", True), ("spare", True)]
+    blocked = {e["label"]: e["blocked"] for e in body["order"]}
+    assert blocked["alt5"]["reason"] == "rate_limit" and blocked["alt5"]["until"] > body["now"]
+    assert blocked["main"] is None
+    runs = {r["run"]: r for r in body["runs"]}
+    assert set(runs) == {RUN_A, RUN_B}
+    assert runs[RUN_B]["label"] == "alt4" and runs[RUN_B]["project"] == "api-server"
+    assert [h["reason"] for h in runs[RUN_B]["history"]] == ["start", "rate_limit"]
+    assert all("/" not in (r["project"] or "") for r in body["runs"])
+
+
+def test_fallback_writes_need_write_header(client):
+    for path, payload in (("/api/fallback/order", {"reset": True}),
+                          ("/api/fallback/switch", {"label": "main", "all": True}),
+                          ("/api/fallback/unblock", {"label": "alt5"})):
+        code, body = client.post(path, payload)
+        assert code == 403, path
+        assert body["error"]["code"] == "write_disabled"
+
+
+def test_fallback_order_fake(client, app):
+    code, body = client.post("/api/fallback/order", {"labels": ["alt4", "main"]}, WRITE)
+    assert code == 200 and body["ok"] is True
+    order = [(e["label"], e["included"]) for e in body["fallback"]["order"]]
+    assert order[:2] == [("alt4", True), ("main", True)]
+    assert all(inc is False for _, inc in order[2:])
+    assert calls_of(app, "fallback")[-1]["args"] == ["fallback", "order", "alt4", "main", "--json"]
+    code, body = client.post("/api/fallback/order", {"reset": True}, WRITE)
+    assert code == 200
+    assert [e["label"] for e in body["fallback"]["order"]] == sorted(
+        ["main", "alt4", "alt5", "alt2", "alt4b", "team", "spare"])
+    assert all(e["included"] for e in body["fallback"]["order"])
+    for bad in ({"labels": []}, {"labels": ["main", "main"]}, {"labels": ["Bad!"]},
+                {"labels": "main"}, {}, {"labels": ["fallback"]}):
+        code, body = client.post("/api/fallback/order", bad, WRITE)
+        assert code == 400, bad
+
+
+def test_fallback_switch_and_unblock_fake(client, app):
+    code, body = client.post("/api/fallback/switch", {"label": "team", "runs": [RUN_A]}, WRITE)
+    assert code == 200 and body["ok"] is True
+    assert body["result"] == {"label": "team", "marked": [RUN_A], "skipped": []}
+    forced = {r["run"]: r["force"] for r in body["fallback"]["runs"]}
+    assert forced[RUN_A] == "team" and forced[RUN_B] is None
+    code, body = client.post("/api/fallback/switch", {"label": "main", "all": True}, WRITE)
+    assert code == 200 and sorted(body["result"]["marked"]) == sorted([RUN_A, RUN_B])
+    code, body = client.post("/api/fallback/switch", {"label": "main", "runs": ["ffffffffffffffff"]}, WRITE)
+    assert code == 200 and body["ok"] is False and body["result"]["skipped"] == ["ffffffffffffffff"]
+    code, body = client.post("/api/fallback/switch", {"label": "alt5", "all": True}, WRITE)
+    assert code == 409    # 막힌 계정
+    for bad in ({"label": "main"}, {"label": "main", "runs": []}, {"label": "main", "runs": ["x"]},
+                {"label": "main", "runs": [RUN_A], "all": True}):
+        code, _ = client.post("/api/fallback/switch", bad, WRITE)
+        assert code == 400, bad
+    code, body = client.post("/api/fallback/unblock", {"label": "alt5"}, WRITE)
+    assert code == 200
+    assert {e["label"]: e["blocked"] for e in body["fallback"]["order"]}["alt5"] is None
+
+
+def test_fallback_real_cct_contract(tmp_path):
+    """서버 파서와 실제 cct.sh 출력의 계약 - 임시 HOME·가짜 토큰, 네트워크 없음."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    wallet = home / ".claude" / "tokens.env"
+    wallet.write_text("CCT_TOKEN_ALPHA=fake-a\n#cctlabel:CCT_TOKEN_ALPHA=alpha\n"
+                      "CCT_TOKEN_BETA=fake-b\n#cctlabel:CCT_TOKEN_BETA=beta\n", encoding="utf-8")
+    os.chmod(wallet, 0o600)
+    cct = srv.Cct(HERE.parent.parent / "cct.sh", home=home)
+    data, r = cct.fallback_show()
+    assert r.rc == 0, r.err
+    assert [e["label"] for e in data["order"]] == ["alpha", "beta"] and data["runs"] == []
+    data, r = cct.fallback_order(["beta"])
+    assert r.rc == 0, r.err
+    assert [(e["label"], e["included"]) for e in data["order"]] == [("beta", True), ("alpha", False)]
+    data, r = cct.fallback_switch("beta", ["0123456789abcdef"])
+    assert r.rc == 1 and data == {"label": "beta", "marked": [], "skipped": ["0123456789abcdef"]}
+    data, r = cct.fallback_unblock("beta")
+    assert r.rc == 0 and data["order"][0]["blocked"] is None
+    assert "fake-a" not in json.dumps(data)
