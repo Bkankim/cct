@@ -3981,6 +3981,13 @@ fb_helper_tests(){
   fb_set "$rf" force beta
   fbh >/dev/null
   chk "지금 계정과 같은 force 는 기록 없이 지움" "$hist_before|" "$(fb_get "$rf" history)|$(fb_get "$rf" force)"
+  echo "-- 3: 표시 뒤 막힌 force 대상은 적용하지 않고 지운다"
+  printf 'gamma\t0\tauth\t1000\tx\n' > "$sb/tokens.env.fallback/blocked"
+  fb_set "$rf" force gamma
+  out="$(fbh)"
+  chk "막힌 force 대상으로 안 바꿈" "fb-tok-beta|beta" "$out|$(fb_get "$rf" label)"
+  chk "막힌 force 표시는 지움" "" "$(fb_get "$rf" force)"
+  rm -f "$sb/tokens.env.fallback/blocked"
   fb_set "$rf" force nosuch
   out="$(fbh)"
   chk "지갑에 없는 force 는 무시하고 지움" "fb-tok-beta" "$out"

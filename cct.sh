@@ -2368,7 +2368,9 @@ cwd=$PWD" ;; esac
       fi
       force="$(_cct_fb_run_get "$f" force)"
       if [ -n "$force" ]; then
-        if [ "$force" != "$label" ] && _cct_label_is_valid "$force" && [ -n "$(_cct_fb_tok "$force")" ]; then
+        # 표시 뒤 대상이 막혔으면 적용하지 않고 지운다(switch 명령이 막힌 계정을 거부하는 것과 같은 규칙).
+        if [ "$force" != "$label" ] && _cct_label_is_valid "$force" && [ -n "$(_cct_fb_tok "$force")" ] &&
+          ! _cct_fb_is_blocked "$force" "$now"; then
           hist="$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$force" "$now" force)"
           sets="$sets
 force=
