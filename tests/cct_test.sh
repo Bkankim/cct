@@ -3318,6 +3318,39 @@ test_fallback(){
   if command -v zsh >/dev/null 2>&1; then fb_cmd_tests zsh; fi
   fb_hook_tests
   fb_install_tests
+  fb_leak_tests
+}
+
+# 완료 기준: 가짜 토큰으로 launch·helper·stopfail·show·switch 를 돌린 뒤, helper stdout 을 뺀 모든 출력,
+# 상태 파일, debug.log, 가짜 claude 가 받은 인자 목록에 토큰 값이 0건이어야 한다.
+fb_leak_tests(){
+  local sb d out all rid tok n
+  echo "-- 완료 기준: 토큰 누출 0건 (CCT_FALLBACK_DEBUG=1)"
+  sb="$(mktemp -d)"; fb_setup "$sb"; rm -rf "$sb/tokens.env.fallback"; d="$sb/tokens.env.fallback"
+  fb_mk_claude "$sb/bin"; fb_mk_curl "$sb/bin"
+  fbe(){ env -i HOME="$sb" PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" CCT_ACTIVE_FILE="$sb/active" \
+    CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh" CCT_SESSIONS_FILE="$sb/s.jsonl" FBC_LOG="$sb/claude.log" CCT_FALLBACK_DEBUG=1 \
+    CCT_GJC_WARN=0 CCT_FIX_ONBOARDING=0 CCT_FALLBACK_HELPER_DELAY=0 CCT_FALLBACK_TEST_PATH_TOOLS=1 CCT_FALLBACK_PROBE_SYNC=1 "$@"; }
+  all="$(fbe bash --norc -c ". '$REPO/cct.sh'; cct alpha --model m; cct beta" 2>&1)"
+  rid="$(sed -n 's/^RUN=//p' "$sb/claude.log.env")"
+  out="$(fbe CCT_RUN_ID="$rid" CCT_LABEL=beta sh "$REPO/cct-fallback.sh" helper 2>"$sb/helper.err")"
+  chk "helper stdout 은 토큰(유일한 예외)" "fb-tok-beta" "$out"
+  all="$all$(cat "$sb/helper.err")"
+  all="$all$(printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","error":"rate_limit"}' |
+    fbe CCT_RUN_ID="$rid" FB_RUN_FILE="$d/runs/$rid" FB_CURL_LOG="$sb/curl.log" sh "$REPO/cct-fallback.sh" stopfail 2>&1)"
+  all="$all$(fbe bash --norc -c ". '$REPO/cct.sh'; cct fallback; cct fallback --json; cct fallback switch gamma --all; cct fallback order gamma beta --json; cct fallback unblock beta" 2>&1)"
+  chk_has "모은 출력이 실제 실행 결과(빈 검사 방지)" "▶ alpha 로 실행" "$all"
+  chk_has "모은 출력에 show 결과" "폴백 순서" "$all"
+  chk "debug.log 이 남음" "yes" "$([ -s "$d/debug.log" ] && echo yes || echo no)"
+  chk_has "debug.log 에 전환 사유" "rate_limit" "$(cat "$d/debug.log")"
+  n=0
+  for tok in fb-tok-alpha fb-tok-beta fb-tok-gamma; do
+    n=$((n + $(printf '%s' "$all" | grep -c -- "$tok")))
+    n=$((n + $(cat "$d/order" "$d/blocked" "$d"/runs/* "$d/debug.log" "$sb/s.jsonl" "$sb/claude.log" "$sb/curl.log" 2>/dev/null | grep -c -- "$tok")))
+  done
+  chk "출력·상태·debug.log·claude 인자에 토큰 0건" "0" "$n"
+  unset -f fbe
+  rm -rf "$sb"
 }
 
 fb_hook_tests(){
