@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased - account fallback
+
+- **Sessions launched by cct fall back to the next account on a 429.** cct now launches claude
+  with `--settings` carrying an `apiKeyHelper` (`cct-fallback.sh helper`) and a `StopFailure`
+  hook (`cct-fallback.sh stopfail`); nothing is added to `~/.claude/settings.json`. When the
+  current account gets a 429 (`"error":"rate_limit"`), the hook blocks it for 30 minutes,
+  writes the first usable account from the fallback order into the run's state before any
+  network call, and a background `cct usage --json` probe then extends or clears the block. The
+  helper waits 2 seconds after its first call and cct sets `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`
+  to 1000 for that claude only, so the first retry already uses the new account (measured on
+  Claude Code 2.1.332, see `docs/fallback-spike.md`). Only a 429 switches automatically: resets,
+  order changes, and utilization never move a running session, and a 401 is left to a forced
+  switch. If every candidate is blocked the session stays put. The turn that got the 429 still
+  fails; send it again.
+- **New `cct fallback` command** (`show [--json]`, `order <label>... | --reset`,
+  `switch <label> <run-id>... | --all`, `unblock <label>`). The default order is every wallet
+  label in name order, frozen into `<wallet>.fallback/order` on first use; labels added later
+  are included at the end. `fallback` is now a reserved label name (use `cct run fallback` for
+  an existing label with that name).
+- **Launch changes**: the run ID, absolute wallet path, active file, and helper TTL are passed to
+  the claude process only (`/usr/bin/env` prefix), never exported into the shell. A blocked start
+  label is replaced, with a warning, by the first usable account in the order. Without a label,
+  `--resume <id>` / `--resume=<id>` / `-r <id>` starts on that session's last account from
+  `cct-sessions.jsonl`. A user `--settings` (argument or `CCT_CLAUDE_FLAGS`, JSON or file) is
+  merged into one; if it already has `apiKeyHelper`, cct warns and runs without fallback. If the
+  helper is missing (`CCT_FALLBACK_SCRIPT`, default `~/.claude/cct-fallback.sh`), cct warns once
+  and launches the old way. `CCT_FALLBACK_DEBUG=1` logs labels, times, and reasons only.
+- **Session hook** records the run's current account (so compact/resume after a fallback do not
+  re-record the start account) and fills the run's session ID and claude PID; child `claude -p`
+  sessions keep recording `CCT_LABEL` and do not touch the run.
+- **`cct add` / `rm` / `rename`** keep the fallback state consistent (clear the block on a new
+  token, drop the label, or rename it in the order, blocks, and running runs).
+- **install.sh** installs `cct-fallback.sh` (mode 700) before replacing the launcher and aborts
+  without touching the launcher if that fails; the remote install now downloads four files.
+  `tokens.env.fallback/` is added to the ignore lists.
+- **Dashboard**: a "fallback settings" dialog (order, include, move up/down, block status,
+  unblock, reset to name order, save) and a "force switch" button on the active card in place of
+  the copy button (copy stays in the card menu), backed by `GET /api/fallback` and write-mode
+  `POST /api/fallback/order`, `/switch`, `/unblock`. `--fake` gains a neutral fallback fixture.
+
 ## Unreleased - keep Claude Code feature flags
 
 - **Labeled runs no longer set `DISABLE_TELEMETRY`** - Claude Code 2.1.330 treats this variable

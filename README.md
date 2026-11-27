@@ -8,7 +8,7 @@
 
 여러 Claude 계정을 한 번씩 `claude setup-token`으로 인증해 장기 토큰을 로컬 지갑에 등록하고, 필요할 때 `cct <라벨>`로 직접 선택하는 셸 도구다. 지갑을 안전하게 옮기면 새 환경에서 계정마다 브라우저 OAuth 로그인을 반복하지 않고 Claude Code를 사용할 수 있다.
 
-**macOS / Linux / WSL2에서 동작한다.** 프록시, 오케스트레이터, 자동 라우터, 로드밸런서가 아니다. 어떤 계정을 쓸지는 항상 사용자가 명시적으로 고른다.
+**macOS / Linux / WSL2에서 동작한다.** 프록시, 오케스트레이터, 로드밸런서가 아니다. 어떤 계정으로 시작할지는 사용자가 고르고, 그 계정이 429(사용량 초과)를 받았을 때 넘어갈 순서도 사용자가 정한다([계정 폴백](#계정-폴백)).
 
 ## 설치
 
@@ -27,7 +27,7 @@ exec "$SHELL"
 curl -fsSL https://raw.githubusercontent.com/Bkankim/cct/main/install.sh | bash
 ```
 
-설치 프로그램은 `cct.sh`를 `~/.claude/cct.sh`에 설치하고 Bash/Zsh 시작 파일에 `source` 줄을 추가한다. 지갑이 없을 때만 mode `600` 템플릿을 만들며, 재설치할 때 기존 `tokens.env`, 백업, 활성 라벨, 진행 중인 잠금/임시 파일을 덮어쓰지 않는다. Git ignore 규칙도 기존 사용자 설정을 유지하며 필요한 항목만 추가한다.
+설치 프로그램은 `cct.sh`를 `~/.claude/cct.sh`에, 폴백 헬퍼 `cct-fallback.sh`를 그 옆(mode `700`, 런처보다 먼저)에 설치하고 Bash/Zsh 시작 파일에 `source` 줄을 추가한다. 지갑이 없을 때만 mode `600` 템플릿을 만들며, 재설치할 때 기존 `tokens.env`, 백업, 활성 라벨, 진행 중인 잠금/임시 파일을 덮어쓰지 않는다. Git ignore 규칙도 기존 사용자 설정을 유지하며 필요한 항목만 추가한다.
 
 ## 빠른 시작
 
@@ -64,11 +64,16 @@ cct personal                  # personal 계정으로 전환
 | `cct check [라벨]` | 실제 호출로 토큰 유효성 점검 |
 | `cct fp [라벨]` / `cct who [라벨]` | 실제 호출의 계정 지문으로 중복 계정 점검 |
 | `cct usage [--json] [라벨\|--all]` | 구독 5h/7d/7f 사용률과 리셋 시각 (프로브 ≤32토큰). `--json`은 라벨당 JSON 한 줄(NDJSON) |
+| `cct fallback [--json]` | 폴백 순서(포함·제외·막힘과 해제 시각)와 cct로 켠 실행 중 세션 (오프라인) |
+| `cct fallback order <라벨>... \| --reset` | 준 라벨만 그 순서로 포함하고 나머지는 제외 / 이름순 전체 포함 |
+| `cct fallback switch <라벨> <런ID>... \| --all` | 실행 중 세션을 그 계정으로 강제 전환 (캐시가 깨짐) |
+| `cct fallback unblock <라벨>` | 막힘 해제 |
 | `cct help` | 내장 도움말 |
 
-라벨은 소문자 영문, 숫자, 밑줄만 허용한다: `[a-z0-9_][a-z0-9_]*`.
+라벨은 소문자 영문, 숫자, 밑줄만 허용한다: `[a-z0-9_][a-z0-9_]*`.<br>
+서브커맨드 이름(`fallback` 포함)은 라벨로 새로 등록할 수 없다. 이전에 등록한 `fallback` 라벨은 `cct run fallback`으로 실행한다.
 
-**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰), `2` 사용법·라벨 형식 오류다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 셋이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다.
+**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정으로 `fallback switch`, 실행 중이 아니라 건너뛴 런), `2` 사용법·라벨 형식 오류(`fallback order`의 미등록·중복 라벨 포함)다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 셋이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다.
 
 ### 기본 동작과 환경 변수
 
@@ -84,6 +89,9 @@ cct personal                  # personal 계정으로 전환
 | `CCT_DISABLE_WEB_FEATURES` | `1` | Advisor·에러 리포팅 등 비필수 웹 호출 차단. 자동업데이트와 기능 플래그 평가는 유지 |
 | `CCT_FIX_ONBOARDING` | `1` | env 토큰으로 실행할 때 로그인 마법사가 뜨지 않도록 Claude 설정의 `hasCompletedOnboarding`을 보정. 파일이 없거나 symlink·깨진 JSON이면 건드리지 않고 mode를 유지 |
 | `CCT_GJC_WARN` | `1` | gjc(가재코드)에 저장된 anthropic 자격증명이 env 토큰보다 우선할 때 경고만 출력 (삭제하지 않음) |
+| `CCT_FALLBACK_SCRIPT` | `~/.claude/cct-fallback.sh` | 폴백 헬퍼 경로. 없거나 실행할 수 없으면 경고 한 줄 뒤 폴백 없이 예전 방식으로 실행 |
+| `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `1000` (cct가 띄운 claude에만) | Claude Code의 헬퍼 재호출 간격. 1000보다 크게 두면 429 뒤 재시도가 옛 계정으로 갈 수 있어 실행 때 경고한다 |
+| `CCT_FALLBACK_DEBUG` | `0` | `1`이면 `<지갑>.fallback/debug.log`에 라벨·시각·사유만 남긴다 (토큰 없음) |
 
 - 이미 열린 터미널은 다른 터미널의 전환을 자동으로 따라가지 않는다. 그 셸에서 `cct refresh`를 실행한다.
 - 계정을 적용·해제할 때 `CLAUDE_CODE_OAUTH_TOKEN`과 함께 `ANTHROPIC_OAUTH_TOKEN`도 같은 값으로 export·해제해, env를 상속하는 다른 도구(gjc, aside 등)도 활성 계정을 따라간다.
@@ -91,6 +99,32 @@ cct personal                  # personal 계정으로 전환
   `DISABLE_TELEMETRY`는 export하지 않는다. 활성 계정을 현재 셸에 적용하는 경로(셸 시작, `cct <라벨>`, `cct use`, `cct refresh`, 활성 라벨의 `cct add`)는 이 값을 지우고, `CCT_STICKY=0`은 자식 claude에서만 뺀다.<br>
   Claude Code 2.1.330은 이 값을 "기능 플래그 평가 끔"으로 읽어 플래그를 기본값으로 쓰고, 원격에서 시작한 세션 인수를 막는다. 한 번만 끄려면 `DISABLE_TELEMETRY=1 claude ...`처럼 claude 앞에 붙인다(2026-11-23). 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
 - env 상속 대신 명령값 시크릿을 받는 도구에는 설치기가 함께 놓는 `~/.claude/cct-token.sh`(mode `700`)를 쓴다. 활성 계정의 setup-token을 stdout으로만 출력하고, 활성 계정·토큰이 없으면 출력 없이 비제로 종료한다. 예: aside `models.json`의 `"apiKey": "!<홈경로>/.claude/cct-token.sh"`는 호출 시점의 활성 계정을 따라간다.
+
+## 계정 폴백
+
+cct로 켠 Claude Code 세션이 지금 계정에서 429(사용량 초과)를 받으면, 세션을 끄지 않고 폴백 순서상 다음 계정으로 넘어간다. 켜고 끄는 옵션은 없다.
+
+- **계기는 429뿐이다.** 계정 전환은 프롬프트 캐시를 깬다. 그래서 리셋 시각이 지나도, 앞 순서 계정이 비어도, 사용률이 높아도 켜진 세션을 옮기지 않는다. 401(토큰 폐기)도 자동으로 옮기지 않는다.
+- **다음 계정**은 그 시점의 폴백 목록 맨 앞부터 보고, 포함이고 막히지 않았고 토큰이 있으며 실패한 계정과 토큰이 다른 첫 계정이다. 모든 후보가 막히면 지금 계정에 머문다.
+- **폴백 목록**은 하나다. 기본은 지갑의 모든 계정을 라벨 이름순으로 둔 것이고, 첫 실행 때 그 목록을 파일로 고정한다. 새로 `cct add`한 계정은 목록 끝에 포함된다. `cct fallback order` 또는 대시보드의 "폴백 설정"으로 빼거나 순서를 바꾼다. 바꿔도 켜진 세션은 바로 옮기지 않고, 그 세션이 다음에 429를 받을 때 그 시점의 목록을 쓴다.
+- **막힘**: 429를 받은 계정은 30분 막힘으로 적고, 뒤에서 `cct usage --json` 프로브 1회로 거부된 창의 리셋 시각까지 늘리거나(프리미엄 모델만 막혔으면 7d 리셋) 거부가 없으면 지운다. `cct add`로 토큰을 바꾸거나 `cct fallback unblock`으로 지울 수 있다. 시작 라벨이 막혀 있으면 경고 뒤 목록의 첫 사용 가능 계정으로 시작한다.
+- **강제 전환**: `cct fallback switch <라벨> <런ID>...|--all` 또는 대시보드 활성 카드의 "강제 전환"으로 실행 중 세션을 원하는 계정으로 옮긴다. 표시 뒤 첫 요청은 옛 계정으로 가고 둘째 요청부터 새 계정으로 간다.
+- **재개**: 라벨 없이 `cct --resume <세션ID>`(또는 `--resume=<ID>`, `-r <ID>`)로 열면 `cct-sessions.jsonl`에서 그 세션의 마지막 계정으로 시작한다. 라벨을 직접 주면 그 라벨이 이긴다. `-c`와 ID 없는 `--resume`은 복원하지 않는다.
+- **범위**: 상태는 cct 실행(런)마다 따로다. 한 런이 넘어가도 다른 런은 따라가지 않는다. cct 밖에서 켠 claude와 세션 안에서 띄운 자식 도구(`claude -p`, gjc, aside)는 시작 계정을 그대로 쓴다.
+
+동작 방식: cct는 claude를 띄울 때 `--settings`로 `apiKeyHelper`(`cct-fallback.sh helper`)와 `StopFailure` 훅(`cct-fallback.sh stopfail`)을 붙인다. `~/.claude/settings.json`에는 아무것도 더하지 않는다. 사용자가 `--settings`를 주면(인자·`CCT_CLAUDE_FLAGS`, JSON 문자열·파일 경로) 하나로 합쳐 넘기고, 그 안에 `apiKeyHelper`가 이미 있으면 경고 뒤 폴백 없이 그것을 따른다. 런 ID(`CCT_RUN_ID`), 지갑 경로, 헬퍼 TTL은 claude 프로세스에만 넘기고 사용자 셸에는 export하지 않는다.
+
+상태는 지갑 파일 옆 `<지갑>.fallback/`(디렉터리 `700`, 파일 `600`)에 있다. `order`(한 줄에 라벨 하나, 제외는 `-라벨`), `blocked`(라벨·해제 시각·사유·기록 시각·토큰 지문 sha256 앞 12자), `runs/<런ID>`(지금 계정·이력·claude PID·폴더)다. 토큰 값은 어떤 상태 파일에도 쓰지 않는다. 죽은 런 파일은 하루 뒤 `cct <라벨>`·`cct fallback` 때 정리된다.
+
+알려진 한계:
+
+- cct를 업데이트하기 전에 켠 세션은 폴백이 안 된다. `cct --resume <ID>`로 한 번 다시 연다.
+- 429를 받은 그 턴은 실패로 끝난다. 다시 보내면 새 계정으로 간다.
+- 강제 전환은 표시 뒤 첫 요청이 옛 계정으로 간다.
+- 401(토큰 폐기)은 자동 전환하지 않는다. Claude Code가 헬퍼를 간격을 늘려 계속 다시 부르므로 강제 전환으로 옮긴다.
+- 429와 강제 전환이 몇 초 안에 겹치면 실패 계정을 잘못 짚어 한 번 더 전환할 수 있다(막힘은 프로브가 바로잡는다).
+- 헬퍼 모드에서 시작 화면은 "API Usage Billing"으로 나온다. 요청은 구독 한도(429)를 따른다.
+- 헬퍼 재호출 방식은 Claude Code 문서에 없는 동작이다(2.1.332 실측, [docs/fallback-spike.md](docs/fallback-spike.md)). 버전이 바뀌면 2초 지연의 효과가 달라질 수 있다.
 
 ## 대시보드 (선택)
 
@@ -158,7 +192,7 @@ cct doctor
 
 ## 의도적으로 하지 않는 것
 
-cct는 OAuth refresh 서비스, 프록시, 오케스트레이터, 자동/쿼터 기반 라우터, 로드밸런서, GUI, 데몬이 아니다. 계정 상태를 보고 최적 계정을 고르지 않으며, 사용자의 명시적 선택을 대신하지 않는다. macOS Keychain이나 별도 런타임도 필수로 요구하지 않는다.
+cct는 OAuth refresh 서비스, 프록시, 오케스트레이터, 로드밸런서, GUI, 데몬이 아니다. 사용률을 보고 계정을 고르지 않는다. 사용자가 정한 폴백 순서를 429 때만 따른다. macOS Keychain이나 별도 런타임도 필수로 요구하지 않는다.
 
 ## 시험
 
@@ -172,7 +206,7 @@ bash tests/cct_test.sh all                     # 셸 동작 전체
 uv run --with pytest pytest dashboard/tests -q # 대시보드 서버·화면
 ```
 
-2026-11-13 macOS에서 셸 시험 700건, 대시보드 시험 105건이 모두 통과했다.<br>
+2026-11-27 macOS에서 셸 시험 1,048건 중 1,047건, 대시보드 시험 114건이 통과했다(실패 1건은 로그인 셸 설정이 PATH를 바꾸는 환경의 기존 `runtime` 묶음 시험이다).<br>
 GitHub Actions(`.github/workflows/test.yml`)는 push와 PR마다 macOS와 Ubuntu에서 정적 검사와 셸 시험을 돌린다.<br>
 셸 시험은 `bash tests/cct_test.sh install`처럼 묶음 이름을 주면 그 묶음만 돈다.
 
@@ -180,6 +214,9 @@ GitHub Actions(`.github/workflows/test.yml`)는 push와 PR마다 macOS와 Ubuntu
 
 - **대시보드는 cct를 직접 부른다.** 서버(`dashboard/server.py`)는 지갑 해석과 사용률 조회를 파이썬으로 다시 짜지 않고 `cct.sh`를 source한 셸을 띄워 명령을 실행한다.<br>조회 로직이 한 곳에만 있게 하려는 선택이고, 호출마다 셸 프로세스를 하나 띄우는 비용을 감수한다.
 - **세션 중 사용률은 statusline 캐시에서 읽는다(2026-09-25).** setup-token으로는 사용량 조회 API를 쓸 수 없어서, 조회 호출 대신 Claude Code가 남기는 캐시를 세션 훅 기록으로 계정에 이어 붙인다.
+- **폴백 헬퍼는 `--settings`로만 붙인다(2026-11-27).** `~/.claude/settings.json`에 걸면 cct 밖 claude까지 헬퍼가 덮는다. `--settings`를 두 번 주면 Claude Code가 마지막 것만 쓰므로 cct가 사용자 설정과 하나로 합친다.
+- **자동 전환은 429 때만(2026-11-27).** 전환은 프롬프트 캐시를 깨므로 리셋·순서 변경·사용률로는 켜진 세션을 옮기지 않는다. 401은 StopFailure 훅이 돌지 않아(0단계 실측) 강제 전환으로 다룬다.
+- **헬퍼는 첫 호출 뒤 2초 기다리고, TTL은 1000ms(2026-11-27).** 429 때 Claude Code는 헬퍼를 다시 부르지 않고, TTL이 지난 뒤의 호출은 이전 값을 쓴다. TTL 1000이면 429를 낸 요청 때도 헬퍼가 불리고, 그 호출이 2초 뒤 훅이 적은 새 계정을 읽어 첫 재시도부터 새 계정으로 간다. 감수한 것: 강제 전환은 둘째 요청부터 적용되고, 매 재호출에 2초가 붙는다(백그라운드 호출이라 응답을 막지 않음).
 - **Claude Code 플러그인으로 내지 않는다(2026-09-25).** cct는 claude를 띄우기 전에 셸 시작 파일과 환경 변수를 바꿔야 해서 플러그인 구조에 맞지 않는다.
 
 ## 관련 프로젝트

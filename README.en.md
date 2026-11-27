@@ -8,7 +8,7 @@
 
 Authenticate each Claude account once with `claude setup-token`, register the long-lived token in a local wallet, and explicitly select an account with `cct <label>` whenever you need it. Move the wallet securely to use Claude Code in a new environment without repeating browser OAuth login for every account.
 
-**Works on macOS, Linux, and WSL2.** It is not a proxy, orchestrator, automatic router, or load balancer. The user always chooses which account to use.
+**Works on macOS, Linux, and WSL2.** It is not a proxy, orchestrator, or load balancer. The user chooses which account a session starts on, and also sets the order it falls back through when that account gets a 429 (usage limit) ([Account fallback](#account-fallback)).
 
 ## Install
 
@@ -27,7 +27,7 @@ A one-line install is also available. Because `curl | bash` executes remote code
 curl -fsSL https://raw.githubusercontent.com/Bkankim/cct/main/install.sh | bash
 ```
 
-The installer places `cct.sh` at `~/.claude/cct.sh` and adds a `source` line to the Bash or Zsh startup file. It creates a mode-`600` wallet template only when one is missing. Reinstalling does not overwrite an existing `tokens.env`, backup, active label, or in-progress lock/temp file. Git ignore rules are appended without replacing the user's existing configuration.
+The installer places `cct.sh` at `~/.claude/cct.sh` and the fallback helper `cct-fallback.sh` next to it (mode `700`, before the launcher), and adds a `source` line to the Bash or Zsh startup file. It creates a mode-`600` wallet template only when one is missing. Reinstalling does not overwrite an existing `tokens.env`, backup, active label, or in-progress lock/temp file. Git ignore rules are appended without replacing the user's existing configuration.
 
 ## Quick start
 
@@ -64,11 +64,16 @@ A `setup-token` is the current mechanism for long-lived use, but its lifetime an
 | `cct check [label]` | Validate token(s) with a real call |
 | `cct fp [label]` / `cct who [label]` | Detect duplicate accounts from real-call fingerprints |
 | `cct usage [--json] [label\|--all]` | Subscription 5h/7d/7f utilization and reset time (probe ≤32 tokens). `--json` prints one JSON line per label (NDJSON) |
+| `cct fallback [--json]` | Fallback order (included, excluded, blocked with release time) and running sessions launched by cct (offline) |
+| `cct fallback order <label>... \| --reset` | Include only the given labels, in that order, and exclude the rest / include everything in name order |
+| `cct fallback switch <label> <run-id>... \| --all` | Force running sessions onto that account (breaks their prompt cache) |
+| `cct fallback unblock <label>` | Clear a block |
 | `cct help` | Built-in help |
 
-Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z0-9_]*`.
+Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z0-9_]*`.<br>
+Subcommand names (including `fallback`) cannot be registered as new labels. Launch a `fallback` label registered earlier with `cct run fallback`.
 
-**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token), and `2` usage or label-format error. Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Three exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`.
+**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token, `fallback switch` to a blocked account, a run skipped because it is not running), and `2` usage or label-format error (including unknown or duplicate labels in `fallback order`). Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Three exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`.
 
 ### Defaults and environment variables
 
@@ -84,6 +89,9 @@ Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z
 | `CCT_DISABLE_WEB_FEATURES` | `1` | Block nonessential web calls (Advisor, error reporting); auto-update and feature-flag evaluation keep working |
 | `CCT_FIX_ONBOARDING` | `1` | Fix `hasCompletedOnboarding` in the Claude config so an env-token launch skips the login wizard. Missing, symlinked, or malformed configs are left alone and the file mode is preserved |
 | `CCT_GJC_WARN` | `1` | Warn (never delete) when gjc's stored anthropic credentials would override the env token |
+| `CCT_FALLBACK_SCRIPT` | `~/.claude/cct-fallback.sh` | Fallback helper path. If it is missing or not executable, cct warns once and launches the old way, without fallback |
+| `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `1000` (for claude launched by cct only) | How often Claude Code calls the helper again. Above 1000 the retry after a 429 can still go to the old account, so the launch warns |
+| `CCT_FALLBACK_DEBUG` | `0` | `1` writes labels, times, and reasons only (no tokens) to `<wallet>.fallback/debug.log` |
 
 - An already-open terminal does not follow a switch made elsewhere; run `cct refresh` in that shell.
 - When applying or clearing an account, cct exports and unsets `ANTHROPIC_OAUTH_TOKEN` alongside `CLAUDE_CODE_OAUTH_TOKEN`, so env-inheriting tools (gjc, aside, ...) follow the active account.
@@ -91,6 +99,32 @@ Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z
   `DISABLE_TELEMETRY` is not exported. Every path that applies the active account to the current shell (shell start-up, `cct <label>`, `cct use`, `cct refresh`, `cct add` of the active label) clears it; `CCT_STICKY=0` removes it from the child claude only.<br>
   Claude Code 2.1.330 reads it as "feature-flag evaluation is off": flags use default values and taking a session started remotely is blocked. To turn it off for one run, put it on claude itself: `DISABLE_TELEMETRY=1 claude ...` (2026-11-23). To turn auto-update off, set `DISABLE_AUTOUPDATER=1` yourself; cct never reads or writes it.
 - For tools that take command-valued secrets instead of inheriting env, the installer ships `~/.claude/cct-token.sh` (mode `700`). It prints the active account's setup-token to stdout only, and exits non-zero with no output when there is no active account or token. Example: aside's `models.json` with `"apiKey": "!<home>/.claude/cct-token.sh"` follows the active account at call time.
+
+## Account fallback
+
+When a Claude Code session launched by cct gets a 429 (usage limit) on its current account, it moves to the next account in the fallback order without being closed. There is no on/off switch.
+
+- **Only a 429 triggers it.** Switching accounts breaks the prompt cache, so a running session is not moved when a reset time passes, when an earlier account frees up, or when utilization is high. A 401 (revoked token) is not switched automatically either.
+- **The next account** is the first one, from the top of the fallback list at that moment, that is included, not blocked, has a token, and has a different token from the failed account. If every candidate is blocked, the session stays on its current account.
+- **There is one fallback list.** By default it holds every wallet account in label name order, and the first run freezes that list into a file. An account added later with `cct add` is included at the end. Exclude or reorder accounts with `cct fallback order` or the dashboard's "fallback settings". A change does not move running sessions right away; a session uses the list as it is at its next 429.
+- **Blocks**: the account that got the 429 is blocked for 30 minutes, then one background `cct usage --json` probe extends the block to the rejected window's reset time (the 7d reset when only the premium model is limited) or clears it when nothing is rejected. Replacing the token with `cct add` or running `cct fallback unblock` clears it too. If the start label is blocked, cct warns and starts on the first usable account in the list.
+- **Forced switch**: `cct fallback switch <label> <run-id>...|--all`, or "force switch" on the dashboard's active card, moves running sessions to the account you choose. The first request after marking still goes to the old account; the new account takes over from the second.
+- **Resume**: `cct --resume <session-id>` (or `--resume=<id>`, `-r <id>`) without a label starts on that session's last account from `cct-sessions.jsonl`. An explicit label wins. `-c` and `--resume` without an ID do not restore.
+- **Scope**: state is kept per cct launch (run). One run switching does not move another. claude started outside cct and child tools started inside a session (`claude -p`, gjc, aside) keep the start account.
+
+How it works: when cct launches claude it adds `apiKeyHelper` (`cct-fallback.sh helper`) and a `StopFailure` hook (`cct-fallback.sh stopfail`) through `--settings`. Nothing is added to `~/.claude/settings.json`. If you pass `--settings` yourself (as an argument or in `CCT_CLAUDE_FLAGS`, JSON string or file path), cct merges it into one; if it already has an `apiKeyHelper`, cct warns and follows yours without fallback. The run ID (`CCT_RUN_ID`), the wallet path, and the helper TTL go to the claude process only and are never exported into your shell.
+
+State lives next to the wallet file in `<wallet>.fallback/` (directory `700`, files `600`): `order` (one label per line, `-label` for excluded), `blocked` (label, release time, reason, record time, token fingerprint = first 12 hex of sha256), and `runs/<run-id>` (current account, history, claude PID, folder). No state file holds a token value. Dead run files are cleaned up a day later, on `cct <label>` or `cct fallback`.
+
+Known limits:
+
+- Sessions started before updating cct have no fallback. Reopen them once with `cct --resume <id>`.
+- The turn that got the 429 ends as failed. Sending again goes to the new account.
+- A forced switch sends the first request after marking to the old account.
+- A 401 (revoked token) is not switched automatically. Claude Code keeps calling the helper with growing gaps, so move the session with a forced switch.
+- If a 429 and a forced switch land within a few seconds, cct can blame the wrong account and switch once more (the probe corrects the block).
+- In helper mode the start screen shows "API Usage Billing". Requests still follow the subscription limits (429).
+- The helper re-call behavior is undocumented in Claude Code (measured on 2.1.332, [docs/fallback-spike.md](docs/fallback-spike.md)). A new version can change how well the 2-second delay works.
 
 ## Dashboard (optional)
 
@@ -158,7 +192,32 @@ Removing or renaming the active account treats wallet and active-state changes a
 
 ## Intentional non-goals
 
-cct is not an OAuth refresh service, proxy, orchestrator, automatic or quota-based router, load balancer, GUI, or daemon. It does not inspect account state to choose the “best” account and never replaces the user's explicit choice. It also requires neither macOS Keychain nor a separate runtime.
+cct is not an OAuth refresh service, proxy, orchestrator, load balancer, GUI, or daemon. It does not pick accounts by utilization. It follows the fallback order the user set, and only on a 429. It also requires neither macOS Keychain nor a separate runtime.
+
+## Tests
+
+Tests use no network.<br>
+Shell tests run in a `mktemp` HOME with a fake `claude`; dashboard tests run in fixture mode only, so they make zero real account calls.
+
+```sh
+shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
+zsh -n cct.sh
+bash tests/cct_test.sh all                     # all shell behavior
+uv run --with pytest pytest dashboard/tests -q # dashboard server and screen
+```
+
+On 2026-11-27 on macOS, 1,047 of 1,048 shell checks and all 114 dashboard tests passed (the one failure is an existing `runtime` check in an environment whose login shell config changes PATH).<br>
+GitHub Actions (`.github/workflows/test.yml`) runs the static checks and shell tests on macOS and Ubuntu for every push and PR.<br>
+Pass a suite name, such as `bash tests/cct_test.sh install` or `bash tests/cct_test.sh fallback`, to run only that suite.
+
+## Decisions and trade-offs
+
+- **The dashboard calls cct directly.** The server (`dashboard/server.py`) does not reimplement wallet parsing or usage reads in Python; it runs a shell that sources `cct.sh`.<br>This keeps that logic in one place, at the cost of one shell process per call.
+- **In-session utilization comes from the statusline cache (2026-09-25).** A setup-token cannot use the usage API, so instead of probe calls the dashboard attaches the cache Claude Code writes to accounts through the session-hook records.
+- **The fallback helper is attached only through `--settings` (2026-11-27).** Putting it in `~/.claude/settings.json` would make the helper override claude started outside cct. Claude Code uses only the last `--settings`, so cct merges yours into one.
+- **Automatic switching only on a 429 (2026-11-27).** A switch breaks the prompt cache, so resets, order changes, and utilization never move a running session. A 401 does not run the StopFailure hook (step 0 measurement), so it is handled by a forced switch.
+- **The helper waits 2 seconds after its first call, with a 1000 ms TTL (2026-11-27).** On a 429 Claude Code does not call the helper again, and a call made after the TTL expires uses the previous value. With a 1000 ms TTL the helper is also called on the request that got the 429; that call reads, 2 seconds later, the new account the hook wrote, so the first retry already uses it. Accepted cost: a forced switch applies from the second request, and every re-call carries 2 seconds (it runs in the background and does not block responses).
+- **Not shipped as a Claude Code plugin (2026-09-25).** cct must change shell startup files and environment variables before claude starts, which does not fit the plugin model.
 
 ## Related projects
 
