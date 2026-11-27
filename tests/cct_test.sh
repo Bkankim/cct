@@ -3583,6 +3583,7 @@ for a in "$@"; do printf 'ARG=%s\n' "$a" >> "$FBC_LOG"; done
   printf 'ENVF=%s\n' "${CCT_ENV_FILE-<unset>}"
   printf 'ACTF=%s\n' "${CCT_ACTIVE_FILE-<unset>}"
   printf 'LABEL=%s\n' "${CCT_LABEL-<unset>}"
+  printf 'CCTSH=%s\n' "${CCT_FALLBACK_CCT_SH-<unset>}"
 } > "$FBC_LOG.env"
 printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-}" > "$FBC_LOG.tok"
 exit 0
@@ -3712,6 +3713,14 @@ fb_launch_tests(){
   fbl "CCT_CLAUDE_FLAGS='--verbose -- --resume' cct alpha aaaa-1111" >/dev/null
   chk "$sh: CCT_CLAUDE_FLAGS 의 -- 앞에 헬퍼 --settings" "ARG=--dangerously-skip-permissions|ARG=--verbose|ARG=--settings|ARG=--|ARG=--resume|ARG=aaaa-1111" \
     "$(grep -v '^ARG=/' "$log" | paste -sd'|' -)"
+
+  echo "-- 5($sh): cct.sh 가 옆에 없는 곳의 헬퍼 사본도 실행에 쓴 cct.sh 를 source 한다"
+  mkdir -p "$sb/alt"; cp "$fbsp" "$sb/alt/cct-fallback.sh"; chmod 755 "$sb/alt/cct-fallback.sh"
+  fbl "CCT_FALLBACK_SCRIPT='$sb/alt/cct-fallback.sh' cct alpha" >/dev/null 2>&1
+  out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_FALLBACK_HELPER_DELAY=0 \
+    CCT_RUN_ID="$(sed -n 's/^RUN=//p' "$log.env")" CCT_ENV_FILE="$(sed -n 's/^ENVF=//p' "$log.env")" \
+    CCT_FALLBACK_CCT_SH="$(sed -n 's/^CCTSH=//p' "$log.env" | sed 's/^<unset>$//')" sh "$sb/alt/cct-fallback.sh" helper 2>/dev/null)"
+  chk "$sh: 사본 헬퍼가 토큰을 냄" "fb-tok-alpha" "$out"
 
   echo "-- 5($sh): TTL·헬퍼 미설치"
   out="$(fbl 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS=5000 cct alpha')"

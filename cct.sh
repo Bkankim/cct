@@ -2986,7 +2986,9 @@ _cct_launch_label() {
   local fb=0 fbs fbw="" fbjson="" rc_set user_set="" has_set=0 skip=0 a prev="" resume_id="" rl alt rid="" ttl
   local extra_kept=() extra_post=() args_kept=() run_env=() dd=0 restored=0
   fbs="${CCT_FALLBACK_SCRIPT:-$HOME/.claude/cct-fallback.sh}"
-  if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
+  # 헬퍼는 CCT_FALLBACK_CCT_SH(아래 run_env)로 지금 source 된 cct.sh 를 읽는다. 그 파일이 없으면 폴백을 켜지 않는다.
+  if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && [ -f "${_CCT_SCRIPT_FILE:-}" ] &&
+    fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
     fb=1
   else
     echo "⚠️  폴백 헬퍼를 쓸 수 없음($fbs) — 폴백 없이 실행" >&2
@@ -3079,7 +3081,8 @@ _cct_launch_label() {
     set -- ${args_kept[@]+"${args_kept[@]}"}
     # 런 ID·지갑 경로·TTL 은 claude 프로세스에만 준다(사용자 셸에 export 하지 않는다).
     run_env=(/usr/bin/env "CCT_RUN_ID=$rid" "CCT_ENV_FILE=$(_cct_fb_abs "$CCT_ENV_FILE")"
-      "CCT_ACTIVE_FILE=$(_cct_fb_abs "$(_cct_active_file)")" "CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl")
+      "CCT_ACTIVE_FILE=$(_cct_fb_abs "$(_cct_active_file)")" "CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl"
+      "CCT_FALLBACK_CCT_SH=$_CCT_SCRIPT_FILE")
   else
     command_args+=(${_extra[@]+"${_extra[@]}"})
   fi
