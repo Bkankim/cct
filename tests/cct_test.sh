@@ -3488,6 +3488,14 @@ r = "|".join("%s:%s:%s:%s:%s:%s" % (x["run"], x["session"], x["label"], x["proje
 print(o + "||" + r)' 2>&1)"
   chk_not_has "show --json: 전체 경로 없음" "/work/" "$json"
 
+  echo "-- 7($sh): 막힘 판정과 해제 시각 읽기 사이에 unblock 이 끼어도 JSON 이 깨지지 않는다"
+  # 판정 직후 다른 프로세스가 막힘을 지운 순서를 그대로 만든다(_cct_fb_is_blocked 가 막힘이라고 답한 뒤 줄이 사라짐).
+  if [ "$sh" = zsh ]; then set -- zsh -f; else set -- bash --norc --noprofile; fi
+  json="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 TZ=UTC \
+    "$@" -c ". '$REPO/cct.sh'; _cct_fb_is_blocked(){ [ \"\$1\" = beta ] || return 1; printf '' > '$d/blocked'; return 0; }; _cct_fb_show json" 2>&1)"
+  chk "$sh: 끼어든 unblock 에도 JSON 파서 통과" "ok" "$(printf '%s' "$json" | python3 -c 'import json,sys; json.load(sys.stdin); print("ok")' 2>&1 | tail -1)"
+  printf 'beta\t1000003600\trate_limit\t1000000000\tx\nalpha\t999990000\trate_limit\t999980000\tx\n' > "$d/blocked"
+
   echo "-- 7($sh): order"
   fbc 'order' >/dev/null; chk "order 인자 없음 rc=2" "2" "$?"
   fbc 'order alpha nosuch' >/dev/null; chk "order 미등록 rc=2" "2" "$?"

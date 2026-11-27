@@ -2632,7 +2632,7 @@ _cct_fb_live_runs() {
 }
 
 _cct_fb_show() {  # $1 = json 이면 JSON 한 줄
-  local mode="${1-}" now tab lines lc inc bl until reason since n=0 first=1 rid f sid lab proj last hist h cwd ia runs
+  local mode="${1-}" now tab lines line lc inc bl until reason since n=0 first=1 rid f sid lab proj last hist h cwd ia runs
   tab="$(builtin printf '\t')"
   _cct_fb_gc_locked
   now="$(_cct_fb_now)"
@@ -2646,13 +2646,18 @@ _cct_fb_show() {  # $1 = json 이면 JSON 한 줄
   while IFS="$tab" read -r lc inc; do
     [ -n "$lc" ] || continue
     bl="null"; until=""
-    if _cct_fb_is_blocked "$lc" "$now"; then
-      until="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $2 }')"
-      reason="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $3 }')"
-      since="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $4 }')"
+    # 막힘 줄을 한 번만 읽고 그 한 장으로 판정·해제 시각·사유를 낸다(사이에 unblock 이 끼어도 JSON 이 안 깨지게).
+    line="$(_cct_fb_blocked_line "$lc")"
+    until="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $2 }')"
+    case "$until" in ''|*[!0-9]*) until="" ;; esac
+    if [ -n "$until" ] && { [ "$until" = 0 ] || [ "$until" -gt "$now" ]; }; then
+      reason="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $3 }')"
+      since="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $4 }')"
       case "$reason" in ''|*[!a-z_]*) reason="unknown" ;; esac
       case "$since" in ''|*[!0-9]*) since=0 ;; esac
       bl="{\"until\":$until,\"reason\":\"$reason\",\"since\":$since}"
+    else
+      until=""
     fi
     if [ "$mode" = json ]; then
       [ "$first" = 1 ] || builtin printf ','
