@@ -2180,6 +2180,196 @@ EOF
   return 1
 }
 
+# ── 런 파일 (runs/<런ID>) ─────────────────────────────────────────────
+# key=value 줄: label start_label session_id pid pid_start cwd issued issued_at prev_issued
+#               force force_from force_at history(공백 구분 라벨@epoch:사유) created updated
+_cct_fb_valid_run() {
+  case "${1-}" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#1}" -eq 16 ]
+}
+
+_cct_fb_run_file() { builtin printf '%s/runs/%s' "$(_cct_fb_dir)" "$1"; }
+
+_cct_fb_new_run_id() {
+  local id
+  id="$(_cct_system od -An -N8 -tx1 /dev/urandom 2>/dev/null | _cct_system tr -d ' \n')"
+  _cct_fb_valid_run "$id" || return 1
+  builtin printf '%s' "$id"
+}
+
+_cct_fb_run_get() {  # $1 런 파일 $2 키
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  _cct_system awk -v k="$2" 'BEGIN { p = k "=" } index($0, p) == 1 { print substr($0, length(p) + 1); exit }' "$1" 2>/dev/null
+}
+
+# 키를 바꾸거나 더한다(값에 줄바꿈 금지). 인자는 키=값 쌍(또는 줄바꿈으로 이은 묶음). 런 파일이 없으면 새로 만든다. 잠금 안에서.
+_cct_fb_run_set() {  # $1 런 파일, $2... 키=값
+  local f="$1" kv
+  shift
+  kv="$(builtin printf '%s\n' "$@" | _cct_system awk 'index($0, "=") > 1')"
+  [ -n "$kv" ] || return 0
+  {
+    [ ! -f "$f" ] || CCT_FB_KV="$kv" _cct_system awk '
+      BEGIN {
+        n = split(ENVIRON["CCT_FB_KV"], kv, "\n")
+        for (i = 1; i <= n; i++) {
+          e = index(kv[i], "="); if (!e) continue
+          k = substr(kv[i], 1, e - 1); set[k] = substr(kv[i], e + 1)
+        }
+      }
+      {
+        e = index($0, "="); if (!e) next
+        k = substr($0, 1, e - 1)
+        if (k in done) next
+        if (k in set) { print k "=" set[k]; done[k] = 1; next }
+        done[k] = 1
+        print
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          e = index(kv[i], "="); if (!e) continue
+          k = substr(kv[i], 1, e - 1)
+          if (!(k in done)) { print k "=" set[k]; done[k] = 1 }
+        }
+      }
+    ' "$f" 2>/dev/null
+    [ -f "$f" ] || builtin printf '%s\n' "$kv"
+  } | _cct_fb_write "$f"
+}
+
+_cct_fb_hist_add() {  # $1 기존 history $2 라벨 $3 epoch $4 사유 → 최근 20개만
+  builtin printf '%s %s@%s:%s' "${1-}" "$2" "$3" "$4" | _cct_system awk '{ s = ""; for (i = (NF > 20 ? NF - 19 : 1); i <= NF; i++) s = s (s == "" ? "" : " ") $i; print s }'
+}
+
+_cct_fb_pid_start() {  # $1 PID → 시작 시각 문자열(ps lstart). 없으면 빈 출력
+  case "${1-}" in ''|*[!0-9]*) return 0 ;; esac
+  [ -x /bin/ps ] || return 0
+  LC_ALL=C /bin/ps -o lstart= -p "$1" 2>/dev/null | _cct_system awk 'NF { $1 = $1; print; exit }'
+}
+
+_cct_fb_run_alive() {  # $1 런 파일 → rc 0 실행 중(pid 가 살아 있고 시작 시각이 같다)
+  local pid start
+  pid="$(_cct_fb_run_get "$1" pid)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  start="$(_cct_fb_pid_start "$pid")"
+  [ -n "$start" ] && [ "$start" = "$(_cct_fb_run_get "$1" pid_start)" ]
+}
+
+# cct-sessions.jsonl 에 전환 줄을 더한다. 세션 훅과 같은 형식 검증을 통과한 값만.
+_cct_fb_session_line() {  # $1 session_id $2 라벨
+  local file="${CCT_SESSIONS_FILE:-$HOME/.claude/cct-sessions.jsonl}"
+  case "${1-}" in ""|*[!A-Za-z0-9-]*) return 0 ;; esac
+  _cct_label_is_valid "${2-}" || return 0
+  ( umask 077
+    builtin printf '{"ts":%s,"session_id":"%s","label":"%s","source":"fallback"}\n' \
+      "$(_cct_fb_now)" "$1" "$2" >> "$file" ) 2>/dev/null
+  return 0
+}
+
+_cct_fb_tok() { _cct_envtok "$(_cct_key "$1")"; }
+
+# apiKeyHelper: 런의 지금 계정 토큰을 stdout 으로. 빈 값 금지 사다리:
+# 런 label → issued → CCT_LABEL → 지갑 첫 계정. 지갑 자체를 못 읽을 때만 비제로.
+_cct_fb_helper() {
+  local rid="${CCT_RUN_ID-}" f="" issued="" label="" force hist now delay tok="" out="" lc
+  local sets="" pid sid
+  _cct_wallet_require_safe 2>/dev/null || return 1
+  if _cct_fb_valid_run "$rid"; then
+    f="$(_cct_fb_run_file "$rid")"
+    [ -f "$f" ] && [ ! -L "$f" ] || f=""
+  fi
+  if [ -n "$f" ]; then
+    issued="$(_cct_fb_run_get "$f" issued)"
+    if [ -n "$issued" ]; then
+      # 첫 호출이 아니면 StopFailure 훅이 새 계정을 적을 틈을 준다(429 를 낸 요청 때 불린 호출이
+      # 훅 기록 뒤의 상태를 읽어 첫 재시도부터 새 계정으로 가게 하는 2초).
+      delay="${CCT_FALLBACK_HELPER_DELAY:-2}"
+      case "$delay" in ''|*[!0-9.]*) delay=2 ;; esac
+      [ "$delay" = "0" ] || _cct_system sleep "$delay" 2>/dev/null
+    fi
+    if _cct_fb_lock; then
+      now="$(_cct_fb_now)"
+      label="$(_cct_fb_run_get "$f" label)"
+      issued="$(_cct_fb_run_get "$f" issued)"
+      pid="$(_cct_fb_run_get "$f" pid)"
+      if [ -z "$pid" ] && [ -n "${CCT_FB_CALLER_PID-}" ]; then
+        sets="pid=$CCT_FB_CALLER_PID
+pid_start=$(_cct_fb_pid_start "$CCT_FB_CALLER_PID")"
+        case "$PWD" in *"
+"*) ;; *) sets="$sets
+cwd=$PWD" ;; esac
+      fi
+      force="$(_cct_fb_run_get "$f" force)"
+      if [ -n "$force" ]; then
+        if _cct_label_is_valid "$force" && [ -n "$(_cct_fb_tok "$force")" ]; then
+          hist="$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$force" "$now" force)"
+          sets="$sets
+force=
+force_from=$label
+force_at=$now
+label=$force
+history=$hist"
+          _cct_fb_debug "force $label -> $force"
+          label="$force"
+          sid="$(_cct_fb_run_get "$f" session_id)"
+          _cct_fb_session_line "$sid" "$force"
+        else
+          sets="$sets
+force="
+        fi
+      fi
+      out="$label"
+      _cct_label_is_valid "$out" && tok="$(_cct_fb_tok "$out")"
+      if [ -z "$tok" ]; then
+        for lc in "$issued" "${CCT_LABEL-}"; do
+          _cct_label_is_valid "$lc" || continue
+          tok="$(_cct_fb_tok "$lc")"
+          [ -z "$tok" ] || { out="$lc"; break; }
+        done
+      fi
+      if [ -z "$tok" ]; then
+        out="$(_cct_labels | _cct_system awk 'NF { print; exit }')"
+        [ -z "$out" ] || tok="$(_cct_fb_tok "$out")"
+      fi
+      if [ -n "$tok" ]; then
+        [ "$out" = "$label" ] || sets="$sets
+label=$out"
+        sets="$sets
+prev_issued=$issued
+issued=$out
+issued_at=$now
+updated=$now"
+      fi
+      [ -z "$sets" ] || _cct_fb_run_set "$f" "$sets"
+      _cct_fb_unlock
+    else
+      _cct_fb_debug "helper lock-busy"
+      out="$issued"
+      [ -n "$out" ] || out="$(_cct_fb_run_get "$f" label)"
+    fi
+  fi
+  if [ -z "$tok" ]; then
+    for lc in "$out" "${CCT_LABEL-}"; do
+      _cct_label_is_valid "$lc" || continue
+      tok="$(_cct_fb_tok "$lc")"
+      [ -z "$tok" ] || break
+    done
+  fi
+  if [ -z "$tok" ]; then
+    lc="$(_cct_labels | _cct_system awk 'NF { print; exit }')"
+    [ -z "$lc" ] || tok="$(_cct_fb_tok "$lc")"
+  fi
+  [ -n "$tok" ] || return 1
+  builtin printf '%s' "$tok"
+}
+
+_cct_fb_main() {
+  case "${1-}" in
+    helper) _cct_fb_helper ;;
+    *) return 2 ;;
+  esac
+}
+
 _cct_launch_label() {
   local label="$1" key tok cb
   shift

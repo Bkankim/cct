@@ -3297,6 +3297,93 @@ test_fallback(){
 
   fb_state_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_state_tests zsh; fi
+  fb_helper_tests
+}
+
+FB_RID=0123456789abcdef
+# 폴백 시험용 지갑·상태: $1 = 디렉터리. alpha·beta·gamma(파일 순서 gamma 먼저), 런 파일 하나.
+fb_setup(){
+  local sb="$1"
+  write_account_fixture "$sb/tokens.env" \
+    'CCT_TOKEN_GAMMA=fb-tok-gamma' '#cctlabel:CCT_TOKEN_GAMMA=gamma' \
+    'CCT_TOKEN_ALPHA=fb-tok-alpha' '#cctlabel:CCT_TOKEN_ALPHA=alpha' \
+    'CCT_TOKEN_BETA=fb-tok-beta' '#cctlabel:CCT_TOKEN_BETA=beta'
+  mkdir -p "$sb/tokens.env.fallback/runs"; chmod 700 "$sb/tokens.env.fallback" "$sb/tokens.env.fallback/runs"
+  printf '%s\n' alpha beta gamma > "$sb/tokens.env.fallback/order"
+  printf '%s\n' 'label=alpha' 'start_label=alpha' 'created=1000' 'history=alpha@1000:start' > "$sb/tokens.env.fallback/runs/$FB_RID"
+  chmod 600 "$sb/tokens.env.fallback/order" "$sb/tokens.env.fallback/runs/$FB_RID"
+}
+fb_get(){ awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1"; }
+fb_set(){ # $1 run file, $2 key, $3 value (시험 전용 직접 수정)
+  awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { next } { print } END { print k "=" v }' "$1" > "$1.t" && mv "$1.t" "$1"
+}
+
+fb_helper_tests(){
+  local sb rf out rc t0 t1 fb="$REPO/cct-fallback.sh"
+  echo "-- 3: helper - 첫 호출·지연·pid 기록·강제 전환·빈 값 금지 사다리"
+  sb="$(mktemp -d)"; fb_setup "$sb"; rf="$sb/tokens.env.fallback/runs/$FB_RID"
+  fbh(){ env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_RUN_ID="$FB_RID" CCT_LABEL=alpha \
+    CCT_SESSIONS_FILE="$sb/sessions.jsonl" CCT_FALLBACK_HELPER_DELAY=0 "$@" sh "$fb" helper; }
+  out="$(fbh 2>"$sb/err")"; rc=$?
+  chk "helper 첫 호출 rc=0" "0" "$rc"
+  chk "helper 첫 호출 = 런 계정 토큰" "fb-tok-alpha" "$out"
+  chk "helper stderr 비어 있음" "" "$(cat "$sb/err")"
+  chk "첫 호출이 issued 기록" "alpha" "$(fb_get "$rf" issued)"
+  chk "첫 호출이 pid 기록(숫자)" "yes" "$(fb_get "$rf" pid | grep -qE '^[0-9]+$' && echo yes || echo no)"
+  chk "첫 호출이 pid 시작 시각 기록" "yes" "$([ -n "$(fb_get "$rf" pid_start)" ] && echo yes || echo no)"
+  chk "첫 호출이 cwd 기록" "$PWD" "$(fb_get "$rf" cwd)"
+  chk "런 파일 mode 600" "600" "$(wallet_mode "$rf")"
+  out="$(fbh)"
+  chk "둘째 호출도 같은 계정" "fb-tok-alpha" "$out"
+  chk "prev_issued 기록" "alpha" "$(fb_get "$rf" prev_issued)"
+
+  echo "-- 3: 첫 호출이 아니면 2초 기다린 뒤 읽는다(기본값)"
+  t0="$(date +%s)"
+  out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_RUN_ID="$FB_RID" sh "$fb" helper)"
+  t1="$(date +%s)"
+  chk "기본 지연 ≥ 2초" "yes" "$([ $((t1 - t0)) -ge 2 ] && echo yes || echo no)"
+  fb_set "$rf" issued ""
+  t0="$(date +%s)"
+  out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_RUN_ID="$FB_RID" sh "$fb" helper)"
+  t1="$(date +%s)"
+  chk "첫 호출은 지연 없음(< 2초)" "yes" "$([ $((t1 - t0)) -lt 2 ] && echo yes || echo no)"
+
+  echo "-- 3: force 표시 → 그 계정으로 바꾸고 기록·표시 지움·jsonl fallback 줄"
+  fb_set "$rf" session_id "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab"
+  fb_set "$rf" force beta
+  out="$(fbh)"
+  chk "force 뒤 토큰 = beta" "fb-tok-beta" "$out"
+  chk "런 label = beta" "beta" "$(fb_get "$rf" label)"
+  chk "force 표시 지움" "" "$(fb_get "$rf" force)"
+  chk "force_from = 옛 계정" "alpha" "$(fb_get "$rf" force_from)"
+  chk "force_at 기록" "yes" "$([ -n "$(fb_get "$rf" force_at)" ] && echo yes || echo no)"
+  chk_has "history 에 force 기록" "beta@" "$(fb_get "$rf" history)"
+  chk_has "history 사유 force" ":force" "$(fb_get "$rf" history)"
+  chk_has "jsonl fallback 줄" '"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","label":"beta","source":"fallback"' "$(cat "$sb/sessions.jsonl" 2>/dev/null)"
+  chk "jsonl 은 유효한 JSON" "ok" "$(python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]; print("ok")' "$sb/sessions.jsonl" 2>&1)"
+  chk "issued = beta" "beta" "$(fb_get "$rf" issued)"
+  fb_set "$rf" force nosuch
+  out="$(fbh)"
+  chk "지갑에 없는 force 는 무시하고 지움" "fb-tok-beta" "$out"
+  chk "무효 force 지움" "" "$(fb_get "$rf" force)"
+
+  echo "-- 3: 빈 값 금지 사다리"
+  fb_set "$rf" label nosuch
+  chk "런 계정이 지갑에 없으면 issued 계정" "fb-tok-beta" "$(fbh)"
+  chk "사다리 결과를 런 label 로" "beta" "$(fb_get "$rf" label)"
+  chk "런 파일 없으면 CCT_LABEL" "fb-tok-alpha" "$(fbh CCT_RUN_ID=fedcba9876543210)"
+  chk "CCT_LABEL 도 없으면 지갑 첫 계정" "fb-tok-gamma" "$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" sh "$fb" helper)"
+  out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/none.env" sh "$fb" helper 2>&1)"; rc=$?
+  chk "지갑을 못 읽으면 rc≠0" "1" "$rc"
+  chk "지갑을 못 읽으면 출력 없음" "" "$out"
+  mkdir "$sb/tokens.env.fallback/.lock"; printf '%s %s\n' "$$" 1000 > "$sb/tokens.env.fallback/.lock/owner"
+  out="$(fbh CCT_FALLBACK_LOCK_WAIT=2)"; rc=$?
+  chk "잠금 실패에도 rc=0" "0" "$rc"
+  chk "잠금 실패면 issued 계정 토큰" "fb-tok-beta" "$out"
+  rm -rf "$sb/tokens.env.fallback/.lock"
+  chk "상태 파일·jsonl 에 토큰 없음" "0" "$(cat "$rf" "$sb/sessions.jsonl" "$sb/tokens.env.fallback/order" | grep -c 'fb-tok-')"
+  unset -f fbh
+  rm -rf "$sb"
 }
 
 # 상태 함수(_cct_fb_*)를 셸 하나에서 돌린다: $1 = bash|zsh
