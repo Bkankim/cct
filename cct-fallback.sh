@@ -19,7 +19,7 @@ sub="${1-}"
 case "$sub" in
   helper|stopfail|session) ;;
   *)
-    echo "사용법: cct-fallback.sh helper|stopfail" >&2
+    echo "사용법: cct-fallback.sh helper|stopfail|session <claude PID> <세션ID> <source>" >&2
     exit 2
     ;;
 esac

@@ -94,7 +94,9 @@ chk_ignore_patterns(){
     "tokens.env.tmp.*" \
     ".claude/tokens.env.tmp.*" \
     "tokens.env.lock/" \
-    ".claude/tokens.env.lock/"
+    ".claude/tokens.env.lock/" \
+    "tokens.env.fallback/" \
+    ".claude/tokens.env.fallback/"
   do
     chk "$prefix: $pattern once" "1" "$(count_exact "$file" "$pattern")"
   done
@@ -266,7 +268,11 @@ SHIM
     chk "stdin install launcher is regular" "yes" \
       "$([ -f "$H/.claude/cct.sh" ] && [ ! -L "$H/.claude/cct.sh" ] && echo yes || echo no)"
     chk "stdin install launcher mode 600" "600" "$(wallet_mode "$H/.claude/cct.sh")"
-    chk "stdin install invokes remote fetch path" "3" "$(count_exact "$H/curl.log" called)"   # 런처·브릿지·세션 훅
+    chk "stdin install invokes remote fetch path" "4" "$(count_exact "$H/curl.log" called)"   # 폴백 헬퍼·런처·브릿지·세션 훅
+    chk "stdin install fallback helper is regular" "yes" \
+      "$([ -f "$H/.claude/cct-fallback.sh" ] && [ ! -L "$H/.claude/cct-fallback.sh" ] && echo yes || echo no)"
+    chk "stdin install fallback helper mode 700" "700" "$(wallet_mode "$H/.claude/cct-fallback.sh")"
+    chk_has "stdin install reports remote fallback helper" "폴백 헬퍼(원격 다운로드)" "$cap"
     chk "stdin install bridge is regular" "yes" \
       "$([ -f "$H/.claude/cct-token.sh" ] && [ ! -L "$H/.claude/cct-token.sh" ] && echo yes || echo no)"
     chk "stdin install bridge mode 700" "700" "$(wallet_mode "$H/.claude/cct-token.sh")"
@@ -3310,6 +3316,66 @@ test_fallback(){
   fb_wallet_tests
   fb_cmd_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_cmd_tests zsh; fi
+  fb_hook_tests
+  fb_install_tests
+}
+
+fb_hook_tests(){
+  local sb rf hook="$REPO/cct-session-hook.sh" sid=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab
+  echo "-- 8: 세션 훅 - 런의 지금 계정으로 기록, 자식 claude 는 런을 건드리지 않음"
+  sb="$(mktemp -d)"; fb_setup "$sb"; rf="$sb/tokens.env.fallback/runs/$FB_RID"
+  fb_set "$rf" label gamma
+  fbk(){ # $1 source $2 session_id (훅은 이 셸의 직계 자식이라 $PPID 가 $$)
+    printf '{"session_id":"%s","source":"%s","cwd":"/w"}' "$2" "$1" > "$sb/in.json"
+    shift 2
+    env CCT_ENV_FILE="$sb/tokens.env" CCT_RUN_ID="$FB_RID" CCT_LABEL=alpha CCT_SESSIONS_FILE="$sb/s.jsonl" \
+      CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh" "$@" bash "$hook" < "$sb/in.json"
+  }
+  fbk startup "$sid"
+  chk_has "런이 있으면 런 label 로 기록" '"label":"gamma","source":"startup"' "$(cat "$sb/s.jsonl")"
+  chk "훅이 session_id 채움" "$sid" "$(fb_get "$rf" session_id)"
+  chk "훅이 pid 채움(claude = 훅의 부모)" "$$" "$(fb_get "$rf" pid)"
+  fbk compact 11111111-aaaa-4bbb-8ccc-1234567890ab
+  chk_has "compact 도 런 label(시작 계정 재기록 금지)" '"label":"gamma","source":"compact"' "$(tail -n 1 "$sb/s.jsonl")"
+  chk "compact 는 session_id 유지" "$sid" "$(fb_get "$rf" session_id)"
+  fbk clear 22222222-aaaa-4bbb-8ccc-1234567890ab
+  chk "clear 는 session_id 갱신" "22222222-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
+  fb_set "$rf" pid 1
+  fbk startup 33333333-aaaa-4bbb-8ccc-1234567890ab
+  chk_has "다른 pid(자식 claude -p)는 CCT_LABEL 로 기록" '"label":"alpha"' "$(tail -n 1 "$sb/s.jsonl")"
+  chk "자식은 런 session_id 를 안 바꿈" "22222222-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
+  fbk startup "$sid" CCT_RUN_ID=fedcba9876543210
+  chk_has "런 파일이 없으면 CCT_LABEL" '"label":"alpha"' "$(tail -n 1 "$sb/s.jsonl")"
+  fbk startup "$sid" CCT_FALLBACK_SCRIPT="$sb/none.sh"
+  chk_has "폴백 스크립트가 없으면 CCT_LABEL" '"label":"alpha"' "$(tail -n 1 "$sb/s.jsonl")"
+  chk "기록은 유효한 JSON" "ok" "$(python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]; print("ok")' "$sb/s.jsonl" 2>&1)"
+  unset -f fbk
+  rm -rf "$sb"
+}
+
+fb_install_tests(){
+  local H G cap rc before
+  echo "-- 8: install.sh - 폴백 헬퍼를 런처보다 먼저 설치, settings.json 은 그대로"
+  H="$(mktemp -d)"; G="$H/.gitconfig"; mkdir -p "$H/.claude"
+  printf '%s\n' '{"model":"opus"}' > "$H/.claude/settings.json"
+  cap="$(cd "$REPO" && HOME="$H" GIT_CONFIG_GLOBAL="$G" SHELL=/bin/bash CCT_NO_SESSION_HOOK=1 bash "$REPO/install.sh" 2>&1)"; rc=$?
+  chk "install rc=0" "0" "$rc"
+  chk "폴백 헬퍼 설치(리포와 같음)" "yes" "$(cmp -s "$REPO/cct-fallback.sh" "$H/.claude/cct-fallback.sh" && echo yes || echo no)"
+  chk "폴백 헬퍼 mode 700" "700" "$(wallet_mode "$H/.claude/cct-fallback.sh")"
+  chk_has "폴백 헬퍼 설치 안내" "폴백 헬퍼(로컬 복사)" "$cap"
+  chk "폴백 헬퍼가 런처보다 먼저" "폴백 헬퍼" "$(printf '%s\n' "$cap" | grep -m1 -oE '폴백 헬퍼|런처')"
+  chk_not_has "settings.json 에 폴백 등록 안 함" "cct-fallback" "$(cat "$H/.claude/settings.json")"
+  chk "폴백 상태 디렉터리 ignore" "1" "$(count_exact "$H/.claude/.gitignore" "tokens.env.fallback/")"
+  rm -rf "$H"
+
+  H="$(mktemp -d)"; G="$H/.gitconfig"; mkdir -p "$H/.claude/cct-fallback.sh"
+  printf '%s\n' 'old-launcher' > "$H/.claude/cct.sh"; before="$(wallet_sha "$H/.claude/cct.sh")"
+  cap="$(cd "$REPO" && HOME="$H" GIT_CONFIG_GLOBAL="$G" SHELL=/bin/bash CCT_NO_SESSION_HOOK=1 bash "$REPO/install.sh" 2>&1)"; rc=$?
+  chk "폴백 헬퍼 설치 실패 rc=1" "1" "$rc"
+  chk "폴백 헬퍼 실패면 런처 그대로" "$before" "$(wallet_sha "$H/.claude/cct.sh")"
+  chk_not_has "폴백 헬퍼 실패면 완료 안내 없음" "설치 완료" "$cap"
+  chk "폴백 헬퍼 임시 파일 정리" "0" "$(find "$H/.claude" -maxdepth 1 -name '.cct-fallback.sh.install.*' | wc -l | tr -d ' ')"
+  rm -rf "$H"
 }
 
 fb_cmd_tests(){

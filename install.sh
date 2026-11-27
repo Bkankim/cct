@@ -29,7 +29,9 @@ append_wallet_ignores() {
     "tokens.env.tmp.*" \
     ".claude/tokens.env.tmp.*" \
     "tokens.env.lock/" \
-    ".claude/tokens.env.lock/"
+    ".claude/tokens.env.lock/" \
+    "tokens.env.fallback/" \
+    ".claude/tokens.env.fallback/"
   do
     append_missing "$file" "$pattern" || return 1
   done
@@ -41,6 +43,69 @@ INSTALL_SOURCE="${BASH_SOURCE[0]-}"
 SRC_DIR=""
 [ -n "$INSTALL_SOURCE" ] && [ -f "$INSTALL_SOURCE" ] &&
   SRC_DIR="$(cd "$(dirname "$INSTALL_SOURCE")" 2>/dev/null && pwd || echo "")"
+# 폴백 헬퍼 확보: cct 가 띄운 claude 에 --settings 로만 붙는 apiKeyHelper·StopFailure 훅.
+# 새 런처가 이 파일을 부르므로 런처를 바꾸기 **전에** 설치한다. 실패하면 런처를 건드리지 않고 중단한다.
+# ~/.claude/settings.json 에는 아무것도 더하지 않는다(cct 밖 claude 에 영향 없게).
+FALLBACK="$DEST/cct-fallback.sh"
+FALLBACK_TMP=""
+FALLBACK_TMP_OWNED=0
+if [ -e "$FALLBACK" ] || [ -L "$FALLBACK" ]; then
+  if [ ! -f "$FALLBACK" ] || [ -L "$FALLBACK" ]; then
+    echo "❌ 폴백 헬퍼 경로가 일반 파일이 아닙니다: $FALLBACK" >&2
+    exit 1
+  fi
+fi
+cleanup_fallback_tmp() {
+  if [ "$FALLBACK_TMP_OWNED" -eq 1 ] && [ -n "$FALLBACK_TMP" ] &&
+    [ -f "$FALLBACK_TMP" ] && [ ! -L "$FALLBACK_TMP" ]; then
+    rm -f "$FALLBACK_TMP"
+  fi
+}
+abort_fallback_install() {
+  cleanup_fallback_tmp
+  trap - EXIT HUP INT TERM
+  exit 1
+}
+trap cleanup_fallback_tmp EXIT
+trap abort_fallback_install HUP INT TERM
+FALLBACK_TMP="$(umask 077; mktemp "$DEST/.cct-fallback.sh.install.XXXXXX")"
+case "$FALLBACK_TMP" in
+  "$DEST"/.cct-fallback.sh.install.??????) ;;
+  *)
+    echo "❌ 안전한 폴백 헬퍼 임시 파일을 만들지 못했습니다." >&2
+    exit 1
+    ;;
+esac
+if [ ! -f "$FALLBACK_TMP" ] || [ -L "$FALLBACK_TMP" ]; then
+  echo "❌ 폴백 헬퍼 임시 경로가 일반 파일이 아닙니다." >&2
+  exit 1
+fi
+FALLBACK_TMP_OWNED=1
+if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-fallback.sh" ]; then
+  if ! cp "$SRC_DIR/cct-fallback.sh" "$FALLBACK_TMP"; then
+    echo "❌ 폴백 헬퍼 복사에 실패했습니다." >&2
+    exit 1
+  fi
+  fallback_message="✓ 폴백 헬퍼(로컬 복사): $FALLBACK"
+else
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  if ! curl -fsSL "$REPO_RAW/cct-fallback.sh" -o "$FALLBACK_TMP"; then
+    echo "❌ 폴백 헬퍼 다운로드에 실패했습니다." >&2
+    exit 1
+  fi
+  fallback_message="✓ 폴백 헬퍼(원격 다운로드): $FALLBACK"
+fi
+if [ ! -f "$FALLBACK_TMP" ] || [ -L "$FALLBACK_TMP" ]; then
+  echo "❌ 폴백 헬퍼 임시 경로가 안전하지 않습니다." >&2
+  exit 1
+fi
+chmod 700 "$FALLBACK_TMP"
+mv "$FALLBACK_TMP" "$FALLBACK"
+FALLBACK_TMP_OWNED=0
+FALLBACK_TMP=""
+trap - EXIT HUP INT TERM
+echo "$fallback_message"
+
 LAUNCHER="$DEST/cct.sh"
 LAUNCHER_TMP=""
 LAUNCHER_TMP_OWNED=0

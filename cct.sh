@@ -2514,6 +2514,45 @@ history=$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$next" "$now" rate
   return 0
 }
 
+# 세션 훅(SessionStart)에서: 기록할 라벨을 stdout 으로. 런 pid 가 비었거나 claude PID 와 같을 때만
+# 런의 지금 label 을 내고 session_id(비었거나 clear·resume 일 때)·pid 를 채운다. 그 밖은 CCT_LABEL.
+_cct_fb_session() {  # $1 claude PID $2 session_id $3 source
+  local cpid="${1-}" sid="${2-}" src="${3-}" rid="${CCT_RUN_ID-}" f pid label rsid sets now
+  case "$sid" in *[!A-Za-z0-9-]*) sid="" ;; esac
+  case "$cpid" in ''|*[!0-9]*) cpid="" ;; esac
+  label="${CCT_LABEL-}"
+  if _cct_fb_valid_run "$rid"; then
+    f="$(_cct_fb_run_file "$rid")"
+    if [ -f "$f" ] && [ ! -L "$f" ] && _cct_fb_lock; then
+      pid="$(_cct_fb_run_get "$f" pid)"
+      if [ -z "$pid" ] || { [ -n "$cpid" ] && [ "$pid" = "$cpid" ]; }; then
+        now="$(_cct_fb_now)"
+        rsid="$(_cct_fb_run_get "$f" session_id)"
+        sets="updated=$now"
+        if [ -n "$sid" ]; then
+          case "$src" in
+            clear|resume) sets="$sets
+session_id=$sid" ;;
+            *) [ -n "$rsid" ] || sets="$sets
+session_id=$sid" ;;
+          esac
+        fi
+        if [ -z "$pid" ] && [ -n "$cpid" ]; then
+          sets="$sets
+pid=$cpid
+pid_start=$(_cct_fb_pid_start "$cpid")"
+        fi
+        _cct_fb_run_set "$f" "$sets"
+        pid="$(_cct_fb_run_get "$f" label)"
+        ! _cct_label_is_valid "$pid" || label="$pid"
+      fi
+      _cct_fb_unlock
+    fi
+  fi
+  _cct_label_is_valid "$label" || return 0
+  builtin printf '%s' "$label"
+}
+
 _cct_fb_main() {
   # 시험 전용: 절대 경로 도구 대신 PATH 의 가짜 curl 등을 쓴다.
   # shellcheck disable=SC2329
@@ -2521,6 +2560,7 @@ _cct_fb_main() {
   case "${1-}" in
     helper) _cct_fb_helper ;;
     stopfail) _cct_fb_stopfail >/dev/null 2>&1; return 0 ;;
+    session) shift; _cct_fb_session "$@" 2>/dev/null; return 0 ;;
     *) return 2 ;;
   esac
 }

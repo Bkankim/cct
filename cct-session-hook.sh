@@ -2,6 +2,9 @@
 # cct SessionStart 훅 - claude 세션이 열릴 때 어느 cct 라벨로 열렸는지 한 줄 남긴다.
 #   stdin : Claude Code SessionStart 훅 입력 JSON (session_id, source, ...)
 #   env   : CCT_LABEL (cct 가 claude 를 띄울 때 넘긴 라벨)
+#           CCT_RUN_ID (폴백 런) 가 있으면 cct-fallback.sh session 으로 런의 지금 계정을 받아 기록하고
+#           런 파일의 session_id·pid 를 채운다(이 훅의 부모 = claude). 자식 claude -p 처럼 pid 가 다르면
+#           런 파일을 건드리지 않고 CCT_LABEL 로 기록한다.
 #   출력  : ${CCT_SESSIONS_FILE:-~/.claude/cct-sessions.jsonl} 에
 #           {"ts":<epoch>,"session_id":"...","label":"...","source":"...","cwd":"..."} 추가 (mode 600)
 # 대시보드가 이 기록으로 대화 기록(jsonl)의 메시지를 계정별로 나눈다.
@@ -18,8 +21,19 @@ sid="$(field session_id)"
 src="$(field source)"
 cwd="$(field cwd)"
 
+label="${CCT_LABEL:-}"
+# 폴백 런: 런의 지금 계정(폴백 뒤 compact·resume 이 시작 계정을 다시 적지 않게).
+if [ -n "${CCT_RUN_ID:-}" ]; then
+  case "$0" in */*) hook_dir="${0%/*}" ;; *) hook_dir="." ;; esac
+  fbs="${CCT_FALLBACK_SCRIPT:-$hook_dir/cct-fallback.sh}"
+  if [ -f "$fbs" ] && [ -x "$fbs" ]; then
+    run_label="$("$fbs" session "$PPID" "$sid" "$src" 2>/dev/null </dev/null)"
+    case "$run_label" in ""|*[!a-z0-9_]*) ;; *) label="$run_label" ;; esac
+  fi
+fi
+
 # 값은 JSON 에 그대로 박으므로 형식을 좁혀서만 받는다. 하나라도 어긋나면 기록하지 않는다.
-case "${CCT_LABEL:-}" in ""|*[!a-z0-9_]*) exit 0 ;; esac
+case "$label" in ""|*[!a-z0-9_]*) exit 0 ;; esac
 case "$sid" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
 case "$src" in *[!a-z_]*) exit 0 ;; esac
 # cwd 는 경로라 문자 집합을 좁힐 수 없다. JSON 이스케이프(\)가 섞였으면 되살릴 수 없으니 비운다.
@@ -28,6 +42,6 @@ case "$cwd" in *\\*) cwd="" ;; esac
 {
   umask 077
   printf '{"ts":%s,"session_id":"%s","label":"%s","source":"%s","cwd":"%s"}\n' \
-    "$(date +%s)" "$sid" "$CCT_LABEL" "$src" "$cwd" >> "$file"
+    "$(date +%s)" "$sid" "$label" "$src" "$cwd" >> "$file"
 } 2>/dev/null
 exit 0
