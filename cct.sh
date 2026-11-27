@@ -2127,7 +2127,7 @@ _cct_fb_order_store() {
 }
 
 # 라벨은 awk 에서 늘 문자열로 비교한다($1 "" == l ""). 그냥 == 는 "1" 과 "01" 을 같게 본다.
-# blocked 줄: 라벨<TAB>해제epoch(0=무기한)<TAB>사유<TAB>기록epoch<TAB>토큰지문(sha256 앞 12자)
+# blocked 줄: 라벨<TAB>해제epoch(0=무기한)<TAB>사유<TAB>기록epoch<TAB>토큰지문(sha256 앞 12자)<TAB>기록ID(429 마다 고유, 프로브 반영 짝 맞춤)
 _cct_fb_blocked_line() {  # $1 라벨 → 그 라벨의 줄(없으면 빈 출력)
   local f
   f="$(_cct_fb_dir)/blocked"
@@ -2147,7 +2147,7 @@ _cct_fb_is_blocked() {  # $1 라벨 [$2 now] → rc 0 막힘(무기한 또는 �
 }
 
 # 그 라벨 줄을 지우고(만료 줄도 정리) 새 줄을 더한다. 새 줄 인자가 없으면 지우기만. 잠금 안에서.
-_cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문]
+_cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문 $6 기록 ID]
   local f now
   f="$(_cct_fb_dir)/blocked"
   [ ! -L "$f" ] || return 1
@@ -2159,7 +2159,11 @@ _cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문]
       $2 != "0" && ($2 + 0) <= (now + 0) { next }
       { print }
     ' "$f" 2>/dev/null
-    [ "$#" -lt 2 ] || builtin printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5-}"
+    if [ "$#" -ge 6 ]; then
+      builtin printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5-}" "$6"
+    elif [ "$#" -ge 2 ]; then
+      builtin printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5-}"
+    fi
   } | _cct_fb_write "$f"
 }
 
@@ -2435,9 +2439,10 @@ _cct_fb_json_str() {  # $1 JSON 텍스트 $2 키 → 평탄한 "키":"값" 의 �
 # 거부: 5h·7d·7d_oi 중 status rejected 인 창, 또는 probe.denied 가 "429"(프리미엄 모델만 막힘).
 # 만료: 거부 창 reset 중 가장 늦은 값, 프리미엄만이면 7d reset, 지금보다 과거·없음이면 기본(지금+30분).
 # 거부가 전혀 없을 때만 막힘을 지운다. 프로브가 응답을 못 받았으면 손대지 않는다.
-# 같은 지문이고 프로브의 기록 epoch 가 막힘 줄의 기록과 같거나 더 최근일 때만 반영한다.
-_cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록epoch $4 JSON
-  local label="$1" fp="$2" rec="$3" json="$4" now w r s until="" rejected=0 premium=0 line lfp lrec r7=""
+# 같은 지문이고 막힘 줄의 기록 ID 가 이 프로브를 띄운 기록과 같을 때만 반영한다. 같은 초에 다른 429 가
+# 막힘을 다시 적었으면(기록 ID 가 다름) 그 429 의 프로브가 반영하고, 이 프로브의 결과는 버린다.
+_cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록 ID $4 JSON
+  local label="$1" fp="$2" rec="$3" json="$4" now w r s until="" rejected=0 premium=0 line lfp lrec lid r7=""
   [ "$(_cct_fb_json_str "$json" state)" = "ok" ] || return 0
   now="$(_cct_fb_now)"
   for w in 5h 7d 7d_oi; do
@@ -2456,21 +2461,22 @@ _cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록epoch $4 JSON
   line="$(_cct_fb_blocked_line "$label")"
   lrec="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $4 }')"
   lfp="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $5 }')"
-  if [ -n "$line" ] && [ "$lfp" = "$fp" ] && [ -n "$lrec" ] && [ "$rec" -ge "$lrec" ]; then
+  lid="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $6 }')"
+  if [ -n "$line" ] && [ "$lfp" = "$fp" ] && [ -n "$lid" ] && [ "$lid" = "$rec" ]; then
     if [ "$rejected" -eq 0 ] && [ "$premium" -eq 0 ]; then
       _cct_fb_blocked_put "$label"
       _cct_fb_debug "probe $label clear"
     else
       [ "$rejected" -eq 1 ] || until="$r7"
       if [ -z "$until" ] || [ "$until" -le "$now" ]; then until=$((now + 1800)); fi
-      _cct_fb_blocked_put "$label" "$until" rate_limit "$lrec" "$fp"
+      _cct_fb_blocked_put "$label" "$until" rate_limit "$lrec" "$fp" "$lid"
       _cct_fb_debug "probe $label until=$until"
     fi
   fi
   _cct_fb_unlock
 }
 
-_cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록epoch (네트워크 1회)
+_cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록 ID (네트워크 1회)
   _cct_fb_probe_apply "$1" "$2" "$3" "$(_cct_usage_one "$1" json 2>/dev/null)"
 }
 
@@ -2479,7 +2485,7 @@ _cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록epoch (네트워크 1회)
 # 2) 잠금 안에서 바로(네트워크 없이) 실패 계정을 30분 막고, 다음 계정을 런 label·history·jsonl 에 적는다.
 # 3) 그 뒤 분리된 백그라운드에서 실패 계정 프로브 1회로 만료를 고친다.
 _cct_fb_stopfail() {
-  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid rpid ifp
+  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid rpid ifp recid=""
   input="$(_cct_system cat 2>/dev/null)"
   [ "$(_cct_fb_json_str "$input" error)" = "rate_limit" ] || return 0
   _cct_fb_valid_run "$rid" || return 0
@@ -2520,7 +2526,8 @@ session_id=$sid"
   fi
   if _cct_label_is_valid "$failed"; then
     fp="$(_cct_fb_fp "$failed")"
-    _cct_fb_blocked_put "$failed" "$((now + 1800))" rate_limit "$now" "$fp"
+    recid="$now.$rid.$$"
+    _cct_fb_blocked_put "$failed" "$((now + 1800))" rate_limit "$now" "$fp" "$recid"
     _cct_fb_debug "stopfail rate_limit failed=$failed"
     if [ "$switch" -eq 1 ] && next="$(_cct_fb_pick_next "$failed")" && [ -n "$next" ] && [ "$next" != "$label" ]; then
       sets="$sets
@@ -2534,9 +2541,9 @@ history=$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$next" "$now" rate
   _cct_fb_unlock
   [ -n "$fp" ] || return 0
   if [ "${CCT_FALLBACK_PROBE_SYNC:-0}" = "1" ]; then
-    _cct_fb_probe "$failed" "$fp" "$now"
+    _cct_fb_probe "$failed" "$fp" "$recid"
   else
-    ( trap '' HUP; _cct_fb_probe "$failed" "$fp" "$now" ) </dev/null >/dev/null 2>&1 &
+    ( trap '' HUP; _cct_fb_probe "$failed" "$fp" "$recid" ) </dev/null >/dev/null 2>&1 &
   fi
   return 0
 }

@@ -3779,7 +3779,7 @@ SHIM
 }
 
 fb_stopfail_tests(){
-  local sb rf out rc t0 t1 i fb="$REPO/cct-fallback.sh" bl
+  local sb rf out rc t0 t1 i fb="$REPO/cct-fallback.sh" bl first_id second_id allowed
   local rl='{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","hook_event_name":"StopFailure","error":"rate_limit","cwd":"/w"}'
   echo "-- 4: stopfail - 429 때만, 네트워크 전에 다음 계정 기록, 프로브로 만료 갱신"
   sb="$(mktemp -d)"; fb_setup "$sb"; rf="$sb/tokens.env.fallback/runs/$FB_RID"; fb_mk_curl "$sb/bin"
@@ -3854,6 +3854,23 @@ fb_stopfail_tests(){
   env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
     ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":null,\"7d_oi\":null}}'"
   chk "더 새 기록이면 해제 안 함" "1000000500" "$(cut -f4 "$sb/tokens.env.fallback/blocked")"
+
+  echo "-- 4: 같은 초에 두 런이 같은 계정으로 429 - 먼저 시작한 프로브의 늦은 '거부 없음'이 뒤 막힘을 지우지 않는다"
+  rm -f "$sb/tokens.env.fallback/blocked"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha
+  printf '%s' "$rl" | fbs FB_CURL_MODE=fail >/dev/null 2>&1          # 런 1 의 429 (프로브는 응답 없음)
+  first_id="$(cut -f6 "$sb/tokens.env.fallback/blocked")"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha
+  printf '%s' "$rl" | fbs FB_CURL_MODE=fail >/dev/null 2>&1          # 같은 초 런 2 의 429 가 막힘을 다시 적음
+  second_id="$(cut -f6 "$sb/tokens.env.fallback/blocked")"
+  chk "같은 초 두 막힘의 기록 ID 가 다름" "yes" "$([ -n "$second_id" ] && [ "$first_id" != "$second_id" ] && echo yes || echo no)"
+  allowed='{"label":"alpha","state":"ok","org":null,"now":1,"probe":{"premium_model":"m","premium_http":200,"denied":null,"fallback":false},"windows":{"5h":null,"7d":null,"7d_oi":null}}'
+  env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" '${first_id:-1000000000}' '$allowed'"
+  chk "런 1 프로브의 늦은 거부 없음은 런 2 막힘을 안 지움" "alpha" "$(cut -f1 "$sb/tokens.env.fallback/blocked")"
+  env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" '$second_id' '$allowed'"
+  chk "런 2 자신의 프로브는 막힘을 지움" "" "$(cat "$sb/tokens.env.fallback/blocked")"
 
   echo "-- 4: 강제 전환 직후(10초 안) 429 는 옛 계정 탓으로 보고 런을 안 옮긴다"
   rm -f "$sb/tokens.env.fallback/blocked"
