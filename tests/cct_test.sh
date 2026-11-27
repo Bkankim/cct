@@ -3657,6 +3657,16 @@ fb_launch_tests(){
   chk "$sh: 사용자 apiKeyHelper 그대로 전달" "ARG=--settings={\"apiKeyHelper\":\"/usr/bin/true\"}" "$(grep '^ARG=--settings' "$log")"
   chk "$sh: 사용자 apiKeyHelper 면 런 ID 없음" "RUN=<unset>" "$(grep '^RUN=' "$log.env")"
 
+  echo "-- 5($sh): -- 뒤 인자는 해석하지 않고 그대로 넘긴다"
+  printf 'alpha\n' > "$sb/active"
+  fbl "cct --model m -- --settings '{\"x\":1}' --resume aaaa-1111" >/dev/null
+  chk "$sh: -- 뒤 --resume 은 복원 안 함" "fb-tok-alpha" "$(cat "$log.tok")"
+  chk "$sh: -- 뒤 인자 그대로, 헬퍼 --settings 는 -- 앞" "ARG=--dangerously-skip-permissions|ARG=--settings|ARG=--model|ARG=m|ARG=--|ARG=--settings|ARG={\"x\":1}|ARG=--resume|ARG=aaaa-1111" \
+    "$(grep -v '^ARG=/' "$log" | paste -sd'|' -)"
+  fbl "CCT_CLAUDE_FLAGS='--verbose -- --resume' cct alpha aaaa-1111" >/dev/null
+  chk "$sh: CCT_CLAUDE_FLAGS 의 -- 앞에 헬퍼 --settings" "ARG=--dangerously-skip-permissions|ARG=--verbose|ARG=--settings|ARG=--|ARG=--resume|ARG=aaaa-1111" \
+    "$(grep -v '^ARG=/' "$log" | paste -sd'|' -)"
+
   echo "-- 5($sh): TTL·헬퍼 미설치"
   out="$(fbl 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS=5000 cct alpha')"
   chk_has "$sh: TTL > 기본(0) 경고" "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" "$out"

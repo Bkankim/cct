@@ -2941,19 +2941,23 @@ _cct_launch_label() {
   # 폴백 준비: 헬퍼를 --settings 로만 붙이고(사용자 --settings 와 하나로 합침) 런 상태를 만든다.
   # 헬퍼가 없거나 준비가 실패하면 경고 한 줄 뒤 예전 방식(환경변수 토큰, 폴백 없음)으로 켠다.
   local fb=0 fbs fbw="" fbjson="" rc_set user_set="" has_set=0 skip=0 a prev="" resume_id="" rl alt rid="" ttl
-  local extra_kept=() args_kept=() run_env=()
+  local extra_kept=() extra_post=() args_kept=() run_env=() dd=0
   fbs="${CCT_FALLBACK_SCRIPT:-$HOME/.claude/cct-fallback.sh}"
   if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
     fb=1
   else
     echo "⚠️  폴백 헬퍼를 쓸 수 없음($fbs) — 폴백 없이 실행" >&2
   fi
+  # `--` 뒤 인자는 claude 의 위치 인자라 해석하지 않고(--settings·--resume 도) 그대로 넘긴다.
   for a in ${_extra[@]+"${_extra[@]}"} ${1+"$@"}; do
+    [ "$a" != "--" ] || break
     case "$prev" in --resume|-r) case "$a" in -*) ;; *) resume_id="$a" ;; esac ;; esac
     case "$a" in --resume=*) resume_id="${a#--resume=}" ;; esac
     prev="$a"
   done
   for a in ${_extra[@]+"${_extra[@]}"}; do
+    if [ "$dd" = 1 ]; then extra_post+=("$a"); continue; fi
+    if [ "$a" = "--" ]; then [ "$skip" = 0 ] || fb=0; skip=0; dd=1; extra_post+=("$a"); continue; fi
     if [ "$skip" = 1 ]; then user_set="$a"; has_set=1; skip=0; continue; fi
     case "$a" in
       --settings) skip=1; continue ;;
@@ -2963,6 +2967,8 @@ _cct_launch_label() {
   done
   if [ "$skip" = 1 ]; then fb=0; skip=0; fi
   for a in ${1+"$@"}; do
+    if [ "$dd" = 1 ]; then args_kept+=("$a"); continue; fi
+    if [ "$a" = "--" ]; then [ "$skip" = 0 ] || fb=0; skip=0; dd=1; args_kept+=("$a"); continue; fi
     if [ "$skip" = 1 ]; then user_set="$a"; has_set=1; skip=0; continue; fi
     case "$a" in
       --settings) skip=1; continue ;;
@@ -3024,7 +3030,8 @@ _cct_launch_label() {
       ''|*[!0-9]*) ;;
       *) [ "$ttl" -le 0 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>0) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
     esac
-    command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$(_cct_fb_abs "$(_cct_fb_run_file "$rid").settings.json")")
+    command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$(_cct_fb_abs "$(_cct_fb_run_file "$rid").settings.json")"
+      ${extra_post[@]+"${extra_post[@]}"})
     set -- ${args_kept[@]+"${args_kept[@]}"}
     # 런 ID·지갑 경로·TTL 은 claude 프로세스에만 준다(사용자 셸에 export 하지 않는다).
     run_env=(/usr/bin/env "CCT_RUN_ID=$rid" "CCT_ENV_FILE=$(_cct_fb_abs "$CCT_ENV_FILE")"
