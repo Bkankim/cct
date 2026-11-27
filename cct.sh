@@ -2389,6 +2389,7 @@ label=$out"
         sets="$sets
 prev_issued=$issued
 issued=$out
+issued_fp=$(_cct_fb_fp "$out")
 issued_at=$now
 updated=$now"
       fi
@@ -2467,7 +2468,7 @@ _cct_fb_probe() {  # $1 라벨 $2 지문 $3 기록epoch (네트워크 1회)
 # 2) 잠금 안에서 바로(네트워크 없이) 실패 계정을 30분 막고, 다음 계정을 런 label·history·jsonl 에 적는다.
 # 3) 그 뒤 분리된 백그라운드에서 실패 계정 프로브 1회로 만료를 고친다.
 _cct_fb_stopfail() {
-  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid rpid
+  local input rid="${CCT_RUN_ID-}" f sid now label issued ff fa failed switch=1 next fp sets rsid rpid ifp
   input="$(_cct_system cat 2>/dev/null)"
   [ "$(_cct_fb_json_str "$input" error)" = "rate_limit" ] || return 0
   _cct_fb_valid_run "$rid" || return 0
@@ -2499,6 +2500,13 @@ session_id=$sid"
     rsid="$sid"
   fi
   fp=""
+  # 헬퍼가 낸 뒤 cct add 로 토큰이 바뀌었으면 이 429 는 옛 토큰 몫이다. 새 토큰을 막거나 런을 옮기지 않는다
+  # (다음 헬퍼 호출이 새 토큰을 낸다).
+  ifp="$(_cct_fb_run_get "$f" issued_fp)"
+  if [ "$failed" = "$issued" ] && [ -n "$ifp" ] && [ "$ifp" != "$(_cct_fb_fp "$failed")" ]; then
+    _cct_fb_debug "stopfail rate_limit failed=$failed token-replaced skip"
+    failed=""
+  fi
   if _cct_label_is_valid "$failed"; then
     fp="$(_cct_fb_fp "$failed")"
     _cct_fb_blocked_put "$failed" "$((now + 1800))" rate_limit "$now" "$fp"

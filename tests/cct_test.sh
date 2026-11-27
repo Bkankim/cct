@@ -3800,6 +3800,14 @@ fb_stopfail_tests(){
   chk "pid 다름: session_id 그대로" "99999999-aaaa-4bbb-8ccc-1234567890ab" "$(fb_get "$rf" session_id)"
   fb_set "$rf" pid ""
 
+  echo "-- 4: 헬퍼가 낸 뒤 cct add 로 토큰이 바뀌었으면 늦게 온 429 는 새 토큰을 막지 않는다"
+  fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
+  fb_set "$rf" issued_fp "$(printf '%s' fb-tok-alpha-old | shasum -a 256 | cut -c1-12)"
+  printf '%s' "$rl" | fbs >/dev/null 2>&1
+  chk "토큰 교체 뒤 늦은 429: 새 토큰 안 막음" "" "$(cat "$sb/tokens.env.fallback/blocked" 2>/dev/null)"
+  chk "토큰 교체 뒤 늦은 429: 런 그대로" "alpha" "$(fb_get "$rf" label)"
+  fb_set "$rf" issued_fp ""
+
   echo "-- 4: 프로브 판정 - 거부 없음은 해제, 프리미엄만 429 는 7d reset, 과거 reset·실패는 기본 30분"
   fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
   printf '%s' "$rl" | fbs FB_CURL_MODE=allowed >/dev/null 2>&1
@@ -3891,6 +3899,7 @@ fb_helper_tests(){
   chk "helper 첫 호출 = 런 계정 토큰" "fb-tok-alpha" "$out"
   chk "helper stderr 비어 있음" "" "$(cat "$sb/err")"
   chk "첫 호출이 issued 기록" "alpha" "$(fb_get "$rf" issued)"
+  chk "첫 호출이 낸 토큰의 지문 기록" "$(printf '%s' fb-tok-alpha | shasum -a 256 | cut -c1-12)" "$(fb_get "$rf" issued_fp)"
   chk "첫 호출이 pid 기록(숫자)" "yes" "$(fb_get "$rf" pid | grep -qE '^[0-9]+$' && echo yes || echo no)"
   chk "첫 호출이 pid 시작 시각 기록" "yes" "$([ -n "$(fb_get "$rf" pid_start)" ] && echo yes || echo no)"
   chk "첫 호출이 cwd 기록" "$PWD" "$(fb_get "$rf" cwd)"
