@@ -3281,6 +3281,21 @@ SHIM
   rm -rf "$sb"
 }
 
+# -------------------------------------------------------------------------
+# 계정 폴백: cct-fallback.sh(helper·stopfail)와 cct.sh 의 _cct_fb_* 상태 함수.
+# 실호출 0회 - 임시 지갑·가짜 토큰·가짜 claude/curl 만 쓴다.
+test_fallback(){
+  echo "== 계정 폴백 =="
+  set +u
+  local fb="$REPO/cct-fallback.sh"
+
+  echo "-- 1: 스크립트가 있고 POSIX sh 문법이며 실행 가능하다"
+  chk "cct-fallback.sh 존재" "yes" "$([ -f "$fb" ] && echo yes || echo no)"
+  chk "cct-fallback.sh 실행 비트" "yes" "$([ -x "$fb" ] && echo yes || echo no)"
+  sh -n "$fb" 2>/dev/null; chk "sh -n cct-fallback.sh" "0" "$?"
+  bash "$fb" nosuchcmd >/dev/null 2>&1; chk "알 수 없는 하위 명령 rc=2" "2" "$?"
+}
+
 make_fixture(){
   local target="${1-}"
   [ -n "$target" ] || { echo "usage: $0 fixture <new-dir>" >&2; return 2; }
@@ -3341,9 +3356,10 @@ case "${1:-all}" in
   label)  test_label_env ;;
   hook)   test_session_hook ;;
   install-hook) test_install_hook ;;
+  fallback) test_fallback ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_session_hook; test_install_hook ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_session_hook; test_install_hook; test_fallback ;;
+  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
 esac
 
 echo

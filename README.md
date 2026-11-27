@@ -166,7 +166,7 @@ cct는 OAuth refresh 서비스, 프록시, 오케스트레이터, 자동/쿼터 
 셸 시험은 `mktemp`로 만든 임시 HOME과 가짜 `claude`로 돌고, 대시보드 시험은 픽스처 모드로만 돌아 실계정 호출이 0회다.
 
 ```sh
-shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh
+shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
 zsh -n cct.sh
 bash tests/cct_test.sh all                     # 셸 동작 전체
 uv run --with pytest pytest dashboard/tests -q # 대시보드 서버·화면

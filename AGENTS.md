@@ -9,7 +9,7 @@
 기능을 더할 때는 사용자의 명시적 선택을 대신하지 않는지부터 본다.
 
 ## 확인 명령
-- `shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh`
+- `shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh`
 - `zsh -n cct.sh`
 - `bash tests/cct_test.sh all`
 - `uv run --with pytest pytest dashboard/tests -q`
