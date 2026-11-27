@@ -47,6 +47,15 @@ if(process.argv[4] === 'fallback'){
   }));
   process.exit(0);
 }
+// 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다
+if(process.argv[4] === 'syncwrite'){
+  const mk = (busy) => ({ disabled: true, getAttribute: (k) => (k === 'aria-busy' && busy) ? 'true' : null,
+                          hasAttribute: (k) => k === 'aria-busy' && busy });
+  const idle = mk(false), inflight = mk(true);
+  T.syncWrite({ querySelectorAll: () => [idle, inflight] });
+  process.stdout.write(JSON.stringify({ idle: idle.disabled, inflight: inflight.disabled }));
+  process.exit(0);
+}
 const v = T.toView(state);
 // renderCards 의 dupMap 과 같은 규칙(org|7d_reset)으로 중복 맵을 만든다
 const dups = {};

@@ -121,3 +121,14 @@ def test_unblock_keeps_unsaved_local_order(tmp_path):
         ("alt2", True), ("main", False), ("alt5", True)]   # 로컬에 없던 alt5 는 서버 값으로 끝에, gone 은 버림
     assert merged["order"][2]["blocked"]["reason"] == "rate_limit"
     assert merged["order"][0]["blocked"] is None
+
+
+def test_sync_write_keeps_inflight_buttons_disabled(tmp_path):
+    # 30초 자동 갱신 등 render() 가 syncWrite 를 부를 때 진행 중인 폴백 호출 버튼을 다시 켜면 이중 제출이 된다.
+    p = tmp_path / "s.json"
+    p.write_text("{}", encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "syncwrite"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out == {"idle": False, "inflight": True}

@@ -829,9 +829,16 @@ function render(skipCards){
 // ── 폴백 설정·강제 전환 (cct fallback, 프로브 0회) ────────────────────
 // 쓰기가 필요한 버튼은 data-needs-write 로 표시하고 쓰기 모드가 아니면 비활성으로 둔다(보이기는 한다).
 var FB = null;   // 마지막 /api/fallback
-function syncWrite(){
+// 폴백 호출이 진행 중인 버튼은 aria-busy 로 표시하고, 자동 갱신 render() 가 다시 켜지 않게 한다(이중 제출 방지).
+function isBusy(b){ return !!(b && b.getAttribute && b.getAttribute('aria-busy') === 'true'); }
+function fbInflight(btn, p){
+  btn.setAttribute('aria-busy', 'true'); btn.disabled = true;
+  function done(){ btn.removeAttribute('aria-busy'); syncWrite(); }
+  return p.then(function(r){ done(); return r; }, function(e){ done(); throw e; });
+}
+function syncWrite(root){
   var on = writeOn();
-  each(document, '[data-needs-write]', function(b){ b.disabled = !on; });
+  each(root || document, '[data-needs-write]', function(b){ if(!isBusy(b)) b.disabled = !on; });
   if(el('dlg-fallback').open) fbSyncSave();
   if(el('dlg-switch').open) swSync();
 }
@@ -886,7 +893,7 @@ function fbLocalOrder(){
   });
 }
 function fbIncluded(){ return el('fb-list').querySelectorAll('input[type=checkbox]:checked').length; }
-function fbSyncSave(){ el('fb-save').disabled = !fbCanSave(fbIncluded(), writeOn()); }
+function fbSyncSave(){ var b = el('fb-save'); if(!isBusy(b)) b.disabled = !fbCanSave(fbIncluded(), writeOn()); }
 function fbRender(data){
   FB = data;
   el('fb-list').innerHTML = fallbackList(data, writeOn());
@@ -914,8 +921,8 @@ function swSelected(){
 }
 function swSync(){
   var on = writeOn(), runs = (FB && FB.runs) || [];
-  el('sw-picked').disabled = !on || !swSelected().length;
-  el('sw-all').disabled = !on || !runs.length;
+  if(!isBusy(el('sw-picked'))) el('sw-picked').disabled = !on || !swSelected().length;
+  if(!isBusy(el('sw-all'))) el('sw-all').disabled = !on || !runs.length;
 }
 var SW_LABEL = '';
 function openSwitch(label){
@@ -932,8 +939,7 @@ function openSwitch(label){
 }
 function swSend(btn, body){
   if(!writeOn()) return;
-  btn.disabled = true;
-  api('/api/fallback/switch', body).then(function(r){
+  fbInflight(btn, api('/api/fallback/switch', body)).then(function(r){
     var res = r.result || {}, n = (res.marked || []).length, sk = (res.skipped || []).length;
     toast(n+'개 세션 → '+SW_LABEL+' 표시'+(sk ? ' · '+sk+'개는 실행 중이 아니라 건너뜀' : '')+' · 둘째 요청부터 적용', !r.ok);
     el('dlg-switch').close();
@@ -1389,10 +1395,9 @@ el('fb-list').addEventListener('click', function(e){
   if(what === 'up') return fbMove(li, -1);
   if(what === 'down') return fbMove(li, 1);
   if(what === 'unblock' && writeOn()){
-    b.disabled = true;
-    api('/api/fallback/unblock', {label: b.getAttribute('data-l')})
+    fbInflight(b, api('/api/fallback/unblock', {label: b.getAttribute('data-l')}))
       .then(function(r){ fbRender(fbMergeBlocked(fbLocalOrder(), r.fallback)); toast(b.getAttribute('data-l')+' 막힘 해제'); })
-      .catch(function(e){ b.disabled = false; toast('막힘 해제 실패: '+e.message, true); });
+      .catch(function(e){ toast('막힘 해제 실패: '+e.message, true); });
   }
 });
 el('fb-save').addEventListener('click', function(){
@@ -1400,18 +1405,15 @@ el('fb-save').addEventListener('click', function(){
     var c = li.querySelector('input[type=checkbox]'); return c && c.checked ? li.getAttribute('data-l') : null;
   }).filter(Boolean);
   if(!fbCanSave(labels.length, writeOn())) return;
-  var btn = this; btn.disabled = true;
-  api('/api/fallback/order', {labels: labels})
+  fbInflight(this, api('/api/fallback/order', {labels: labels}))
     .then(function(r){ fbRender(r.fallback); toast('폴백 순서 저장 - 켜진 세션은 다음 429 때부터'); })
-    .catch(function(e){ toast('저장 실패: '+e.message, true); fbSyncSave(); });
+    .catch(function(e){ toast('저장 실패: '+e.message, true); });
 });
 el('fb-reset').addEventListener('click', function(){
   if(!writeOn()) return;
-  var btn = this; btn.disabled = true;
-  api('/api/fallback/order', {reset: true})
+  fbInflight(this, api('/api/fallback/order', {reset: true}))
     .then(function(r){ fbRender(r.fallback); toast('이름순 전체 포함으로 되돌림'); })
-    .catch(function(e){ toast('되돌리기 실패: '+e.message, true); })
-    .then(function(){ btn.disabled = !writeOn(); });
+    .catch(function(e){ toast('되돌리기 실패: '+e.message, true); });
 });
 // 강제 전환 창
 el('sw-cancel').addEventListener('click', function(){ el('dlg-switch').close(); });
@@ -1427,6 +1429,7 @@ if(window.__cctTest){
   window.__cctTest.toView = toView; window.__cctTest.accountCard = accountCard;
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
+  window.__cctTest.syncWrite = syncWrite;
 }
 
 // ── 기동 ──────────────────────────────────────────────────────────
