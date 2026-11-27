@@ -1371,3 +1371,11 @@ def test_statusline_older_than_last_probe_is_ignored_and_dated_by_mtime(app, tmp
     usage = wait_account_usage(app, "main")
     assert usage is not None and app.state.account("main")["usage_at"] == now - 7200
     assert [h[0] for h in app.db.label_history("main", now - 8000)] == [now - 7200]
+
+
+def test_fallback_is_reserved_label():
+    # cct fallback 서브커맨드와 겹치는 라벨은 서버도 거부한다(cct.sh·app.js 와 같은 목록).
+    assert srv.valid_label("fallback") is False
+    assert "fallback" in srv.RESERVED
+    app_js = (HERE.parent / "web" / "app.js").read_text(encoding="utf-8")
+    assert "'fallback'" in app_js.split("var RESERVED", 1)[1].split(";", 1)[0]

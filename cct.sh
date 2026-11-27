@@ -19,6 +19,7 @@
 #   cct active                  → 현재 활성(sticky) 라벨 표시
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
 #   cct off                     → 활성 라벨과 현재 셸 인증 환경 해제
+#   cct fallback [...]          → 폴백 순서·막힘·실행 중 세션 보기/바꾸기 (429 때 다음 계정)
 #   cct help                    → 도움말
 # (cc / ㅊㅊ 는 별도 alias = 그냥 claude. 단 sticky 활성 시 같은 활성 토큰을 물려받음.)
 #
@@ -175,7 +176,7 @@ _cct_validate_label() {  # $1 = label
 
 # 예약어(서브커맨드)와 충돌하는 라벨 거부.  rc 0 = 예약됨.
 _cct_reserved_label() {  # $1 = label
-  case "${1-}" in help|ls|list|add|run|rm|rename|status|doctor|check|fp|who|usage|use|off|active|refresh) return 0 ;; *) return 1 ;; esac
+  case "${1-}" in help|ls|list|add|run|rm|rename|status|doctor|check|fp|who|usage|use|off|active|refresh|fallback) return 0 ;; *) return 1 ;; esac
 }
 
 _cct_list() {
@@ -1271,6 +1272,10 @@ _cct_help() {
     "  cct active                  현재 sticky 활성 라벨 표시" \
     "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
     "  cct off                     활성 라벨과 현재 셸 cct 인증 환경 해제" \
+    "  cct fallback [--json]       폴백 순서·막힘·실행 중 세션 (오프라인)" \
+    "  cct fallback order <라벨>... | --reset   폴백 순서 저장(준 라벨만 포함) / 이름순 전체로" \
+    "  cct fallback switch <라벨> <런ID>... | --all   실행 중 세션을 그 계정으로 강제 전환(캐시가 깨짐)" \
+    "  cct fallback unblock <라벨> 막힘 해제" \
     "  cct help                    이 도움말" \
     "" \
     "종료코드: 일반적으로 성공 0 / 실행·상태 실패 1 / 사용법·라벨 오류 2." \
@@ -2286,7 +2291,8 @@ _cct_fb_hist_add() {  # $1 기존 history $2 라벨 $3 epoch $4 사유 → 최�
 _cct_fb_pid_start() {  # $1 PID → 시작 시각 문자열(ps lstart). 없으면 빈 출력
   case "${1-}" in ''|*[!0-9]*) return 0 ;; esac
   [ -x /bin/ps ] || return 0
-  LC_ALL=C /bin/ps -o lstart= -p "$1" 2>/dev/null | _cct_system awk 'NF { $1 = $1; print; exit }'
+  # TZ 고정: 헬퍼(claude env)와 대시보드·셸의 시간대가 달라도 같은 문자열이 나오게
+  LC_ALL=C TZ=UTC /bin/ps -o lstart= -p "$1" 2>/dev/null | _cct_system awk 'NF { $1 = $1; print; exit }'
 }
 
 _cct_fb_run_alive() {  # $1 런 파일 → rc 0 실행 중(pid 가 살아 있고 시작 시각이 같다)
@@ -2343,7 +2349,7 @@ cwd=$PWD" ;; esac
       fi
       force="$(_cct_fb_run_get "$f" force)"
       if [ -n "$force" ]; then
-        if _cct_label_is_valid "$force" && [ -n "$(_cct_fb_tok "$force")" ]; then
+        if [ "$force" != "$label" ] && _cct_label_is_valid "$force" && [ -n "$(_cct_fb_tok "$force")" ]; then
           hist="$(_cct_fb_hist_add "$(_cct_fb_run_get "$f" history)" "$force" "$now" force)"
           sets="$sets
 force=
@@ -2516,6 +2522,238 @@ _cct_fb_main() {
     helper) _cct_fb_helper ;;
     stopfail) _cct_fb_stopfail >/dev/null 2>&1; return 0 ;;
     *) return 2 ;;
+  esac
+}
+
+# ── cct fallback 명령 (대시보드는 이 명령을 부른다) ─────────────────────
+_cct_fb_json_esc() {  # stdin 한 줄 → JSON 문자열 안쪽(역슬래시·따옴표 이스케이프, 제어 문자 제거)
+  _cct_system tr -d '\000-\037' | _cct_system sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+_cct_fb_gc_locked() (  # 서브셸: 잠금 주인이 곧 끝나는 이 서브셸
+  [ -d "$(_cct_fb_dir)/runs" ] || exit 0
+  _cct_fb_lock || exit 0
+  _cct_fb_gc
+  _cct_fb_unlock
+)
+
+# 실행 중인 런 ID 를 한 줄씩.
+_cct_fb_live_runs() {
+  local d name
+  d="$(_cct_fb_dir)/runs"
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  _cct_system ls -1 "$d" 2>/dev/null | while IFS= read -r name; do
+    _cct_fb_valid_run "$name" || continue
+    [ -f "$d/$name" ] && [ ! -L "$d/$name" ] || continue
+    ! _cct_fb_run_alive "$d/$name" || builtin printf '%s\n' "$name"
+  done
+}
+
+_cct_fb_show() {  # $1 = json 이면 JSON 한 줄
+  local mode="${1-}" now tab lines lc inc bl until reason since n=0 first=1 rid f sid lab proj last hist h cwd ia runs
+  tab="$(builtin printf '\t')"
+  _cct_fb_gc_locked
+  now="$(_cct_fb_now)"
+  lines="$(_cct_fb_order_lines)"
+  if [ "$mode" = json ]; then
+    builtin printf '{"now":%s,"order":[' "$now"
+  else
+    echo "폴백 순서 (429 때 위에서부터, 제외는 -):"
+    [ -n "$lines" ] || echo "  (등록된 계정 없음)"
+  fi
+  while IFS="$tab" read -r lc inc; do
+    [ -n "$lc" ] || continue
+    bl="null"; until=""
+    if _cct_fb_is_blocked "$lc" "$now"; then
+      until="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $2 }')"
+      reason="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $3 }')"
+      since="$(_cct_fb_blocked_line "$lc" | _cct_system awk -F '\t' '{ print $4 }')"
+      case "$reason" in ''|*[!a-z_]*) reason="unknown" ;; esac
+      case "$since" in ''|*[!0-9]*) since=0 ;; esac
+      bl="{\"until\":$until,\"reason\":\"$reason\",\"since\":$since}"
+    fi
+    if [ "$mode" = json ]; then
+      [ "$first" = 1 ] || builtin printf ','
+      first=0
+      if [ "$inc" = 1 ]; then ia=true; else ia=false; fi
+      builtin printf '{"label":"%s","included":%s,"blocked":%s}' "$lc" "$ia" "$bl"
+    else
+      if [ "$inc" = 1 ]; then n=$((n + 1)); builtin printf '  %s. %-12s' "$n" "$lc"
+      else builtin printf '  -  %-12s' "$lc"; fi
+      if [ -n "$until" ]; then
+        if [ "$until" = 0 ]; then builtin printf ' 막힘 (무기한, %s)' "$reason"
+        else builtin printf ' 막힘 (해제 %s, %s)' "$(_cct_usage_epoch_fmt "$until")" "$reason"; fi
+      fi
+      [ "$inc" = 1 ] || builtin printf ' 제외'
+      echo
+    fi
+  done <<EOF
+$lines
+EOF
+  if [ "$mode" = json ]; then builtin printf '],"runs":['; else echo "실행 중 세션:"; fi
+  first=1
+  runs="$(_cct_fb_live_runs)"
+  while IFS= read -r rid; do
+    [ -n "$rid" ] || continue
+    f="$(_cct_fb_run_file "$rid")"
+    sid="$(_cct_fb_run_get "$f" session_id)"
+    case "$sid" in ''|*[!A-Za-z0-9-]*) sid="" ;; *) sid="$(builtin printf '%.8s' "$sid")" ;; esac
+    lab="$(_cct_fb_run_get "$f" label)"
+    _cct_label_is_valid "$lab" || lab=""
+    cwd="$(_cct_fb_run_get "$f" cwd)"
+    proj="${cwd%/}"; proj="${proj##*/}"
+    last="$(_cct_fb_run_get "$f" updated)"
+    case "$last" in ''|*[!0-9]*) last="$(_cct_fb_run_get "$f" created)" ;; esac
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    hist="$(_cct_fb_run_get "$f" history)"
+    if [ "$mode" = json ]; then
+      [ "$first" = 1 ] || builtin printf ','
+      first=0
+      builtin printf '{"run":"%s","session":%s,"label":%s,"start_label":%s,"project":%s,"last_active":%s,"history":[' \
+        "$rid" \
+        "$([ -n "$sid" ] && builtin printf '"%s"' "$sid" || builtin printf 'null')" \
+        "$([ -n "$lab" ] && builtin printf '"%s"' "$lab" || builtin printf 'null')" \
+        "$(h="$(_cct_fb_run_get "$f" start_label)"; _cct_label_is_valid "$h" && builtin printf '"%s"' "$h" || builtin printf 'null')" \
+        "$([ -n "$proj" ] && builtin printf '"%s"' "$(builtin printf '%s' "$proj" | _cct_fb_json_esc)" || builtin printf 'null')" \
+        "$last"
+      builtin printf '%s\n' "$hist" | _cct_system awk '
+        {
+          n = 0
+          for (i = 1; i <= NF; i++) {
+            if ($i !~ /^[a-z0-9_]+@[0-9]+:[a-z_]+$/) continue
+            split($i, a, /[@:]/)
+            printf "%s{\"label\":\"%s\",\"at\":%s,\"reason\":\"%s\"}", (n++ ? "," : ""), a[1], a[2], a[3]
+          }
+        }'
+      builtin printf ']}'
+    else
+      builtin printf '  %s  세션 %s  계정 %s  폴더 %s  마지막 %s\n' "$rid" "${sid:--}" "${lab:--}" "${proj:--}" "$(_cct_usage_epoch_fmt "$last")"
+      [ -z "$hist" ] || builtin printf '      기록: %s\n' "$hist"
+    fi
+  done <<EOF
+$runs
+EOF
+  if [ "$mode" = json ]; then
+    builtin printf ']}\n'
+  elif [ -z "$runs" ]; then
+    echo "  (없음)"
+  fi
+}
+
+_cct_fb_order_cmd() (  # 서브셸(잠금 주인). $@ = 라벨... 또는 --reset
+  wallet="$(_cct_fb_wallet_labels)"
+  if [ "${1-}" = "--reset" ]; then
+    [ "$#" -eq 1 ] || { echo "사용법: cct fallback order <라벨>... | --reset" >&2; exit 2; }
+    lines="$(builtin printf '%s\n' "$wallet" | _cct_system awk 'NF { printf "%s\t1\n", $0 }')"
+  else
+    seen=" "
+    lines=""
+    for lc in "$@"; do
+      _cct_validate_label "$lc" || exit 2
+      _cct_account_exists "$(_cct_key "$lc")" || { echo "❌ '$lc' 계정 없음" >&2; exit 2; }
+      case "$seen" in *" $lc "*) echo "❌ '$lc' 가 두 번 나옴" >&2; exit 2 ;; esac
+      seen="$seen$lc "
+      lines="$lines$lc	1
+"
+    done
+    while IFS= read -r lc; do
+      [ -n "$lc" ] || continue
+      case "$seen" in *" $lc "*) ;; *) lines="$lines$lc	0
+" ;; esac
+    done <<EOF
+$wallet
+EOF
+  fi
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 디렉터리를 만들지 못함: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  builtin printf '%s' "$lines" | _cct_fb_order_store
+  rc=$?
+  _cct_fb_unlock
+  [ "$rc" -eq 0 ] || { echo "❌ 폴백 순서 저장 실패" >&2; exit 1; }
+)
+
+_cct_fb_switch_cmd() (  # 서브셸. $1 json|"" $2 라벨 $3... 런 ID 또는 --all
+  mode="$1"; label="$2"; shift 2
+  _cct_label_is_valid "$label" && [ -n "$(_cct_fb_tok "$label")" ] || { echo "❌ '$label' 토큰 없음" >&2; exit 1; }
+  ! _cct_fb_is_blocked "$label" || { echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label)" >&2; exit 1; }
+  if [ "${1-}" = "--all" ]; then
+    targets="$(_cct_fb_live_runs)"
+  else
+    targets="$(builtin printf '%s\n' "$@")"
+  fi
+  marked=""; skipped=""
+  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  while IFS= read -r rid; do
+    [ -n "$rid" ] || continue
+    f=""
+    _cct_fb_valid_run "$rid" && f="$(_cct_fb_run_file "$rid")"
+    if [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && _cct_fb_run_alive "$f" && _cct_fb_run_set "$f" "force=$label"; then
+      marked="$marked $rid"
+      _cct_fb_debug "switch mark $rid -> $label"
+    else
+      case "$rid" in *[!0-9a-f]*) rid="invalid" ;; esac
+      skipped="$skipped $rid"
+    fi
+  done <<EOF
+$targets
+EOF
+  _cct_fb_unlock
+  if [ "$mode" = json ]; then
+    builtin printf '{"label":"%s","marked":[%s],"skipped":[%s]}\n' "$label" \
+      "$(builtin printf '%s\n' "$marked" | _cct_system awk '{ for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), $i }')" \
+      "$(builtin printf '%s\n' "$skipped" | _cct_system awk '{ for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), $i }')"
+  else
+    builtin printf '%s\n' "$marked" | _cct_system awk -v l="$label" '{ for (i = 1; i <= NF; i++) print "✓ " $i " → " l " (다음 요청 한 번 뒤부터)" }'
+    builtin printf '%s\n' "$skipped" | _cct_system awk '{ for (i = 1; i <= NF; i++) print "건너뜀 " $i " (실행 중 아님)" }'
+    [ -n "$marked$skipped" ] || echo "실행 중 세션 없음"
+  fi
+  [ -z "$skipped" ]
+)
+
+_cct_fb_unblock_cmd() (
+  _cct_validate_label "${1-}" || exit 2
+  [ -d "$(_cct_fb_dir)" ] || exit 0
+  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  [ -z "$(_cct_fb_blocked_line "$1")" ] || _cct_fb_blocked_put "$1"
+  rc=$?
+  _cct_fb_unlock
+  exit "$rc"
+)
+
+_cct_fallback() {
+  local json="" a sub rc
+  local rest=()
+  for a in ${1+"$@"}; do
+    if [ "$a" = "--json" ]; then json=json; else rest+=("$a"); fi
+  done
+  set -- ${rest[@]+"${rest[@]}"}
+  sub="${1:-show}"
+  [ "$#" -eq 0 ] || shift
+  _cct_wallet_require_safe || return 1
+  case "$sub" in
+    show)
+      [ "$#" -eq 0 ] || { echo "사용법: cct fallback [show] [--json]" >&2; return 2; }
+      _cct_fb_show "$json"
+      ;;
+    order)
+      [ "$#" -ge 1 ] || { echo "사용법: cct fallback order <라벨>... | --reset" >&2; return 2; }
+      _cct_fb_order_cmd "$@" || return
+      if [ -n "$json" ]; then _cct_fb_show json; else echo "✓ 폴백 순서 저장"; _cct_fb_show; fi
+      ;;
+    switch)
+      [ "$#" -ge 2 ] || { echo "사용법: cct fallback switch <라벨> <런ID>... | --all" >&2; return 2; }
+      _cct_validate_label "$1" || return 2
+      _cct_fb_switch_cmd "$json" "$@"
+      ;;
+    unblock)
+      [ "$#" -eq 1 ] || { echo "사용법: cct fallback unblock <라벨>" >&2; return 2; }
+      _cct_fb_unblock_cmd "$1" || return
+      if [ -n "$json" ]; then _cct_fb_show json; else echo "✓ [$1] 막힘 해제"; fi
+      ;;
+    *)
+      echo "사용법: cct fallback [show|order|switch|unblock] [--json]" >&2
+      return 2
+      ;;
   esac
 }
 
@@ -2785,6 +3023,7 @@ cct() {
     fp|who)   shift; _cct_fp "$@"; return ;;
     usage)    shift; _cct_usage "$@"; return ;;
     use)      shift; _cct_use "$@"; return ;;
+    fallback) shift; _cct_fallback "$@"; return ;;
     off)      shift; [ "$#" -eq 0 ] || { echo "사용법: cct off" >&2; return 2; }; _cct_off; return ;;
     active)   shift; [ "$#" -eq 0 ] || { echo "사용법: cct active" >&2; return 2; }; _cct_active_show; return ;;
     refresh)  shift; [ "$#" -eq 0 ] || { echo "사용법: cct refresh" >&2; return 2; }; _cct_refresh; return ;;

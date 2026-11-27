@@ -89,7 +89,7 @@ SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,80}$")
 # cct 예약어(라벨로 쓸 수 없다). use 는 WP1 에서 추가되는 서브커맨드다.
 RESERVED = {
     "help", "ls", "list", "add", "run", "rm", "rename", "status", "doctor",
-    "check", "fp", "who", "usage", "off", "active", "refresh", "use",
+    "check", "fp", "who", "usage", "off", "active", "refresh", "use", "fallback",
 }
 
 # statusline 캐시에서 읽어도 되는 최상위 필드만(경로·세션 식별자 노출 금지, PLAN 2.3)

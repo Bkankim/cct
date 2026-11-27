@@ -3308,6 +3308,93 @@ test_fallback(){
   fb_launch_tests bash
   if command -v zsh >/dev/null 2>&1; then fb_launch_tests zsh; fi
   fb_wallet_tests
+  fb_cmd_tests bash
+  if command -v zsh >/dev/null 2>&1; then fb_cmd_tests zsh; fi
+}
+
+fb_cmd_tests(){
+  local sh="$1" sb d live dead old out rc json lstart
+  echo "-- 7($sh): cct fallback show·order·switch·unblock (--json)"
+  sb="$(mktemp -d)"; fb_setup "$sb"; d="$sb/tokens.env.fallback"
+  live=1111111111111111; dead=2222222222222222; old=3333333333333333
+  lstart="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ | awk '{ $1 = $1; print }')"
+  rm -f "$d/runs/$FB_RID"
+  printf '%s\n' 'label=beta' 'start_label=alpha' 'session_id=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab' "pid=$$" "pid_start=$lstart" \
+    'cwd=/work/my "proj"' 'issued=beta' 'created=999990000' 'updated=999999000' 'history=alpha@999990000:start beta@999995000:rate_limit' > "$d/runs/$live"
+  printf '%s\n' 'label=alpha' 'pid=999999' 'pid_start=Thu Jan  1 00:00:00 1970' 'cwd=/w/dead' 'created=999990000' 'updated=999990000' > "$d/runs/$dead"
+  printf '%s\n' 'label=alpha' 'pid=999999' 'pid_start=x' 'cwd=/w/old' 'created=999000000' 'updated=999000000' > "$d/runs/$old"
+  chmod 600 "$d"/runs/*
+  printf '%s\n' alpha beta -gamma > "$d/order"
+  printf 'beta\t1000003600\trate_limit\t1000000000\tx\nalpha\t999990000\trate_limit\t999980000\tx\n' > "$d/blocked"
+  fbc(){
+    local c="$1"
+    if [ "$sh" = zsh ]; then set -- zsh -f; else set -- bash --norc --noprofile; fi
+    env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 TZ=UTC \
+      "$@" -c ". '$REPO/cct.sh'; cct fallback $c" 2>&1
+  }
+
+  out="$(fbc '')"; rc=$?
+  chk "show rc=0" "0" "$rc"
+  chk_has "show: 순서 1 alpha" "1. alpha" "$out"
+  chk_has "show: beta 막힘 표시" "막힘" "$out"
+  chk_has "show: gamma 제외" "gamma" "$out"
+  chk_has "show: 실행 중 런" "$live" "$out"
+  chk_not_has "show: 죽은 런은 안 보임" "$dead" "$out"
+  chk_has "show: 세션 앞 8자" "0b1c2d3e" "$out"
+  chk_has "show: 폴더 이름" 'my "proj"' "$out"
+  chk "show: 하루 넘은 죽은 런 정리" "no" "$([ -e "$d/runs/$old" ] && echo yes || echo no)"
+  chk "show: 최근 죽은 런은 남김" "yes" "$([ -e "$d/runs/$dead" ] && echo yes || echo no)"
+  chk "show: 산 런은 남김" "yes" "$([ -e "$d/runs/$live" ] && echo yes || echo no)"
+  json="$(fbc '--json')"
+  chk "show --json: 파서 통과·순서·포함·막힘·런" \
+    "alpha:True:None|beta:True:1000003600|gamma:False:None||$live:0b1c2d3e:beta:my \"proj\":999999000:alpha>beta" \
+    "$(printf '%s' "$json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+o = "|".join("%s:%s:%s" % (e["label"], e["included"], e["blocked"]["until"] if e["blocked"] else None) for e in d["order"])
+r = "|".join("%s:%s:%s:%s:%s:%s" % (x["run"], x["session"], x["label"], x["project"], x["last_active"], ">".join(h["label"] for h in x["history"])) for x in d["runs"])
+print(o + "||" + r)' 2>&1)"
+  chk_not_has "show --json: 전체 경로 없음" "/work/" "$json"
+
+  echo "-- 7($sh): order"
+  fbc 'order' >/dev/null; chk "order 인자 없음 rc=2" "2" "$?"
+  fbc 'order alpha nosuch' >/dev/null; chk "order 미등록 rc=2" "2" "$?"
+  fbc 'order alpha alpha' >/dev/null; chk "order 중복 rc=2" "2" "$?"
+  fbc "order 'Bad!'" >/dev/null; chk "order 라벨 형식 rc=2" "2" "$?"
+  chk "order 오류는 파일 그대로" "$(printf 'alpha\nbeta\n-gamma')" "$(cat "$d/order")"
+  fbc 'order gamma alpha' >/dev/null; chk "order rc=0" "0" "$?"
+  chk "order: 준 순서 포함, 나머지 제외" "$(printf 'gamma\nalpha\n-beta')" "$(cat "$d/order")"
+  json="$(fbc 'order --reset --json')"; rc=$?
+  chk "order --reset rc=0" "0" "$rc"
+  chk "order --reset: 이름순 전체 포함" "$(printf 'alpha\nbeta\ngamma')" "$(cat "$d/order")"
+  chk "order --json 은 show JSON" "alpha,beta,gamma" "$(printf '%s' "$json" | python3 -c 'import json,sys; print(",".join(e["label"] for e in json.load(sys.stdin)["order"]))' 2>&1)"
+
+  echo "-- 7($sh): switch·unblock"
+  fbc "switch gamma $live" >/dev/null; chk "switch rc=0" "0" "$?"
+  chk "switch: force 표시" "gamma" "$(fb_get "$d/runs/$live" force)"
+  out="$(fbc "switch gamma $dead --json")"; rc=$?
+  chk "죽은 런 switch rc=1" "1" "$rc"
+  chk "죽은 런은 건너뛰고 결과에 적음" "gamma||$dead" \
+    "$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["label"]+"|"+",".join(d["marked"])+"|"+",".join(d["skipped"]))' 2>&1)"
+  chk "죽은 런에는 표시 안 함" "" "$(fb_get "$d/runs/$dead" force)"
+  fbc "switch beta $live" >/dev/null; chk "막힌 계정 switch rc=1" "1" "$?"
+  fbc "switch nosuch $live" >/dev/null; chk "없는 계정 switch rc=1" "1" "$?"
+  fbc "switch alpha" >/dev/null; chk "런 없음 switch rc=2" "2" "$?"
+  fb_set "$d/runs/$live" force ""
+  fbc 'switch alpha --all' >/dev/null; chk "switch --all rc=0" "0" "$?"
+  chk "switch --all: 산 런 표시" "alpha" "$(fb_get "$d/runs/$live" force)"
+  chk "switch --all: 죽은 런 제외" "" "$(fb_get "$d/runs/$dead" force)"
+  fbc 'unblock beta' >/dev/null; chk "unblock rc=0" "0" "$?"
+  chk "unblock: 줄 지움" "" "$(grep '^beta' "$d/blocked")"
+  fbc 'nosuchsub' >/dev/null; chk "알 수 없는 하위 명령 rc=2" "2" "$?"
+
+  echo "-- 7($sh): fallback 은 예약어"
+  out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 bash --norc -c ". '$REPO/cct.sh'; printf 'x\n' | cct add fallback" 2>&1)"; rc=$?
+  chk "add fallback rc=2" "2" "$rc"
+  chk_has "help 에 fallback" "cct fallback" "$(env -i PATH=/usr/bin:/bin bash --norc -c ". '$REPO/cct.sh'; cct help")"
+  chk "상태 파일에 토큰 없음" "0" "$(cat "$d"/order "$d"/blocked "$d"/runs/* | grep -c 'fb-tok-')"
+  unset -f fbc
+  rm -rf "$sb"
 }
 
 fb_wallet_tests(){
@@ -3661,6 +3748,10 @@ fb_helper_tests(){
   chk_has "jsonl fallback 줄" '"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","label":"beta","source":"fallback"' "$(cat "$sb/sessions.jsonl" 2>/dev/null)"
   chk "jsonl 은 유효한 JSON" "ok" "$(python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]; print("ok")' "$sb/sessions.jsonl" 2>&1)"
   chk "issued = beta" "beta" "$(fb_get "$rf" issued)"
+  local hist_before; hist_before="$(fb_get "$rf" history)"
+  fb_set "$rf" force beta
+  fbh >/dev/null
+  chk "지금 계정과 같은 force 는 기록 없이 지움" "$hist_before|" "$(fb_get "$rf" history)|$(fb_get "$rf" force)"
   fb_set "$rf" force nosuch
   out="$(fbh)"
   chk "지갑에 없는 force 는 무시하고 지움" "fb-tok-beta" "$out"

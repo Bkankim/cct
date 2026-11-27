@@ -5,7 +5,7 @@
 // 2026-10-23 Bento 그리드: 히어로 타일(비용·알림·추천·리셋 임박·진단 요약)을 더하고, 모션은 값이 바뀐 요소에만 건다.
 (function(){
 var M = 60e3, H = 3600e3, D = 86400e3;
-var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use'];
+var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use','fallback'];
 var WARN_AT = 65, CRIT_AT = 90;   // 사용률 임계 기본값 - 서버 settings 가 단일 출처(색·배지·알림 공용)
 var S = null;          // 뷰모델
 var RAW = null;        // 마지막 /api/state 원본
