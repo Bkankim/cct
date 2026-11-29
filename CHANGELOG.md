@@ -2,6 +2,11 @@
 
 ## Unreleased - account fallback
 
+- **Dashboard: tailnet machine names.** SSH origins are named by the tailnet machine name (the
+  first label of the MagicDNS name, as set in the admin console) instead of the OS host name, so a
+  Windows PC shows as `home-pc` rather than `DESKTOP-XXXX`. `tailscale status` now runs with
+  `TAILSCALE_BE_CLI=1`; without it the macOS app-bundle CLI tried to start its GUI under launchd,
+  returned no JSON, and every SSH origin fell back to its raw IP.
 - **Outside service usage.** New `cct label-of` reads a token on stdin and prints the wallet
   label it belongs to (offline; exit 0 match, 1 no match, 2 usage, 3 unreadable wallet; the
   token is handled with shell builtins only). The dashboard also reads

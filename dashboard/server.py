@@ -1017,21 +1017,19 @@ TAILSCALE_BINS = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tails
 
 
 def tailnet_names(data: dict) -> dict[str, str]:
-    """`tailscale status --json` -> {테일넷 IP: 기기 이름}."""
+    """`tailscale status --json` -> {테일넷 IP: 기기 이름}.
+
+    이름은 테일넷 기기 이름(MagicDNS 첫 조각, 관리 콘솔에서 바꾼 이름)을 먼저 쓴다. 테일넷 안에서 겹치지 않고,
+    윈도우의 HostName(DESKTOP-XXXX)처럼 사람이 붙이지 않은 이름을 피한다. DNS 이름이 없을 때만 HostName.
+    """
     out: dict[str, str] = {}
     nodes = [n for n in list((data.get("Peer") or {}).values()) + [data.get("Self") or {}]
              if isinstance(n, dict)]
-    host_count: dict[str, int] = {}
-    for node in nodes:
-        h = node.get("HostName")
-        if isinstance(h, str) and h:
-            host_count[h] = host_count.get(h, 0) + 1
     for node in nodes:
         dns = (node.get("DNSName") or "").split(".")[0] if isinstance(node.get("DNSName"), str) else ""
-        name = node.get("HostName")
-        # 이름이 겹치는 기기(같은 HostName)는 테일넷이 겹치지 않게 붙이는 DNS 이름으로 가른다 - 이름이 집계 키다
-        if not isinstance(name, str) or not name or (host_count.get(name, 0) > 1 and dns):
-            name = dns
+        name = dns or node.get("HostName")
+        if not isinstance(name, str):
+            name = ""
         if not name:
             continue
         for ip in node.get("TailscaleIPs") or []:
@@ -1056,7 +1054,9 @@ class PeerNames:
         if exe is None:
             return {}
         try:
-            r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5)
+            # 앱 번들 CLI 는 launchd 의 깨끗한 env 에서 GUI 를 띄우려다 실패한다 - CLI 로만 동작하게 한다(실측)
+            r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5,
+                               env=dict(os.environ, TAILSCALE_BE_CLI="1"))
             data = json.loads(r.stdout) if r.returncode == 0 else {}
         except (OSError, ValueError, subprocess.SubprocessError):
             return {}
