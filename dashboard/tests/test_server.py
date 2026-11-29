@@ -1536,3 +1536,17 @@ def test_fallback_accepts_existing_legacy_reserved_label(client, app):
     # 새 등록(add)은 여전히 예약어를 거부한다
     code, body = client.post("/api/add", {"label": "fallback", "token": "x"}, WRITE)
     assert code == 400
+
+
+@pytest.mark.parametrize("model,tokens,usd", [
+    ("claude-opus-5-5", {"input": 10**6}, 4.0),          # 5.5 는 5 와 단가가 다르다 - 자기 항목이 이겨야 한다
+    ("claude-opus-5-20260101", {"input": 10**6}, 5.0),
+    ("claude-sonnet-5-5", {"cache_read": 10**6}, 0.1),
+    ("claude-fable-5-2", {"output": 10**6}, 40.0),
+    ("claude-opus-4-8", {"output": 10**6}, 25.0),
+    ("claude-opus-4-1-20250805", {"input": 10**6}, 15.0),
+    ("claude-haiku-5-5", {"input": 50_000, "cache_read": 40_000}, 0.0054),   # 10만 이하 기본 단가
+    ("claude-haiku-5-5", {"input": 50_000, "cache_read": 60_000}, 0.028),    # 10만 초과는 요청 전체가 장문 단가
+])
+def test_pricing_table_current_models(model, tokens, usd):
+    assert srv.entry_cost(model, tokens, None) == pytest.approx(usd)

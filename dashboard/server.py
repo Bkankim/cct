@@ -319,23 +319,36 @@ def read_live(path: str | Path, fake: bool = False) -> dict:
 # ---------------------------------------------------------------- 히스토리·토큰 저장소
 
 # 모델 단가 (USD / MTok). 최장 프리픽스 매칭이라 파생 ID 를 포괄한다
-# (claude-fable-5-1 -> claude-fable-5, claude-haiku-4-5-20251001 -> claude-haiku-4-5).
+# (claude-opus-4-5-20251101 -> claude-opus-4-5, claude-sonnet-4-6 -> claude-sonnet-4).
+# 세대가 바뀌면 단가도 바뀌므로 새 모델은 꼭 자기 항목을 둔다 - 없으면 짧은 프리픽스
+# (claude-opus-5-5 -> claude-opus-5)의 옛 단가로 조용히 계산된다.
 # 캐시 쓰기는 5m(1.25x input)/1h(2x input)를 분리 과금한다 - 실측상 cache write 의
 # 85~100% 가 1h 라서 5m 단가 일괄 적용(ccusage/LiteLLM 방식)은 큰 과소평가가 된다.
+# long: 프롬프트(input+캐시 쓰기+캐시 읽기)가 over 토큰을 넘는 요청에 쓰는 단가(Haiku 5.5).
 # 단가표가 바뀌면 pricing_version 이 달라져 다음 스캔에서 전체 재집계된다.
-# 출처: platform.claude.com pricing/models overview (2026-09-17 확인),
-#       fable 5 는 anthropic.com 발표 페이지. opus-4-8 은 공시 미확인 - Opus 4 계열 추정.
-PRICING: dict[str, dict[str, float]] = {
-    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_write_5m": 6.25,
-                      "cache_write_1h": 10.0, "cache_read": 0.5},
-    "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_write_5m": 12.5,
-                       "cache_write_1h": 20.0, "cache_read": 1.0},
-    "claude-sonnet-5": {"input": 2.0, "output": 10.0, "cache_write_5m": 2.5,
-                        "cache_write_1h": 4.0, "cache_read": 0.2},
-    "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cache_write_5m": 1.25,
-                         "cache_write_1h": 2.0, "cache_read": 0.1},
-    "claude-opus-4-8": {"input": 15.0, "output": 75.0, "cache_write_5m": 18.75,
-                        "cache_write_1h": 30.0, "cache_read": 1.5},
+# 출처: platform.claude.com/docs/en/about-claude/pricing (2026-11-29 확인).
+#       Mythos 계열은 모델 ID 공시를 못 찾아 넣지 않았다.
+def _p(inp: float, out: float, read: float) -> dict[str, float]:
+    return {"input": inp, "output": out, "cache_write_5m": inp * 1.25,
+            "cache_write_1h": inp * 2, "cache_read": read}
+
+
+PRICING: dict[str, dict[str, Any]] = {
+    "claude-fable-5-2": _p(8.0, 40.0, 0.2),
+    "claude-fable-5-1": _p(10.0, 50.0, 0.25),
+    "claude-fable-5": _p(10.0, 50.0, 1.0),
+    "claude-opus-5-5": _p(4.0, 20.0, 0.2),
+    "claude-opus-5": _p(5.0, 25.0, 0.5),
+    "claude-opus-4-8": _p(5.0, 25.0, 0.5),
+    "claude-opus-4-7": _p(5.0, 25.0, 0.5),
+    "claude-opus-4-6": _p(5.0, 25.0, 0.5),
+    "claude-opus-4-5": _p(5.0, 25.0, 0.5),
+    "claude-opus-4": _p(15.0, 75.0, 1.5),           # Opus 4 · 4.1 (retired)
+    "claude-sonnet-5-5": _p(2.0, 10.0, 0.1),
+    "claude-sonnet-5": _p(2.0, 10.0, 0.2),
+    "claude-sonnet-4": _p(3.0, 15.0, 0.3),          # Sonnet 4 · 4.5 · 4.6
+    "claude-haiku-5-5": {**_p(0.1, 0.5, 0.01), "long": {"over": 100_000, **_p(0.5, 2.5, 0.05)}},
+    "claude-haiku-4-5": _p(1.0, 5.0, 0.1),
 }
 
 
@@ -381,6 +394,11 @@ def entry_cost(model: str, tokens: dict[str, int], cost_usd: Any) -> float | Non
     price = price_for(model)
     if price is None:
         return None
+    long = price.get("long")
+    if isinstance(long, dict):
+        prompt = sum(tokens.get(k, 0) for k in ("input", "cache_5m", "cache_1h", "cache_read"))
+        if prompt > long.get("over", 0):
+            price = long
     return (
         tokens.get("input", 0) * price.get("input", 0.0)
         + tokens.get("output", 0) * price.get("output", 0.0)

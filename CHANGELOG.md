@@ -2,6 +2,12 @@
 
 ## Unreleased - account fallback
 
+- **Dashboard: pricing table updated for current models** (platform.claude.com pricing,
+  checked 2026-11-29). Adds Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1/5.2, and the Opus/Sonnet 4.x
+  lines; before this, 5.5/5.2 models were silently priced at their older prefix (Opus 5,
+  Sonnet 5, Fable 5) and Haiku 5.5 had no price at all. Fixes Opus 4.8 ($5/$25, was $15/$75).
+  Haiku 5.5 requests whose prompt (input + cache) exceeds 100k tokens use its long-context
+  prices. Token totals are re-aggregated on the next start.
 - **Dashboard: "write mode" is now called "edit mode" (편집 모드).** Only the label changes; the
   `X-CCT-Write` header and the `?write=1` URL stay the same.
 - **Dashboard: reorder account cards in edit mode.** Drag a card by its handle (⠿, shown only in

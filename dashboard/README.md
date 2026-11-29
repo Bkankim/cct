@@ -113,7 +113,7 @@ ccusage 처럼 Claude Code 세션 로그(`~/.claude/projects/**/*.jsonl`)를 읽
 - 집계 대상은 `type=="assistant"` 의 `message.usage` 뿐이다. `<synthetic>` 과 `isApiErrorMessage` 는 제외하고, sidechain(서브에이전트)은 실사용이라 포함한다.
 - 중복 제거는 `message.id + requestId` 전역 keep-first 다. 같은 응답이 content 블록 단위로 여러 줄 기록되고 세션 이어쓰기로 파일 간 복제도 있어, dedup 없이는 2배 이상 과대집계된다(실측).
 - 캐시 쓰기는 `usage.cache_creation` 의 5m/1h 분해값으로 나눠 과금한다. 실측상 캐시 쓰기의 85~100% 가 1h(2x 단가)라, 총량에 5m 단가를 일괄 적용하는 방식(ccusage/LiteLLM)은 크게 과소평가된다.
-- 단가표는 server.py 의 `PRICING` 상수(출처 주석 포함, USD/MTok)다. 미등록 모델은 비용 합계에서 빼고 화면에 "단가 미상 N건" 으로 알린다. 단가표가 바뀌면 다음 기동에서 전체를 재집계한다.
+- 단가표는 server.py 의 `PRICING` 상수(출처 주석 포함, USD/MTok)다. 새 모델은 자기 항목이 있어야 한다 - 없으면 이름 앞부분이 같은 옛 모델 단가로 계산된다. Haiku 5.5 는 프롬프트(입력+캐시)가 10만 토큰을 넘는 요청에 장문 단가를 쓴다. 미등록 모델은 비용 합계에서 빼고 화면에 "단가 미상 N건" 으로 알린다. 단가표가 바뀌면 다음 기동에서 전체를 재집계한다.
 - 스캔은 mtime+size 증분이다. 초회 전수는 약 3초(847MB · 1,100파일 실측), 이후에는 바뀐 파일만 다시 읽는다. `GET /api/tokens` 가 10분 넘게 낡은 스캔을 보면 백그라운드로 다시 돌고, 재스캔 버튼은 즉시 돈다.
 - Claude Code 로그 보존창은 약 30일이라 원본은 사라진다. DB 적재분은 파일이 지워져도 남아 그 너머의 이력 저장소가 된다.
 
