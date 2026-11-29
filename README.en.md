@@ -65,6 +65,8 @@ A `setup-token` is the current mechanism for long-lived use, but its lifetime an
 | `cct fp [label]` / `cct who [label]` | Detect duplicate accounts from real-call fingerprints |
 | `cct usage [--json] [label\|--all]` | Subscription 5h/7d/7f utilization and reset time (probe ≤32 tokens). `--json` prints one JSON line per label (NDJSON) |
 | `cct label-of < token` | Print which wallet label the token on stdin belongs to, label only (offline). Used to attribute an outside service's logs to an account |
+| `cct svc-use <service> <label\|--clear>` | Set or clear the account an outside service uses (offline). See the `auth/` convention under "Outside services" below |
+| `cct svc-ls [--json]` | List services that accept an account and the label each one uses, with state `ok`, `unmatched`, or `unset` (offline) |
 | `cct fallback [--json]` | Fallback order (included, excluded, blocked with release time) and running sessions launched by cct (offline) |
 | `cct fallback order <label>... \| --reset` | Include only the given labels, in that order, and exclude the rest / include everything in name order |
 | `cct fallback switch <label> <run-id>... \| --all` | Force running sessions onto that account (breaks their prompt cache) |
@@ -74,7 +76,7 @@ A `setup-token` is the current mechanism for long-lived use, but its lifetime an
 Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z0-9_]*`.<br>
 Subcommand names (including `fallback`) cannot be registered as new labels. Launch a `fallback` label registered earlier with `cct run fallback`.
 
-**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token, `fallback switch` to a blocked account, a run skipped because it is not running), and `2` usage or label-format error (including unknown or duplicate labels in `fallback order`). Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Four exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`. `cct label-of` returns `0` on a match, `1` on no match (also when the wallet is missing or empty), `2` on a usage error, and `3` when the wallet cannot be read (a symlink or not a regular file).
+**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token, `fallback switch` to a blocked account, a run skipped because it is not running), and `2` usage or label-format error (including unknown or duplicate labels in `fallback order`). Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Four exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`. `cct label-of` returns `0` on a match, `1` on no match (also when the wallet is missing or empty), `2` on a usage error, and `3` when the wallet cannot be read (a symlink or not a regular file). `cct svc-use` returns `0` on success, `1` on failure (no token for the label, the service has no `auth/` or it is a symlink, a write failed), and `2` on a usage or format error.
 
 ### Defaults and environment variables
 
@@ -143,7 +145,14 @@ Clicking an account card opens its detail view: per-window utilization, limit-hi
 **Outside services.** A service that uses a cct account token (for example the claude CLI a memory server launches) can have its usage attributed to that account with real token counts. The service writes two things under `~/.claude/cct-services/<name>/` (`<name>` is `[a-z0-9_-]{1,32}`, directories `700`, files `600`); the dashboard (path changed with `--services-dir`) reads them and shows the share as `<name> · 서비스` in the "where" bar.
 
 - `projects/**/*.jsonl`: Claude Code transcript format. Allowed keys are only the top-level `type`, `timestamp`, `sessionId`, `requestId`, `uuid`, `isApiErrorMessage`, `error`, `model`, `costUSD`, `cwd`, `gitBranch`, `quotaLimits` (inside: `rateLimitType`, `resetsAt`) and `message.id`, `message.model`, `message.usage`. No body text (`content`, `toolUseResult`, `aiTitle`, ...). Keep the original line order and produce the same copy from the same source every time.
-- `sessions.jsonl`: `{"ts":<epoch>,"session_id":"<ID>","label":"<label>","origin":"svc:<name>"}`. Lines whose `origin` does not match their own folder name are dropped. Pick the label by matching the token with `cct label-of`.
+- `sessions.jsonl`: `{"ts":<epoch>,"session_id":"<ID>","label":"<label>","origin":"svc:<name>"}`. Lines whose `origin` does not match their own folder name are dropped. Pick the label from the `assign.jsonl` record below (by session start time) when there is one, otherwise by matching the token with `cct label-of`.
+
+**Choosing a service's account.** A service can use the account picked in cct instead of a fixed token. A service that creates `<name>/auth/` (folder `700`) accepts an account; cct never creates that folder. Pick the account with `cct svc-use <name> <label>` or with the `<name> · <label>` button at the top of the dashboard (edit mode).
+
+- `auth/token` (`600`): the chosen account's setup-token on one line. cct writes a temporary `.token.XXXXXX` in the same folder and replaces the file with `mv`. The service reads the file on every call. `--clear` removes it (the service goes back to its own default).
+- `assign.jsonl` (`600`): every choice appends `{"ts":<epoch>,"label":"<label>"}`, and every clear appends `{"ts":<epoch>,"label":null}`. No token is written. The service uses these records to attribute each session to the account in use at that time.
+- `cct svc-ls` matches `auth/token` against the wallet: `ok` (match), `unmatched` (differs from the wallet, for example after re-issuing), or `unset` (nothing chosen). `cct add` does not update `auth/token`, so choose again when you see `unmatched`.
+- cct never switches a service's account based on utilization or 429s, and the fallback order does not apply to services.
 
 If the same session ID is also in `cct-sessions.jsonl`, that (human) record wins. Service records never move the "tracking started" point earlier. Symlinks are not followed at any level. Limits: the account detail only looks at service sessions that started no earlier than one day before the query range (service sessions are assumed to be one short call each). Lines written with a label that was later renamed with `cct rename` are not followed (the same holds for `cct-sessions.jsonl`).
 
@@ -196,6 +205,7 @@ Removing or renaming the active account treats wallet and active-state changes a
 - Treat a setup-token with the same sensitivity as an account password. Revoke or reissue an exposed token for that account, then replace it with `cct add <label>`.
 - Portability uses a plaintext wallet. Mode `600` limits ordinary access by other local users, but it does not stop administrators, malware, a compromised user account, or disk theft. Pair it with at-rest encryption such as macOS FileVault, Linux full-disk encryption, or Windows BitLocker.
 - `tokens.env.bak` is as sensitive as the primary wallet. Protect it in backups, snapshots, and diagnostic bundles.
+- For a service chosen with `cct svc-use`, `~/.claude/cct-services/<name>/auth/token` is a second plaintext copy of a wallet token, read by that service (a container, for example). Protect it like the wallet, and remove it with `cct svc-use <name> --clear` when it is not needed.
 - On WSL2, keep the wallet under the Linux home directory at `~/.claude`. Avoid `/mnt/c`, where Linux `chmod 600` semantics may be weakened.
 - Do not expose tokens on shared computers, public CI, shell traces (`set -x`), process arguments, or logs. `status` and `doctor` neither print tokens nor validate them over the network.
 - Expiry and server-side revocation are normal operational events. cct does not store OAuth refresh state or reauthenticate automatically, so issue a new setup-token for the affected account.

@@ -65,6 +65,8 @@ cct personal                  # personal 계정으로 전환
 | `cct fp [라벨]` / `cct who [라벨]` | 실제 호출의 계정 지문으로 중복 계정 점검 |
 | `cct usage [--json] [라벨\|--all]` | 구독 5h/7d/7f 사용률과 리셋 시각 (프로브 ≤32토큰). `--json`은 라벨당 JSON 한 줄(NDJSON) |
 | `cct label-of < 토큰` | stdin으로 받은 토큰이 지갑의 어느 라벨인지 라벨만 출력 (오프라인). 외부 서비스 기록을 계정에 귀속할 때 쓴다 |
+| `cct svc-use <서비스> <라벨\|--clear>` | 외부 서비스가 쓸 계정을 지정·해제 (오프라인). 아래 "외부 서비스 기록"의 `auth/` 규약 |
+| `cct svc-ls [--json]` | 계정 지정을 받는 서비스와 지금 지정된 라벨·상태(`ok`·`unmatched`·`unset`) (오프라인) |
 | `cct fallback [--json]` | 폴백 순서(포함·제외·막힘과 해제 시각)와 cct로 켠 실행 중 세션 (오프라인) |
 | `cct fallback order <라벨>... \| --reset` | 준 라벨만 그 순서로 포함하고 나머지는 제외 / 이름순 전체 포함 |
 | `cct fallback switch <라벨> <런ID>... \| --all` | 실행 중 세션을 그 계정으로 강제 전환 (캐시가 깨짐) |
@@ -74,7 +76,7 @@ cct personal                  # personal 계정으로 전환
 라벨은 소문자 영문, 숫자, 밑줄만 허용한다: `[a-z0-9_][a-z0-9_]*`.<br>
 서브커맨드 이름(`fallback` 포함)은 라벨로 새로 등록할 수 없다. 이전에 등록한 `fallback` 라벨은 `cct run fallback`으로 실행한다.
 
-**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정으로 `fallback switch`, 실행 중이 아니라 건너뛴 런), `2` 사용법·라벨 형식 오류(`fallback order`의 미등록·중복 라벨 포함)다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 넷이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다. `cct label-of`는 일치 `0`, 불일치(지갑이 없거나 비어 있어도) `1`, 사용법 `2`, 지갑을 읽을 수 없음(심링크·일반 파일 아님) `3`이다.
+**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정으로 `fallback switch`, 실행 중이 아니라 건너뛴 런), `2` 사용법·라벨 형식 오류(`fallback order`의 미등록·중복 라벨 포함)다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 넷이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다. `cct label-of`는 일치 `0`, 불일치(지갑이 없거나 비어 있어도) `1`, 사용법 `2`, 지갑을 읽을 수 없음(심링크·일반 파일 아님) `3`이다. `cct svc-use`는 성공 `0`, 실패(라벨에 토큰 없음, 서비스에 `auth/`가 없거나 심링크, 쓰기 실패) `1`, 사용법·형식 오류 `2`다.
 
 ### 기본 동작과 환경 변수
 
@@ -143,7 +145,14 @@ uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(실�
 **외부 서비스 기록.** cct 계정 토큰을 쓰는 서비스(예: 메모리 서버가 띄우는 claude CLI)의 사용도 실제 토큰으로 그 계정에 귀속할 수 있다. 서비스 쪽이 `~/.claude/cct-services/<이름>/`(`<이름>`은 `[a-z0-9_-]{1,32}`, 폴더 `700`·파일 `600`)에 두 가지를 쓰면 대시보드(`--services-dir`로 경로 변경)가 함께 읽고, "어디서" 막대에 `<이름> · 서비스`로 따로 보인다.
 
 - `projects/**/*.jsonl`: Claude Code 대화 기록 형식. 남겨도 되는 키는 최상위 `type`, `timestamp`, `sessionId`, `requestId`, `uuid`, `isApiErrorMessage`, `error`, `model`, `costUSD`, `cwd`, `gitBranch`, `quotaLimits`(안은 `rateLimitType`, `resetsAt`)와 `message`의 `id`, `model`, `usage`뿐이다. 본문(`content`, `toolUseResult`, `aiTitle` 등)은 넣지 않는다. 줄 순서는 원본을 지키고 같은 원본에서는 늘 같은 사본을 만든다.
-- `sessions.jsonl`: `{"ts":<epoch>,"session_id":"<ID>","label":"<라벨>","origin":"svc:<이름>"}`. `origin`이 자기 폴더 이름과 다른 줄은 버린다. 라벨은 `cct label-of`로 토큰을 대조해 정한다.
+- `sessions.jsonl`: `{"ts":<epoch>,"session_id":"<ID>","label":"<라벨>","origin":"svc:<이름>"}`. `origin`이 자기 폴더 이름과 다른 줄은 버린다. 라벨은 아래 `assign.jsonl`의 지정 기록(세션 시작 시각 기준)이 있으면 그것으로, 없으면 `cct label-of`로 토큰을 대조해 정한다.
+
+**서비스 계정 지정.** 서비스가 cct 계정을 고정값이 아니라 cct에서 고른 계정으로 쓰게 할 수 있다. 서비스 쪽이 `<이름>/auth/`(폴더 `700`)를 만들어 두면 지정을 받는다는 뜻이고, cct는 이 폴더를 만들지 않는다. `cct svc-use <이름> <라벨>` 또는 대시보드 상단의 `<이름> · <라벨>` 버튼(편집 모드)으로 고른다.
+
+- `auth/token`(`600`): 지정한 계정의 setup-token 한 줄. 같은 폴더의 임시 파일 `.token.XXXXXX`에 쓴 뒤 `mv`로 바꾼다. 서비스는 호출마다 이 파일을 읽는다. `--clear`는 이 파일을 지운다(서비스 자기 기본값으로 돌아감).
+- `assign.jsonl`(`600`): 지정할 때마다 `{"ts":<epoch>,"label":"<라벨>"}`, 해제할 때 `{"ts":<epoch>,"label":null}`을 덧붙인다. 토큰은 적지 않는다. 서비스는 이 기록으로 세션을 그 시각의 계정에 귀속한다.
+- `cct svc-ls`는 `auth/token`을 지갑과 대조해 `ok`(일치), `unmatched`(재발급 뒤처럼 지갑과 다름), `unset`(지정 없음)을 보여 준다. `cct add`로 토큰을 바꿔도 `auth/token`은 따라가지 않으므로 `unmatched`가 보이면 다시 지정한다.
+- 사용률이나 429를 보고 서비스 계정을 바꾸지 않는다. 폴백 순서도 서비스에는 적용하지 않는다.
 
 같은 세션ID가 `cct-sessions.jsonl`에도 있으면 그쪽(사람 기록)이 이긴다. 서비스 기록은 "기록 시작 시점"을 앞당기지 않는다. 어느 단계든 심링크는 따라가지 않는다. 한계: 계정 상세는 조회 범위 하루 전 이후에 시작한 서비스 세션만 본다(서비스 세션은 호출 하나라 짧다는 전제). `cct rename` 뒤 옛 라벨로 적힌 줄은 따라가지 않는다(`cct-sessions.jsonl`도 같다).
 
@@ -196,6 +205,7 @@ cct doctor
 - setup-token은 계정 비밀번호와 같은 민감도로 취급한다. 노출된 토큰은 해당 계정에서 폐기하거나 재발급하고 `cct add <라벨>`로 교체한다.
 - 휴대성을 위해 지갑은 평문으로 저장된다. mode `600`은 다른 로컬 사용자의 일반 접근을 제한하지만 관리자, 악성 코드, 손상된 계정, 디스크 탈취를 막지 못한다. macOS FileVault, Linux 전체 디스크 암호화, Windows BitLocker 같은 at-rest 암호화를 함께 사용한다.
 - `tokens.env.bak`도 원본과 같은 비밀이다. 백업·스냅샷·진단 자료에 포함할 때 동일하게 보호한다.
+- `cct svc-use`로 지정한 서비스의 `~/.claude/cct-services/<이름>/auth/token`은 지갑 토큰의 두 번째 평문 사본이고, 그 서비스(컨테이너 등)가 읽는다. 지갑과 같은 수준으로 보호하고, 쓰지 않으면 `cct svc-use <이름> --clear`로 지운다.
 - WSL2에서는 지갑을 Linux 홈의 `~/.claude`에 둔다. `/mnt/c`는 Linux `chmod 600` 의미가 약해질 수 있으므로 사용하지 않는다.
 - 공유 PC, 공개 CI, 셸 trace(`set -x`), 프로세스 인자, 로그에 토큰을 노출하지 않는다. `status`와 `doctor`는 토큰을 출력하거나 네트워크로 검증하지 않는다.
 - 만료나 서버 측 폐기는 정상적인 운영 사건이다. cct는 OAuth refresh를 보관하거나 자동 재인증하지 않으므로 해당 계정의 setup-token을 다시 발급해야 한다.

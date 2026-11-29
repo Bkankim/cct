@@ -1424,10 +1424,13 @@ class Cct:
     zsh -l -c / zsh -i 는 .zshrc 를 읽지 않아 cct 함수가 없다(PLAN 8 함정).
     """
 
-    def __init__(self, cct_path: str | Path, home: str | Path | None = None):
+    def __init__(self, cct_path: str | Path, home: str | Path | None = None,
+                 services_dir: str | Path | None = None):
         self.cct_path = str(cct_path)
         self.home = str(home or Path.home())
         self.fake = False
+        # cct svc-use/svc-ls 가 볼 서비스 폴더. 대시보드 --services-dir 과 같은 값을 펼쳐서 넘긴다.
+        self.services_dir = str(Path(services_dir).expanduser()) if services_dir else None
 
     def base_env(self) -> dict:
         # 서버 자신의 env(특히 ANTHROPIC_*, CLAUDE_*)를 상속시키지 않는다.
@@ -1438,6 +1441,7 @@ class Cct:
             "LC_ALL": "C",
             "TERM": "dumb",
             "CCT_STICKY": "0",
+            **({"CCT_SERVICES_DIR": self.services_dir} if self.services_dir else {}),
         }
 
     def build_env(self, env_extra: dict | None = None) -> dict:
@@ -1537,6 +1541,30 @@ class Cct:
         r = self.run(["fallback", "unblock", label, "--json"])
         return parse_json_tail(r.out), r
 
+    # -- 외부 서비스 계정 지정(오프라인). 토큰은 cct 가 서비스 폴더에 쓰고 여기로는 오지 않는다.
+    def svc_ls(self) -> tuple[list[dict] | None, CctResult]:
+        r = self.run(["svc-ls", "--json"])
+        if r.rc != 0:
+            return None, r
+        rows = []
+        for line in r.out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(obj, dict) and isinstance(obj.get("name"), str)
+                    and SERVICE_NAME_RE.match(obj["name"])
+                    and obj.get("state") in ("ok", "unmatched", "unset")
+                    and (obj.get("label") is None or label_format_ok(obj.get("label")))):
+                rows.append({"name": obj["name"], "label": obj.get("label"), "state": obj["state"]})
+        return rows, r
+
+    def svc_use(self, name: str, label: str | None) -> CctResult:
+        return self.run(["svc-use", name, label if label else "--clear"])
+
 
 class FakeCct(Cct):
     """픽스처 기반 가짜 cct. run() 만 갈아끼워 파서·상위 로직은 실경로와 같은 길을 탄다.
@@ -1591,6 +1619,7 @@ class FakeCct(Cct):
             for b in fb.get("blocked", [])
         }
         self.fb_runs: list[dict] = []
+        self.svc: dict[str, str | None] = {"memsvc": self.order[0] if self.order else None}
         for r in fb.get("runs", []):
             self.fb_runs.append({
                 "run": r["run"], "session": r.get("session"), "label": r["label"],
@@ -1704,7 +1733,42 @@ class FakeCct(Cct):
             return self._rename(rest)
         if cmd == "fallback":
             return self._fallback(rest)
+        if cmd == "svc-ls":
+            return self._svc_ls(rest)
+        if cmd == "svc-use":
+            return self._svc_use(rest)
         return 2, "", "알 수 없는 명령"
+
+    # 픽스처 서비스 하나(중립 이름). 지정 상태만 메모리에 둔다.
+    def _svc_ls(self, rest: list[str]) -> tuple[int, str, str]:
+        if rest not in ([], ["--json"]):
+            return 2, "", "사용법: cct svc-ls [--json]"
+        lines = []
+        for name, label in sorted(self.svc.items()):
+            if label is None:
+                lines.append({"name": name, "label": None, "state": "unset"})
+            elif label in self.accounts and self.accounts[label]["has_token"]:
+                lines.append({"name": name, "label": label, "state": "ok"})
+            else:
+                lines.append({"name": name, "label": None, "state": "unmatched"})
+        return 0, "".join(json.dumps(x) + "\n" for x in lines), ""
+
+    def _svc_use(self, rest: list[str]) -> tuple[int, str, str]:
+        if len(rest) != 2 or not SERVICE_NAME_RE.match(rest[0]):
+            return 2, "", "사용법: cct svc-use <서비스> <라벨|--clear>"
+        name, label = rest
+        if label != "--clear" and not valid_label(label):
+            return 2, "", "❌ 라벨 형식 오류"
+        if name not in self.svc:
+            return 1, "", "❌ '%s' 서비스가 계정 지정을 받지 않음" % name
+        if label == "--clear":
+            self.svc[name] = None
+            return 0, "✅ %s: 계정 지정 해제\n" % name, ""
+        acc = self.accounts.get(label)
+        if acc is None or not acc["has_token"]:
+            return 1, "", "❌ '%s' 계정 토큰 없음" % label
+        self.svc[name] = label
+        return 0, "✅ %s → %s\n" % (name, label), ""
 
     def _check_one(self, label: str) -> tuple[int, str, str]:
         if not valid_label(label):
@@ -2706,6 +2770,30 @@ class App:
             return self._cct_err(r)
         return 200, {"ok": True, "fallback": data}
 
+    def api_services(self) -> tuple[int, dict]:
+        rows, r = self.cct.svc_ls()
+        if rows is None:
+            return self._cct_err(r)
+        return 200, {"services": rows}
+
+    def api_svc_use(self, body: dict) -> tuple[int, dict]:
+        name = body.get("service")
+        if not isinstance(name, str) or not SERVICE_NAME_RE.match(name):
+            return self._err(400, "bad_request", "서비스 이름은 [a-z0-9_-] 1~32자여야 합니다")
+        if body.get("clear") is True:
+            label = None
+        else:
+            label, err = self._require_label(body, existing=True)
+            if err:
+                return err
+        r = self.cct.svc_use(name, label)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc != 0:
+            return self._cct_err(r)
+        rows, _ = self.cct.svc_ls()
+        return 200, {"ok": True, "message": r.message, "services": rows or []}
+
     def api_settings(self, body: dict) -> tuple[int, dict]:
         """부분 갱신: auto_min / alert_warn / alert_crit / notify 중 온 것만 검증해 반영한다."""
         touched = False
@@ -3172,7 +3260,8 @@ class App:
 # ---------------------------------------------------------------- HTTP
 
 WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename", "/api/hide", "/api/card-order",  # X-CCT-Write: 1 필요
-               "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock"}
+               "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock",
+               "/api/svc-use"}
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -3315,6 +3404,10 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = self.app.api_fallback()
             self._send(code, payload)
             return
+        if path == "/api/services":
+            code, payload = self.app.api_services()
+            self._send(code, payload)
+            return
         if path.startswith("/api/"):
             self._error(404, "not_found", "없는 엔드포인트입니다")
             return
@@ -3363,6 +3456,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = app.api_fallback_switch(body)
             elif path == "/api/fallback/unblock":
                 code, payload = app.api_fallback_unblock(body)
+            elif path == "/api/svc-use":
+                code, payload = app.api_svc_use(body)
             elif path == "/api/settings":
                 code, payload = app.api_settings(body)
             elif path == "/api/tokens/scan":
@@ -3619,7 +3714,7 @@ def main(argv: list[str] | None = None) -> int:
         default_live = fixtures / "orca-usage-cache.json"
         default_db = Path("~/.claude/cct-dash-data.fake.sqlite3").expanduser()
     else:
-        cct = Cct(args.cct)
+        cct = Cct(args.cct, services_dir=args.services_dir)
         default_state = Path("~/.claude/cct-dash-state.json").expanduser()
         default_live = Path("~/.claude/orca-usage-cache.json").expanduser()
         default_db = Path("~/.claude/cct-dash-data.sqlite3").expanduser()

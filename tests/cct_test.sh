@@ -197,6 +197,78 @@ test_label_of(){
   rm -rf "$sb"
 }
 
+# 서비스 계정 지정: cct svc-use / svc-ls 가 <서비스>/auth/token 과 assign.jsonl 을 다룬다.
+test_svc(){
+  echo "== cct svc-use / svc-ls =="
+  local sb sh out svc
+  sb="$(mktemp -d)"; mkdir -p "$sb/home"
+  printf 'CCT_TOKEN_ALPHA=tok-svc-alpha-1\nCCT_TOKEN_BETA="tok-svc-beta-2"\n' > "$sb/tokens.env"
+  chmod 600 "$sb/tokens.env"
+  sv(){ # $1 셸, 나머지 = cct 인자  -> "rc|stdout+stderr"
+    local s="$1" o r; shift
+    # shellcheck disable=SC2016  # $1 은 안쪽 셸이 푼다
+    o="$(env -i HOME="$sb/home" PATH="/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$sb/tokens.env" \
+      CCT_SERVICES_DIR="$sb/svc" "$s" -f -c '. "$1"; shift; cct "$@"' sv "$REPO/cct.sh" "$@" 2>&1)"; r=$?
+    printf '%s|%s' "$r" "$o"
+  }
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || { echo "  ($sh 없음 - 건너뜀)"; continue; }
+    rm -rf "$sb/svc"; mkdir -p "$sb/svc/memsvc/auth"; chmod 700 "$sb/svc/memsvc" "$sb/svc/memsvc/auth"
+    svc="$sb/svc/memsvc"
+    out="$(sv "$sh" svc-use memsvc beta)"
+    chk "[$sh] svc-use 성공 rc=0" "0" "${out%%|*}"
+    chk_not_has "[$sh] svc-use 출력에 토큰 없음" "tok-svc-" "$out"
+    chk "[$sh] auth/token = 지갑의 beta 값" "tok-svc-beta-2" "$(cat "$svc/auth/token" 2>/dev/null)"
+    chk "[$sh] auth/token mode 600" "600" "$(wallet_mode "$svc/auth/token" 2>/dev/null)"
+    chk_has "[$sh] assign.jsonl 마지막 줄 라벨 beta" '"label":"beta"' "$(tail -1 "$svc/assign.jsonl" 2>/dev/null)"
+    chk "[$sh] assign.jsonl mode 600" "600" "$(wallet_mode "$svc/assign.jsonl" 2>/dev/null)"
+    chk "[$sh] 임시 파일(.token.*)이 남지 않음" "" "$(find "$svc/auth" -mindepth 1 ! -name token)"
+    out="$(sv "$sh" svc-ls --json)"
+    chk "[$sh] svc-ls --json ok" '0|{"name":"memsvc","label":"beta","state":"ok"}' "$out"
+    printf 'tok-svc-reissued-9\n' > "$svc/auth/token"
+    out="$(sv "$sh" svc-ls --json)"
+    chk "[$sh] svc-ls --json 지갑과 다르면 unmatched" '0|{"name":"memsvc","label":null,"state":"unmatched"}' "$out"
+    chk_not_has "[$sh] svc-ls 출력에 토큰 없음" "tok-svc-" "$(sv "$sh" svc-ls)"
+    out="$(sv "$sh" svc-use memsvc --clear)"
+    chk "[$sh] --clear rc=0" "0" "${out%%|*}"
+    chk "[$sh] --clear 뒤 토큰 파일 없음" "no" "$([ -e "$svc/auth/token" ] && echo yes || echo no)"
+    chk_has "[$sh] --clear 는 label:null 줄" '"label":null' "$(tail -1 "$svc/assign.jsonl")"
+    out="$(sv "$sh" svc-ls --json)"
+    chk "[$sh] svc-ls --json 지정 없음 unset" '0|{"name":"memsvc","label":null,"state":"unset"}' "$out"
+    mkdir -p "$sb/svc/plain"   # auth/ 없는 서비스 폴더는 목록에 없다
+    chk "[$sh] auth/ 없는 서비스는 svc-ls 에 없음" "1" "$(sv "$sh" svc-ls --json | grep -c '"name"')"
+    out="$(sv "$sh" svc-use plain alpha)"
+    chk "[$sh] auth/ 없는 서비스 rc=1" "1" "${out%%|*}"
+    out="$(sv "$sh" svc-use memsvc nolabel)"
+    chk "[$sh] 지갑에 없는 라벨 rc=1" "1" "${out%%|*}"
+    out="$(sv "$sh" svc-use Bad! alpha)"
+    chk "[$sh] 서비스 이름 형식 오류 rc=2" "2" "${out%%|*}"
+    out="$(sv "$sh" svc-use memsvc Alpha)"
+    chk "[$sh] 라벨 형식 오류 rc=2" "2" "${out%%|*}"
+    out="$(sv "$sh" svc-use memsvc)"
+    chk "[$sh] 인자 부족 rc=2" "2" "${out%%|*}"
+    mkdir -p "$sb/real-auth"; mkdir -p "$sb/svc/linked"; ln -s "$sb/real-auth" "$sb/svc/linked/auth"
+    out="$(sv "$sh" svc-use linked alpha)"
+    chk "[$sh] 심링크 auth rc=1" "1" "${out%%|*}"
+    chk "[$sh] 심링크 auth 대상에 아무것도 안 씀" "" "$(ls -A "$sb/real-auth")"
+    : > "$sb/elsewhere"; ln -s "$sb/elsewhere" "$svc/auth/token"
+    out="$(sv "$sh" svc-use memsvc alpha)"
+    chk "[$sh] 심링크 token rc=1" "1" "${out%%|*}"
+    chk "[$sh] 심링크 token 대상은 그대로" "" "$(cat "$sb/elsewhere")"
+    rm -f "$svc/auth/token"
+    # argv 누출: 외부 명령은 _cct_system 으로 불린다 - 그것을 기록용으로 덮어 인자에 토큰이 없는지 본다
+    : > "$sb/argv.log"
+    # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+    env -i HOME="$sb/home" PATH="/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$sb/tokens.env" CCT_SERVICES_DIR="$sb/svc" \
+      ARGV_LOG="$sb/argv.log" "$sh" -f -c '. "$1"; _cct_system(){ builtin printf "%s\n" "$*" >> "$ARGV_LOG"; command "$@"; }; cct svc-use memsvc alpha' sv "$REPO/cct.sh" >/dev/null 2>&1
+    chk "[$sh] argv 검사: 외부 명령이 실제로 불림" "yes" "$([ -s "$sb/argv.log" ] && echo yes || echo no)"
+    chk_not_has "[$sh] argv 검사: 외부 명령 인자에 토큰 없음" "tok-svc-" "$(cat "$sb/argv.log")"
+    chk "[$sh] argv 검사 실행도 토큰을 씀" "tok-svc-alpha-1" "$(cat "$svc/auth/token" 2>/dev/null)"
+  done
+  unset -f sv
+  rm -rf "$sb"
+}
+
 # SessionStart 훅: claude 가 세션을 열 때 {시각, 세션ID, 라벨, source} 한 줄을 남긴다.
 test_session_hook(){
   echo "== SessionStart 훅 =="
@@ -4223,12 +4295,13 @@ case "${1:-all}" in
   final4) test_final4_runtime_security ;;
   label)  test_label_env ;;
   label_of) test_label_of ;;
+  svc)    test_svc ;;
   hook)   test_session_hook ;;
   install-hook) test_install_hook ;;
   fallback) test_fallback ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_session_hook; test_install_hook; test_fallback ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_session_hook; test_install_hook; test_fallback ;;
+  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
 esac
 
 echo

@@ -16,6 +16,8 @@
 #   cct fp|who [라벨]           → 계정 지문 (실제 호출)
 #   cct usage [라벨|--all]      → 구독 사용량 5h/7d/7f(프리미엄) 사용률·리셋 (실제 호출, 기본 활성 라벨, --json 은 라벨당 JSON 한 줄)
 #   cct label-of < 토큰         → stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 일치 0/불일치 1/사용법 2/지갑 3)
+#   cct svc-use <서비스> <라벨|--clear> → 외부 서비스가 쓸 계정 지정·해제 (서비스 폴더 auth/token, 오프라인)
+#   cct svc-ls [--json]         → 계정 지정을 받는 서비스와 지정된 라벨 (오프라인)
 #   cct use <라벨>              → claude 실행 없이 활성(sticky) 라벨만 전환 (대시보드·스크립트용)
 #   cct active                  → 현재 활성(sticky) 라벨 표시
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
@@ -975,6 +977,116 @@ _cct_label_of() {
   builtin printf '%s\n' "$found"
 }
 
+# ── 외부 서비스 계정 지정 (svc-use / svc-ls) ─────────────────────────────
+# 서비스 폴더(<CCT_SERVICES_DIR>/<이름>/)에 서비스 쪽이 auth/ 를 만들어 두면, cct 가 고른 계정의
+# setup-token 을 auth/token(600)에 쓰고 assign.jsonl 에 {"ts","label"} 한 줄을 남긴다(토큰 없음).
+# 서비스는 호출마다 auth/token 을 읽어 그 계정을 쓴다. 어느 단계도 심링크는 따라가지 않는다.
+_cct_services_dir() { builtin printf '%s' "${CCT_SERVICES_DIR:-$HOME/.claude/cct-services}"; }
+
+_cct_svc_valid_name() {  # [a-z0-9_-]{1,32}
+  case "${1-}" in ""|*[!a-z0-9_-]*) return 1 ;; esac
+  [ "${#1}" -le 32 ]
+}
+
+# 계정 지정을 받는 서비스면 auth 폴더 경로를 출력한다. rc 1 = 지정을 받지 않음(없음·심링크·폴더 아님).
+_cct_svc_auth_dir() {
+  local root svc
+  root="$(_cct_services_dir)"; svc="$root/$1"
+  [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  [ -d "$svc" ] && [ ! -L "$svc" ] || return 1
+  [ -d "$svc/auth" ] && [ ! -L "$svc/auth" ] || return 1
+  builtin printf '%s' "$svc/auth"
+}
+
+# auth/token 원자 교체. 임시 파일은 같은 폴더의 .token.XXXXXX(서비스 쪽이 이 이름을 안다).
+# 토큰은 builtin printf 로만 쓴다 - 외부 명령 인자에 넣지 않는다.
+_cct_svc_write_token() (
+  auth="$1"; tok="$2"; f="$auth/token"; tmp=""
+  umask 077
+  [ -x /bin/rm ] || exit 1
+  trap '[ -z "$tmp" ] || /bin/rm -f -- "$tmp" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+  [ ! -L "$f" ] || exit 1
+  if [ -e "$f" ] && [ ! -f "$f" ]; then exit 1; fi
+  tmp="$(_cct_system mktemp "$auth/.token.XXXXXX" 2>/dev/null)" || exit 1
+  _cct_system chmod 600 "$tmp" 2>/dev/null || exit 1
+  builtin printf '%s\n' "$tok" > "$tmp" 2>/dev/null || exit 1
+  tok=""
+  _cct_system mv -f "$tmp" "$f" 2>/dev/null || exit 1
+  tmp=""
+)
+
+# assign.jsonl 에 덧붙일 수 있는 상태인지(심링크·일반 파일 아님·쓰기 불가면 rc 1). 토큰을 바꾸기 전에 본다.
+_cct_svc_log_ok() {
+  local f
+  f="$(_cct_services_dir)/$1/assign.jsonl"
+  [ ! -L "$f" ] || return 1
+  if [ -e "$f" ]; then [ -f "$f" ] && [ -w "$f" ]; else [ -w "$(_cct_services_dir)/$1" ]; fi
+}
+
+_cct_svc_log() {  # $1 서비스  $2 JSON 라벨 값("\"beta\"" 또는 null)
+  local f
+  f="$(_cct_services_dir)/$1/assign.jsonl"
+  _cct_svc_log_ok "$1" || return 1
+  ( umask 077; builtin printf '{"ts":%s,"label":%s}\n' "$(_cct_system date +%s)" "$2" >> "$f" ) 2>/dev/null || return 1
+  _cct_system chmod 600 "$f" 2>/dev/null
+}
+
+# 종료: 0 성공 / 1 실패(토큰 없음, 지정을 받지 않는 서비스, 쓰기 실패) / 2 사용법·형식 오류
+_cct_svc_use() {
+  local name="${1-}" label="${2-}" auth tok
+  [ "$#" -eq 2 ] || { echo "사용법: cct svc-use <서비스> <라벨|--clear>" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  [ "$label" = "--clear" ] || _cct_validate_label "$label" || return 2
+  auth="$(_cct_svc_auth_dir "$name")" || {
+    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    return 1
+  }
+  _cct_svc_log_ok "$name" || { echo "❌ 지정 기록을 쓸 수 없음(심링크·일반 파일 아님·쓰기 불가): $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
+  if [ "$label" = "--clear" ]; then
+    [ ! -L "$auth/token" ] || { echo "❌ 토큰 파일이 심링크: $auth/token" >&2; return 1; }
+    if [ -e "$auth/token" ]; then /bin/rm -f -- "$auth/token" 2>/dev/null || { echo "❌ 토큰 파일 삭제 실패: $auth/token" >&2; return 1; }; fi
+    _cct_svc_log "$name" null || { echo "❌ 지정 기록 실패: $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
+    echo "✅ $name: 계정 지정 해제 (서비스 기본값을 씀)"
+    return 0
+  fi
+  _cct_wallet_require_safe || return 1
+  tok="$(_cct_envtok "$(_cct_key "$label")")"
+  [ -n "$tok" ] || { echo "❌ '$label' 계정 토큰 없음" >&2; return 1; }
+  _cct_svc_write_token "$auth" "$tok" || { tok=""; echo "❌ 토큰 파일 쓰기 실패: $auth/token" >&2; return 1; }
+  tok=""
+  _cct_svc_log "$name" "\"$label\"" || {
+    echo "❌ 토큰은 바꿨지만 지정 기록 실패(사용량 귀속이 틀릴 수 있음): $(_cct_services_dir)/$name/assign.jsonl" >&2
+    return 1
+  }
+  echo "✅ $name → $label (서비스의 다음 호출부터)"
+}
+
+# 계정 지정을 받는 서비스와 지금 지정된 라벨(오프라인). 상태: ok / unmatched(지갑과 다름) / unset(지정 없음)
+_cct_svc_ls() {
+  local json=0 root name auth label state lrc
+  case "$#:${1-}" in 0:) ;; 1:--json) json=1 ;; *) echo "사용법: cct svc-ls [--json]" >&2; return 2 ;; esac
+  root="$(_cct_services_dir)"
+  _cct_wallet_require_safe || return 1   # 지갑을 못 읽으면 모든 서비스가 '지갑과 다름'으로 잘못 보인다
+  [ -d "$root" ] && [ ! -L "$root" ] || { [ "$json" -eq 1 ] || echo "  (계정 지정을 받는 서비스 없음)"; return 0; }
+  _cct_system ls -1 "$root" 2>/dev/null | while IFS= read -r name; do
+    _cct_svc_valid_name "$name" || continue
+    auth="$(_cct_svc_auth_dir "$name")" || continue
+    label=""; state="unset"
+    if [ -L "$auth/token" ]; then state="unmatched"
+    elif [ -f "$auth/token" ]; then
+      lrc=0; label="$(_cct_label_of < "$auth/token" 2>/dev/null)" || lrc=$?
+      case "$lrc" in 0) state="ok" ;; 2) label=""; state="unset" ;; *) label=""; state="unmatched" ;; esac   # 2 = 빈 토큰 파일
+    fi
+    if [ "$json" -eq 1 ]; then
+      if [ -n "$label" ]; then builtin printf '{"name":"%s","label":"%s","state":"%s"}\n' "$name" "$label" "$state"
+      else builtin printf '{"name":"%s","label":null,"state":"%s"}\n' "$name" "$state"; fi
+    else
+      builtin printf '  %-12s %-10s %s\n' "$name" "${label:--}" "$state"
+    fi
+  done
+}
+
 _cct_fp() {
   [ "$#" -le 1 ] || {
     echo "사용법: cct fp [라벨]" >&2
@@ -1309,6 +1421,8 @@ _cct_help() {
     "                                 --json 은 라벨당 JSON 한 줄(NDJSON) 출력 (대시보드·스크립트용)" \
     "  cct label-of < 토큰         stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 외부 서비스 귀속용)" \
     "                                 종료: 일치 0 / 불일치 1 / 사용법 2 / 지갑 읽기 불가 3" \
+    "  cct svc-use <서비스> <라벨|--clear>  외부 서비스가 쓸 계정 지정·해제 (오프라인)" \
+    "  cct svc-ls [--json]         계정 지정을 받는 서비스와 지정된 라벨 (오프라인)" \
     "  cct use <라벨>              claude 실행 없이 활성(sticky) 라벨만 전환 (열린 다른 셸은 cct refresh)" \
     "  cct active                  현재 sticky 활성 라벨 표시" \
     "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
@@ -3170,6 +3284,8 @@ cct() {
     fp|who)   shift; _cct_fp "$@"; return ;;
     usage)    shift; _cct_usage "$@"; return ;;
     label-of) shift; _cct_label_of "$@"; return ;;
+    svc-use)  shift; _cct_svc_use "$@"; return ;;
+    svc-ls)   shift; _cct_svc_ls "$@"; return ;;
     use)      shift; _cct_use "$@"; return ;;
     fallback) shift; _cct_fallback "$@"; return ;;
     off)      shift; [ "$#" -eq 0 ] || { echo "사용법: cct off" >&2; return 2; }; _cct_off; return ;;
