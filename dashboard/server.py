@@ -366,7 +366,7 @@ def month_start(now: int) -> int:
     return int(time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1)))
 
 
-TOKENS_SCHEMA = 3              # 3: 세션 제목·브랜치(session_meta) - 올리면 비용 재계산과 로그 재스캔
+TOKENS_SCHEMA = 4              # 3: 세션 제목·브랜치, 4: 중복 키는 완성본(출력이 큰 쪽) - 올리면 비용 재계산과 로그 재스캔
 ACCOUNT_BUCKET_SEC = 900       # 계정 상세 타임라인 막대 1칸(15분)
 WINDOW_5H_SEC = 5 * 3600
 
@@ -571,6 +571,14 @@ class DashDB:
                 "  cache_read, cost, at, session, project)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(uniq) DO UPDATE SET"
+                # 포크된 서브에이전트 로그는 부모의 마지막 응답을 출력 도중 상태(출력 토큰이 적은 값)로
+                # 같은 키에 담는다 - 출력 토큰이 더 큰 쪽이 완성본이라 그쪽 값으로 바꾼다(2026-11-29 실측).
+                "  input=CASE WHEN excluded.output > tokens_entries.output THEN excluded.input ELSE tokens_entries.input END,"
+                "  cache_5m=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cache_5m ELSE tokens_entries.cache_5m END,"
+                "  cache_1h=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cache_1h ELSE tokens_entries.cache_1h END,"
+                "  cache_read=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cache_read ELSE tokens_entries.cache_read END,"
+                "  cost=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cost ELSE tokens_entries.cost END,"
+                "  output=MAX(excluded.output, tokens_entries.output),"
                 "  at=COALESCE(tokens_entries.at, excluded.at),"
                 "  session=COALESCE(tokens_entries.session, excluded.session),"
                 "  project=COALESCE(tokens_entries.project, excluded.project)", rows)

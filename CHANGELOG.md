@@ -28,7 +28,11 @@
   Haiku 5.5 requests whose prompt (input + cache) exceeds 100k tokens use its long-context
   prices. On the next start, stored token rows are re-priced in place and the remaining logs are
   re-read; history whose source logs Claude Code already deleted is kept (it used to be wiped on
-  every pricing or schema change).
+  every pricing or schema change). When the same request appears twice (forked subagent logs copy
+  the parent's last response mid-stream), the completed one with more output tokens is kept.
+  Checked 2026-11-29 against an independent recomputation from the logs: identical per model over
+  29 days. Claude Code's own session counter runs about 4% higher because some background calls
+  (session titles, interrupted requests) leave no usage in the logs.
 - **Dashboard: "write mode" is now called "edit mode" (편집 모드).** Only the label changes; the
   `X-CCT-Write` header and the `?write=1` URL stay the same.
 - **Dashboard: reorder account cards in edit mode.** Drag a card by its handle (⠿, shown only in

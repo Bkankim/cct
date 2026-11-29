@@ -1307,6 +1307,16 @@ def test_rescan_fills_empty_columns_of_existing_rows(tmp_path, pricing):
     assert row == (1700, "s1")                                  # 채워진 칸은 덮어쓰지 않는다
 
 
+def test_duplicate_key_keeps_the_completed_response(tmp_path):
+    # 포크된 서브에이전트 로그가 부모 응답을 출력 도중 상태(출력 8)로 담는다 - 읽는 순서와 상관없이 완성본을 남긴다
+    for order in ((8, 7226), (7226, 8)):
+        db = srv.DashDB(tmp_path / ("db%d.sqlite3" % order[0]))
+        for out in order:
+            db.add_entries([("m:r", "2026-11-13", "claude-known-1", 3, out, 0, 0, 1000, out / 1e6)])
+        row = db.conn.execute("SELECT output, cost FROM tokens_entries WHERE uniq='m:r'").fetchone()
+        assert row == (7226, pytest.approx(7226 / 1e6))
+
+
 def test_external_slots_subtract_local_by_message_time():
     # 10:01 10% -> 10:05 20%, 로컬 10,000 토큰은 뒤 조회 뒤(10:12)에만 - 증가분 10%p 는 전부 외부
     base = 1_700_000_100 - 1_700_000_100 % 900
