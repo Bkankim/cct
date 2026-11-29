@@ -927,6 +927,9 @@ INSERT INTO auth_credentials VALUES ('openai', NULL);"
     "$(CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/no-active" sh "$REPO/cct-token.sh" >/dev/null 2>&1; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
   chk "ledger: off 면 기록 안 함" "3" \
     "$(CCT_TOKEN_LOG=off CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
+  chmod 644 "$sb/cct-token-log.jsonl"
+  CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
+  chk "ledger: 이미 있던 장부도 600 으로 맞춘다" "600" "$(wallet_mode "$sb/cct-token-log.jsonl" 2>/dev/null)"
   chk "ledger: 기록 실패해도 토큰은 나간다" "sk-bridge-material" \
     "$(CCT_TOKEN_LOG="$sb/no/such/dir/log" CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" 2>/dev/null)"
 

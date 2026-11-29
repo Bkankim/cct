@@ -887,12 +887,18 @@ def test_scanner_incremental_and_global_dedup(tmp_path, pricing):
     assert db.tokens_count() == 2                      # 전역 dedup
 
 
-def test_pricing_change_resets_tokens(tmp_path, pricing):
+def test_pricing_change_recosts_without_dropping_history(tmp_path, pricing):
+    # 원본 로그가 이미 지워진 행도 남아야 한다 - 이 DB 가 그 이력의 유일한 저장소다
     db = srv.DashDB(tmp_path / "db.sqlite3")
-    db.add_entries([("x", "2026-09-16", "m", 1, 1, 0, 0, 0, None)])
+    db.add_entries([("x", "2026-09-16", "claude-known-1", 1000, 100, 0, 0, 0, 99.0)])
+    db.set_file_meta(str(tmp_path / "gone.jsonl"), 1, 1)
     db.meta_set("pricing_version", "old")
     srv.TokenScanner(db, tmp_path / "none")
-    assert db.tokens_count() == 0                      # 단가표 변경 - 전체 재집계 예약
+    assert db.tokens_count() == 1
+    cost = db.conn.execute("SELECT cost FROM tokens_entries WHERE uniq='x'").fetchone()[0]
+    assert cost == pytest.approx((1000 * 3.0 + 100 * 15.0) / 1e6)    # 지금 단가표로 다시 계산
+    assert db.file_meta(str(tmp_path / "gone.jsonl")) is None          # 남은 로그는 다시 읽는다
+    assert db.meta_get("pricing_version") == srv.pricing_version()
 
 
 def test_tokens_payload_shape(app, pricing):
@@ -1164,7 +1170,7 @@ def test_account_splits_window_by_origin_and_titles(client, app, tmp_path, prici
         {"ts": now - 1000, "session_id": "s-pc", "label": "main", "source": "startup",
          "origin": "ssh:100.64.0.2"},
         {"ts": now - 500, "session_id": "s-pc", "label": "main", "source": "resume",
-         "origin": "local"},                                         # 첫 기록의 출처가 이긴다
+         "origin": "local"},                                         # resume 전(now-800) 메시지는 laptop 그대로
     ])
     app.sessions_file = tmp_path / "s.jsonl"
     app.peers = srv.PeerNames({"100.64.0.2": "laptop"})
@@ -1272,7 +1278,7 @@ def test_ledger_attributes_external_use_to_active_source(client, app, tmp_path, 
     app.db.record_usage("main", usage5(0.25, rc), at=t_ext + 900)  # 로컬 토큰 0, +20%p 전부 외부
     log = tmp_path / "cct-token-log.jsonl"
     log.write_text("\n".join(json.dumps(x) for x in [
-        {"ts": t_ext - 600, "label": "main", "from": "ssh:100.64.0.2", "caller": "Aside Daemon"},
+        {"ts": t_ext - 1200, "label": "main", "from": "ssh:100.64.0.2", "caller": "Aside Daemon"},
         {"ts": t_ext, "label": "alt5", "from": "local", "caller": "zsh"},          # 다른 계정
         {"ts": "bad", "label": "main", "from": "local"},                           # 깨진 줄
         {"ts": t_ext, "label": "main", "from": "ssh:1.2.3.4; x", "caller": "zsh"},  # 형식 밖
@@ -1283,9 +1289,94 @@ def test_ledger_attributes_external_use_to_active_source(client, app, tmp_path, 
     w = next(x for x in body["windows"] if x["active"])
     assert w["external_pct"] == pytest.approx(25.0)
     assert set(w["ext_split"]) == {"Aside (맥)"}                 # Aside 가 SSH 로 시켜도 맥에서 돈 것
-    assert 0 < w["ext_split"]["Aside (맥)"] <= 25.0
+    # 두 조회 사이에 관측된 +20%p 만 붙인다 - 첫 조회 전 5%p 는 시점을 몰라 바깥으로 남는다
+    assert w["ext_split"]["Aside (맥)"] == pytest.approx(20.0)
     assert any("Aside (맥)" in v for v in body["ext_attr"].values())
     assert app.ledger_source({"from": "ssh:100.64.0.2", "caller": "zsh"}) == "SSH 100.64.0.2 · 원격"
+
+
+def test_rescan_fills_empty_columns_of_existing_rows(tmp_path, pricing):
+    # 옛 스키마 DB 의 행(at·session 비어 있음)은 로그를 다시 읽을 때 칸만 채워진다(지우지 않는다)
+    db = srv.DashDB(tmp_path / "db.sqlite3")
+    db.add_entries([("a:1", "2026-09-16", "claude-known-1", 10, 1, 0, 0, 0, 0.1)])
+    db.add_entries([("a:1", "2026-09-16", "claude-known-1", 10, 1, 0, 0, 0, 0.1, 1700, "s1", "proj")])
+    row = db.conn.execute("SELECT at, session, project FROM tokens_entries WHERE uniq='a:1'").fetchone()
+    assert row == (1700, "s1", "proj") and db.tokens_count() == 1
+    db.add_entries([("a:1", "2026-09-16", "claude-known-1", 10, 1, 0, 0, 0, 0.1, 9999, "s2", "other")])
+    row = db.conn.execute("SELECT at, session FROM tokens_entries WHERE uniq='a:1'").fetchone()
+    assert row == (1700, "s1")                                  # 채워진 칸은 덮어쓰지 않는다
+
+
+def test_external_slots_subtract_local_by_message_time():
+    # 10:01 10% -> 10:05 20%, 로컬 10,000 토큰은 뒤 조회 뒤(10:12)에만 - 증가분 10%p 는 전부 외부
+    base = 1_700_000_100 - 1_700_000_100 % 900
+    samples = [(base + 60, 0.10), (base + 300, 0.20)]
+    local = [(base + 720, 10_000)]
+    slots = srv.external_slots(samples, local, 1000)
+    assert sum(slots.values()) == pytest.approx(10.0)
+    assert sum(srv.external_slots(samples, [(base + 200, 10_000)], 1000).values()) == 0   # 사이에 쓴 건 뺀다
+
+
+def test_ledger_attributes_even_without_local_calibration(client, app, tmp_path):
+    # 로컬 사용이 한 번도 없는 계정(장부 출처만 쓰는 계정)도 장부 귀속은 돼야 한다
+    now = srv.now_i()
+    rc = now + 3 * 3600
+    t1 = now - 2 * 3600
+    write_sessions(tmp_path / "s.jsonl", [{"ts": now - 40 * 3600, "session_id": "other",
+                                           "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("alt5", usage5(0.10, rc), at=t1 - 900)
+    app.db.record_usage("alt5", usage5(0.30, rc), at=t1 + 900)
+    log = tmp_path / "cct-token-log.jsonl"
+    log.write_text(json.dumps({"ts": t1 - 1200, "label": "alt5", "from": "local",
+                               "caller": "Aside Daemon"}) + "\n", encoding="utf-8")
+    app.token_log = log
+    _, body = client.get("/api/account?label=alt5&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert body["insights"]["tokens_per_pct"] is None
+    assert w["ext_split"].get("Aside (맥)") == pytest.approx(20.0)
+
+
+def test_external_unknown_when_token_scan_off(client, app, tmp_path):
+    now = srv.now_i()
+    write_sessions(tmp_path / "s.jsonl", [{"ts": now - 6 * 3600, "session_id": "x",
+                                           "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("main", usage5(0.30, now + 3600), at=now - 60)
+    app.tokens_enabled = False                                  # --no-tokens: requests=0 이 '안 씀'이 아니다
+    _, body = client.get("/api/account?label=main")
+    assert body["windows"][0]["external_pct"] is None
+    app.tokens_enabled = True
+    app.scanner = srv.TokenScanner(app.db, tmp_path / "none", enabled=False)   # 스캔이 한 번도 안 끝남
+    _, body = client.get("/api/account?label=main")
+    assert body["windows"][0]["external_pct"] is None
+
+
+def test_account_hides_windows_that_ended_before_the_period(client, app, tmp_path):
+    now = srv.now_i()
+    old_r7, cur_r7 = now - 10 * 86400, now + 4 * 86400        # 10일 전에 끝난 창, 지금 창
+    app.sessions_file = tmp_path / "s.jsonl"
+    write_sessions(app.sessions_file, [])
+    app.db.record_usage("main", usage7(1.0, old_r7), at=old_r7 - 3600)
+    app.db.record_usage("main", usage7(0.2, cur_r7), at=now - 60)
+    _, body = client.get("/api/account?label=main&days=7")
+    assert [w["reset"] for w in body["windows"]] == [cur_r7]
+    assert body["insights"]["limit_hits"] == 0                  # 기간 밖 한도 도달은 세지 않는다
+
+
+def test_window_kind_skips_weekly_blocked_probe():
+    # 주간 한도에 막힌 Max 도 5h 창이 빠진다 - 7d 100% 조회만 보고 Ultra 로 단정하지 않는다
+    max_ok = (1, 0.2, 0.6, None, 100, 200)
+    blocked = (2, None, 1.0, None, None, 200)
+    assert srv.window_kind([max_ok, blocked]) == "5h"
+    assert srv.window_kind([blocked]) == "7d"
+
+
+def test_tailnet_names_split_duplicate_hostnames():
+    data = {"Self": {"HostName": "mac", "DNSName": "mac.tail.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {"a": {"HostName": "laptop", "DNSName": "laptop.tail.ts.net.", "TailscaleIPs": ["100.64.0.2"]},
+                     "b": {"HostName": "laptop", "DNSName": "laptop-1.tail.ts.net.", "TailscaleIPs": ["100.64.0.3"]}}}
+    assert srv.tailnet_names(data) == {"100.64.0.1": "mac", "100.64.0.2": "laptop", "100.64.0.3": "laptop-1"}
 
 
 def test_session_origins_loader_rejects_bad_values(tmp_path):
@@ -1295,7 +1386,11 @@ def test_session_origins_loader_rejects_bad_values(tmp_path):
         {"ts": 1, "session_id": "b", "label": "main", "origin": "ssh:1.2.3.4; rm -rf"},
         {"ts": 1, "session_id": "c", "label": "main"},
     ])
-    assert srv.load_session_origins(f) == {"a": "ssh:100.64.0.9"}
+    got = srv.load_session_origins(f)
+    assert got == {"a": [(1, "ssh:100.64.0.9")], "b": [(1, None)], "c": [(1, None)]}
+    # resume 한 기기는 그 뒤 메시지에만 - 앞 메시지는 처음 출처(없으면 미상) 그대로
+    marks = [(100, None), (200, "ssh:100.64.0.9"), (300, "local")]
+    assert [srv.origin_at(marks, t) for t in (150, 250, 350, 50)] == [None, "ssh:100.64.0.9", "local", None]
     names = srv.PeerNames({})
     assert names.name("ssh:100.64.0.9") == "SSH 100.64.0.9" and names.name(None) == "Mac (출처 기록 전)"
 
