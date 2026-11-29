@@ -89,7 +89,7 @@ def test_active_card_has_force_switch_instead_of_copy(tmp_path):
     a["active"] = True
     html = render_cards(tmp_path, [a])["main"]
     assert 'data-act="fb-force"' in html and "강제 전환" in html
-    assert "data-needs-write" in html            # 쓰기 모드가 아니면 비활성
+    assert "data-needs-write" in html            # 편집 모드가 아니면 비활성
     assert "cct main 복사</button>" not in html   # 복사는 ⋯ 메뉴의 명령 복사로
     assert "명령 복사" in html
 
@@ -132,3 +132,56 @@ def test_sync_write_keeps_inflight_buttons_disabled(tmp_path):
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     assert out == {"idle": False, "inflight": True}
+
+
+def test_hidden_accounts_fold_into_strip(tmp_path):
+    accts = [account("dead", {}), account("live", {}), account("cur", {})]
+    accts[2]["active"] = True
+    state = {"server": {}, "status": {}, "accounts": accts,
+             "settings": {"hidden": ["dead", "cur"]}}
+    p = tmp_path / "state.json"
+    p.write_text(json.dumps(state), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "hidden"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["hidden"] == ["dead"]             # 활성 계정은 숨김 목록에 있어도 보인다
+    assert "숨긴 계정 1개" in out["strip"]
+    assert 'data-act="unhide" data-l="dead"' in out["strip"]
+    assert "data-needs-write" in out["strip"]     # 되살리기는 편집 모드에서만
+    assert 'data-act="hide"' in out["menus"]["live"]
+    assert 'data-act="hide"' not in out["menus"]["cur"]
+
+
+def test_card_order_puts_saved_labels_first(tmp_path):
+    accts = [account(x, {}) for x in ("a1", "b2", "c3", "d4")]
+    state = {"server": {}, "status": {}, "accounts": accts,
+             "settings": {"card_order": ["c3", "gone", "a1"]}}
+    p = tmp_path / "state.json"
+    p.write_text(json.dumps(state), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p)],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    # 저장 순서(c3, a1)가 앞, 나머지는 서버 순서(b2, d4), 지갑에 없는 라벨(gone)은 무시
+    assert list(json.loads(r.stdout)) == ["c3", "a1", "b2", "d4"]
+
+
+def test_drag_order_keeps_hidden_slots(tmp_path):
+    L = ["a", "h", "b", "c"]
+    cases = [
+        [L, ["h"], "c", "a"],     # 맨 앞으로
+        [L, ["h"], "a", None],    # 맨 뒤로(보이는 카드 뒤) - 숨긴 h 는 제자리
+        [L, ["c"], "a", None],    # 마지막이 숨긴 계정이면 그 앞, 보이는 마지막 카드 뒤
+        [L, [], "b", "a"],
+    ]
+    p = tmp_path / "cases.json"
+    p.write_text(json.dumps(cases), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "ordermove"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [
+        ["c", "a", "h", "b"],
+        ["h", "b", "c", "a"],
+        ["h", "b", "a", "c"],
+        ["b", "a", "h", "c"],
+    ]

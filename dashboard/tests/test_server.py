@@ -200,7 +200,7 @@ def test_api_state_schema(client, app):
     assert code == 200
     assert sorted(body) == ["accounts", "alerts", "budget", "doctor", "live", "log",
                             "providers", "refreshing", "server", "settings", "status"]
-    assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "notify",
+    assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
                                        "plan_usd"]
     assert body["settings"]["alert_warn"] == 65
     assert body["settings"]["alert_crit"] == 90
@@ -253,6 +253,8 @@ def test_snapshot_cache_limits_cct_calls(client, app):
     ("/api/add", {"label": "newone", "token": FAKE_TOKEN}),
     ("/api/rm", {"label": "alt5"}),
     ("/api/rename", {"old": "alt5", "new": "alt6"}),
+    ("/api/hide", {"label": "alt5", "hidden": True}),
+    ("/api/card-order", {"labels": ["alt5"]}),
 ])
 def test_write_gate_403(client, app, path, body):
     code, out = client.post(path, body)
@@ -407,6 +409,51 @@ def test_rename_keeps_cached_usage(client, app):
     client.post("/api/rename", {"old": "main", "new": "gv2"}, WRITE)
     assert app.state.account("gv2")["usage"]["label"] == "gv2"
     assert app.state.account("main") == {}
+
+
+def test_hide_is_view_only_and_persists(client, app):
+    code, out = client.post("/api/hide", {"label": "alt5", "hidden": True}, WRITE)
+    assert code == 200
+    assert out["state"]["settings"]["hidden"] == ["alt5"]
+    assert "alt5" in [a["label"] for a in out["state"]["accounts"]]   # 지갑·목록은 그대로
+    assert not set(used_cmds(app)) - {"status", "doctor", "ls"}       # 지갑을 바꾸는 cct 호출 0회
+    assert srv.State(app.state.path).settings_view()["hidden"] == ["alt5"]
+
+    code, out = client.post("/api/hide", {"label": "alt5", "hidden": "yes"}, WRITE)
+    assert code == 400 and out["error"]["code"] == "bad_request"
+    code, out = client.post("/api/hide", {"label": "Bad-Label", "hidden": True}, WRITE)
+    assert code == 400
+
+    code, out = client.post("/api/hide", {"label": "alt5", "hidden": False}, WRITE)
+    assert code == 200 and out["state"]["settings"]["hidden"] == []
+
+
+def test_hide_follows_rename_and_rm(client, app):
+    client.post("/api/hide", {"label": "alt4b", "hidden": True}, WRITE)
+    client.post("/api/rename", {"old": "alt4b", "new": "alt4c"}, WRITE)
+    assert app.state.settings_view()["hidden"] == ["alt4c"]
+    client.post("/api/rm", {"label": "alt4c"}, WRITE)
+    assert app.state.settings_view()["hidden"] == []
+
+
+def test_card_order_saves_view_only(client, app):
+    code, out = client.post("/api/card-order", {"labels": ["team", "alt2"]}, WRITE)
+    assert code == 200 and out["card_order"] == ["team", "alt2"]
+    assert out["state"]["settings"]["card_order"] == ["team", "alt2"]
+    assert not set(used_cmds(app)) - {"status", "doctor", "ls"}       # 폴백 순서·지갑은 안 건드린다
+    assert srv.State(app.state.path).settings_view()["card_order"] == ["team", "alt2"]
+
+    for bad in ({"labels": "team"}, {"labels": ["team", "team"]}, {"labels": ["Bad-1"]}, {}):
+        code, out = client.post("/api/card-order", bad, WRITE)
+        assert code == 400 and out["error"]["code"] == "bad_request"
+
+    client.post("/api/rename", {"old": "alt2", "new": "alt2x"}, WRITE)
+    assert app.state.settings_view()["card_order"] == ["team", "alt2x"]
+    client.post("/api/rm", {"label": "team"}, WRITE)
+    assert app.state.settings_view()["card_order"] == ["alt2x"]
+
+    code, out = client.post("/api/card-order", {"reset": True}, WRITE)
+    assert code == 200 and out["card_order"] == []
 
 
 # ---------------------------------------------------------------- 설정·스케줄러

@@ -359,7 +359,7 @@ svg.draw{animation:draw .9s var(--ease) both}
 .loglist .rc.bad{color:var(--bad)}
 .loglist .ms{width:52px;flex:none;text-align:right;color:var(--fg-dim)}
 
-/* ── 쓰기 모드 ────────────────────────────────────────────────────── */
+/* ── 편집 모드 ────────────────────────────────────────────────────── */
 .write-only{display:none!important}
 body.write .write-only{display:flex!important}
 .acct.add{display:none;background:transparent;box-shadow:inset 0 0 0 1px var(--line-strong)}
@@ -511,6 +511,24 @@ tr.dt-sub td{background:var(--bg);padding:0}
 .fb-mv{display:inline-flex;gap:6px;margin-left:auto}
 .dlg-act{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 body.write .write-hint{display:none}
+/* 카드 끌어 옮기기 - 손잡이만 터치 스크롤을 막는다 */
+.drag-h{align-items:center;justify-content:center;flex:none;width:22px;height:28px;margin-left:-8px;padding:0;border:0;border-radius:var(--r-sm);background:transparent;color:var(--fg-dim);font-size:15px;line-height:1;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;opacity:.7}
+.drag-h:is(:hover,:focus-visible){background:var(--surface-2);color:var(--fg);opacity:1}
+.acct:has(.drag-h:focus-visible){box-shadow:inset 0 0 0 2px var(--accent)}
+.card-dragging,.card-dragging *{cursor:grabbing!important;-webkit-user-select:none;user-select:none}
+.acct.lifted{position:relative;z-index:5;scale:1.02;pointer-events:none;box-shadow:0 14px 34px rgba(0,0,0,.45),inset 0 0 0 1px var(--accent-line)}
+#cards[data-drop]::after{content:"";position:fixed;border-radius:3px;background:var(--drop-marker-color,var(--accent));pointer-events:none;z-index:6}
+#cards[data-drop=x]::after{left:calc(var(--drop-x) - 1.5px);top:var(--drop-y);width:3px;height:var(--drop-h)}
+#cards[data-drop=y]::after{left:var(--drop-x);top:calc(var(--drop-y) - 1.5px);width:var(--drop-w);height:3px}
+@media (forced-colors:active){#cards[data-drop]::after{background:Highlight}}
+.hidden-strip{display:block;background:transparent;box-shadow:inset 0 0 0 1px var(--line-soft);padding:10px 16px;font-size:12.5px;color:var(--fg-dim)}
+.hidden-strip summary{cursor:pointer;color:var(--fg-2)}
+.hidden-strip ul{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
+.hidden-strip li{display:inline-flex;align-items:center;gap:8px;padding:4px 6px 4px 10px;border-radius:var(--r-sm);background:var(--surface-2)}
+.hidden-strip li a{color:var(--fg);text-decoration:none}
+.hidden-strip li .btn{display:none}
+body.write .hidden-strip li .btn{display:inline-flex}
+.hidden-strip .write-hint{margin:8px 0 0}
 .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
 @media (prefers-reduced-motion:reduce){

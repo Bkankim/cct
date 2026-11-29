@@ -138,8 +138,10 @@ function toView(st){
     log: (st.log||[]).map(function(x){ return {at:ms(x.at), cmd:x.cmd, rc:x.rc, ms:x.ms}; }),
     accounts: (st.accounts||[]).map(function(a){
       var u = a.usage || null, w = (u && u.windows) || {};
+      var hid = ((st.settings && st.settings.hidden) || []).indexOf(a.label) >= 0;
       return {
         label: a.label, token: !!a.has_token, isActive: !!a.active, isDefault: !!a['default'],
+        hidden: hid && !a.active,   // 활성 계정은 숨겨 두었어도 카드를 보인다
         ok: !!(u && u.state === 'ok'),
         state: u ? u.state : null,
         probeAt: ms(a.usage_at), org: u ? u.org : null,
@@ -149,6 +151,7 @@ function toView(st){
       };
     })
   };
+  v.accounts = sortByCardOrder(v.accounts, v.settings.card_order);
   if(st.live){
     v.live = {
       at: ms(st.live.at), stale: !!st.live.stale, label: st.live.label_guess || v.status.active,
@@ -167,6 +170,16 @@ function toView(st){
   return v;
 }
 
+// 저장한 카드 순서에 있는 라벨을 그 순서로 앞에 두고, 나머지는 서버가 준 순서 그대로 뒤에 붙인다.
+function sortByCardOrder(list, order){
+  var pos = {};
+  (order || []).forEach(function(l, i){ pos[l] = i; });
+  return list.map(function(a, i){ return {a:a, i:i}; }).sort(function(x, y){
+    var px = x.a.label in pos ? pos[x.a.label] : Infinity, py = y.a.label in pos ? pos[y.a.label] : Infinity;
+    return px === py ? x.i - y.i : px - py;
+  }).map(function(x){ return x.a; });
+}
+
 // 병목 창 기준 점수: 정의된 모든 창(5h/7d/7f) 중 가장 높은 사용률.
 // 5h 만 보면 7d 가 97% 인 계정을 추천하는 오판이 나온다(실측).
 function headroom(a){
@@ -179,7 +192,7 @@ function headroom(a){
 function recommend(){
   var active = acc(S.status.active), ak = active ? fpKey(active) : null;
   var c = S.accounts.filter(function(a){
-    if(!a.token || !a.ok || !a.w5 || !a.w7) return false;
+    if(a.hidden || !a.token || !a.ok || !a.w5 || !a.w7) return false;
     if(a.w5.u===null || a.w7.u===null) return false;
     // 어느 창이든 rejected 면 제외
     if([a.w5,a.w7,a.wf].some(function(w){ return w && w.s==='rejected'; })) return false;
@@ -339,7 +352,7 @@ function renderKpiAlerts(){
 function renderKpiReset(){
   var now = Date.now(), best = null;
   S.accounts.forEach(function(a){
-    if(!a.token || !a.ok) return;
+    if(a.hidden || !a.token || !a.ok) return;
     [['5h',a.w5,5*H],['7d',a.w7,7*D],['7f',a.wf,7*D]].forEach(function(p){
       var w = p[1]; if(!w || !w.r || w.r<=now) return;
       if(!best || w.r<best.r) best = {l:a.label, k:p[0], r:w.r, dur:p[2]};
@@ -380,6 +393,7 @@ function cardMenu(a){
     + '<button class="mi" type="button" data-act="copy" data-l="'+esc(a.label)+'">명령 복사 <span class="mono">cct '+esc(a.label)+'</span></button>'
     + '<div class="sep write-only"></div>'
     + '<button class="mi write-only" type="button" data-act="rename" data-l="'+esc(a.label)+'">이름 변경</button>'
+    + (a.isActive ? '' : '<button class="mi write-only" type="button" data-act="hide" data-l="'+esc(a.label)+'">카드 숨기기 <span class="mono">지갑 유지</span></button>')
     + '<button class="mi danger write-only" type="button" data-act="rm" data-l="'+esc(a.label)+'">계정 삭제</button>'
     + '</div></details>';
 }
@@ -413,7 +427,7 @@ function accountCard(a, dups, rec){
   var body, note = '';
   if(!a.token){
     body = naMetric('5h','미등록') + naMetric('7d','미등록') + naMetric('7f','미등록');
-    note = '<div class="ac-note">지갑에 토큰이 없습니다. 쓰기 모드에서 등록하거나 터미널에서 <code>cct add '+esc(a.label)+'</code></div>';
+    note = '<div class="ac-note">지갑에 토큰이 없습니다. 편집 모드에서 등록하거나 터미널에서 <code>cct add '+esc(a.label)+'</code></div>';
   } else if(a.state==='no_response'){
     body = naMetric('5h','응답 실패') + naMetric('7d','응답 실패') + naMetric('7f','응답 실패');
     note = '<div class="ac-note bad">프로브 응답 실패 - 토큰 무효·만료 가능성. 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>';
@@ -437,11 +451,13 @@ function accountCard(a, dups, rec){
   var dis = a.token ? '' : ' disabled';
   var act = '<div class="ac-act">'
     + (a.isActive
-        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 옮깁니다 (쓰기 모드)">강제 전환</button>'
+        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 옮깁니다 (편집 모드)">강제 전환</button>'
         : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+dis+'>이 계정으로 전환</button>')
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">갱신</button>'
     + '</div>';
-  return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'+provLogo('claude')+'<a class="lbl" href="#/account/'+esc(a.label)+'" title="'+esc(a.label)+' 상세">'+esc(a.label)+'</a>'
+  return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'
+    + '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 · Alt+화살표" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>'
+    + provLogo('claude')+'<a class="lbl" href="#/account/'+esc(a.label)+'" title="'+esc(a.label)+' 상세">'+esc(a.label)+'</a>'
     + '<span class="ac-badges">'+badges+'</span>'+cardMenu(a)+'</div>'
     + '<div class="ac-metrics">'+body+'</div>'+sparkline(a.label)+note+meta+act+'</article>';
 }
@@ -457,6 +473,7 @@ function addCard(){
     + '</form></article>';
 }
 function renderCards(){
+  if(DRAG) return;   // 끄는 중에는 카드를 다시 그리지 않는다(놓을 때 저장 응답으로 그린다)
   var host = el('cards');
   if(!S.accounts.length){
     host.innerHTML = '<div class="empty t c6"><b>등록된 계정이 없습니다</b>'
@@ -464,8 +481,22 @@ function renderCards(){
     return;
   }
   var dups = dupMap(), rec = recommend();
-  host.innerHTML = S.accounts.map(function(a){ return accountCard(a, dups, rec); }).join('') + addCard();
+  var shown = S.accounts.filter(function(a){ return !a.hidden; });
+  var hidden = S.accounts.filter(function(a){ return a.hidden; });
+  var strip = host.querySelector && host.querySelector('.hidden-strip');
+  var open = !!(strip && strip.open);   // 주기 재렌더에도 펼친 상태를 유지한다
+  host.innerHTML = shown.map(function(a){ return accountCard(a, dups, rec); }).join('') + addCard() + hiddenStrip(hidden, open);
   motion();
+}
+// 숨긴 계정은 카드 대신 접힌 줄 하나로 남긴다. 되살리기는 편집 모드에서만 한다.
+function hiddenStrip(list, open){
+  if(!list.length) return '';
+  return '<details class="hidden-strip t c6"'+(open ? ' open' : '')+'><summary>숨긴 계정 '+list.length+'개</summary><ul>'
+    + list.map(function(a){
+        return '<li><a class="mono" href="#/account/'+esc(a.label)+'">'+esc(a.label)+'</a>'
+          + '<button class="btn sm ghost" type="button" data-act="unhide" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+'>다시 보이기</button></li>';
+      }).join('')
+    + '</ul><p class="hint write-hint">편집 모드에서 다시 보이게 할 수 있습니다 (⋯ → 편집 모드).</p></details>';
 }
 
 // ── 프로바이더(GPT·Grok) - OAuth 온보딩 카드 + 사용률 미터 ───────────
@@ -564,7 +595,7 @@ function renderTimeline(){
   var winMs = 24*H, now = Date.now(), axis = '', rows = '', later = [];
   for(var i=0;i<=24;i+=6){ axis += '<span style="left:'+(i/24*100)+'%">'+(i===0?'지금':(i===24?'+24h':'+'+i+'h'))+'</span>'; }
   S.accounts.forEach(function(a){
-    if(!a.token||!a.ok||!hasWin(a)) return;
+    if(a.hidden||!a.token||!a.ok||!hasWin(a)) return;
     var dots = '';
     [['5h',a.w5,'d5',false],['7d',a.w7,'d7',true],['7f',a.wf,'df',true]].forEach(function(p){
       var w=p[1]; if(!w||!w.r) return;
@@ -827,7 +858,7 @@ function render(skipCards){
 }
 
 // ── 폴백 설정·강제 전환 (cct fallback, 프로브 0회) ────────────────────
-// 쓰기가 필요한 버튼은 data-needs-write 로 표시하고 쓰기 모드가 아니면 비활성으로 둔다(보이기는 한다).
+// 쓰기가 필요한 버튼은 data-needs-write 로 표시하고 편집 모드가 아니면 비활성으로 둔다(보이기는 한다).
 var FB = null;   // 마지막 /api/fallback
 // 폴백 호출이 진행 중인 버튼은 aria-busy 로 표시하고, 자동 갱신 render() 가 다시 켜지 않게 한다(이중 제출 방지).
 function isBusy(b){ return !!(b && b.getAttribute && b.getAttribute('aria-busy') === 'true'); }
@@ -905,7 +936,7 @@ function fbLoad(){
   });
 }
 // 순서 바꾸기는 노드를 새로 만들지 않고 옮긴다(포커스 유지). 바뀐 결과는 role=status 로 한 번 알린다.
-function fbMove(li, dir){
+function fbMove(li, dir, statusId){
   var list = li.parentNode;
   var rows = Array.prototype.slice.call(list.children);
   var i = rows.indexOf(li), j = i + dir;
@@ -914,7 +945,193 @@ function fbMove(li, dir){
   var move = Object.hasOwn(Element.prototype, 'moveBefore')
     ? function(n){ list.moveBefore(n, null); } : function(n){ list.append(n); };
   rows.forEach(move);
-  el('fb-status').textContent = li.getAttribute('data-l')+' 을(를) '+(j+1)+'번째로 옮김';
+  el(statusId || 'fb-status').textContent = li.getAttribute('data-l')+' 을(를) '+(j+1)+'번째로 옮김';
+}
+// ── 카드 끌어 옮기기 (편집 모드) ───────────────────────────────────
+// 손잡이만 끈다(카드 본문은 누르면 상세, 휴대폰은 스크롤). 끄는 동안 카드는 제자리에서 포인터를 따라가고
+// 놓을 자리는 표시선으로만 보인다. 놓을 때 한 번 옮기고 저장한다(가이드: drag-and-drop).
+var DRAG = null;
+function cardEls(){ return Array.prototype.slice.call(el('cards').querySelectorAll('article.acct[data-l]')); }
+function cardMove(host, item, ref){
+  if(Object.hasOwn(Element.prototype, 'moveBefore')) host.moveBefore(item, ref);
+  else if(ref) ref.before(item); else host.insertBefore(item, el('cards').querySelector('article.acct.add'));
+}
+// 놓을 자리: 포인터에서 가장 가까운 카드의 앞/뒤. 같은 줄이면 가로, 아니면 세로로 가른다.
+// 카드가 한 줄을 다 차지하는 1열 화면은 늘 세로로 가른다.
+function cardDropSpot(items, item, x, y){
+  var best = null, bd = Infinity, hw = el('cards').getBoundingClientRect().width;
+  items.forEach(function(c){
+    if(c === item) return;
+    var r = c.getBoundingClientRect(), cx = r.left + r.width/2, cy = r.top + r.height/2;
+    var d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+    var vert = r.width >= hw * 0.9 || y < r.top || y > r.bottom;
+    if(d < bd){ bd = d; best = {c: c, r: r, vert: vert, before: vert ? y < cy : x < cx}; }
+  });
+  if(!best) return null;
+  var idx = items.indexOf(best.c), ref = best.before ? best.c : (items[idx+1] || null);
+  if(ref === item || (ref === null ? items[items.length-1] === item : items[items.indexOf(ref)-1] === item)) return {noop: true};
+  return {ref: ref, r: best.r, before: best.before, vert: best.vert};
+}
+function cardMarker(spot){
+  var host = el('cards');
+  if(!spot || spot.noop){ host.removeAttribute('data-drop'); return; }
+  var gap = parseFloat(getComputedStyle(host).columnGap) || 12, r = spot.r;
+  host.setAttribute('data-drop', spot.vert ? 'y' : 'x');
+  if(spot.vert){   // 카드 위/아래 틈에 가로선
+    host.style.setProperty('--drop-x', r.left + 'px');
+    host.style.setProperty('--drop-y', (spot.before ? r.top - gap/2 : r.bottom + gap/2) + 'px');
+    host.style.setProperty('--drop-w', r.width + 'px');
+  } else {         // 카드 왼쪽/오른쪽 틈에 세로선
+    host.style.setProperty('--drop-x', (spot.before ? r.left - gap/2 : r.right + gap/2) + 'px');
+    host.style.setProperty('--drop-y', r.top + 'px');
+    host.style.setProperty('--drop-h', r.height + 'px');
+  }
+}
+function cardDragUpdate(){
+  var d = DRAG; if(!d) return;
+  // 가로는 카드 영역 안에 묶는다 - 밖으로 나가면 모바일 브라우저가 넓어진 페이지를 축소해 보여 준다(실측)
+  var dx = Math.max(d.minDx, Math.min(d.maxDx, d.x - d.x0));
+  d.item.style.translate = dx + 'px ' + (d.y - d.y0 + scrollY - d.sy0) + 'px';
+  d.spot = cardDropSpot(cardEls(), d.item, d.x, d.y);
+  cardMarker(d.spot);
+}
+// 화면 끝 가까이 끌면 페이지를 굴린다(휴대폰에서 아래 카드까지 닿게)
+function cardAutoScroll(t){
+  var d = DRAG; if(!d) return;
+  // 보이는 영역 기준(핀치 확대·주소창이 있어도 손가락이 닿는 아래 끝)
+  var vv = window.visualViewport, top = vv ? vv.offsetTop : 0, bot = vv ? vv.offsetTop + vv.height : innerHeight;
+  var zone = Math.min(80, (bot - top)/4), dt = d.t ? Math.min(t - d.t, 50) : 16, v = 0;
+  d.t = t;
+  if(d.y < top + zone) v = -(top + zone - d.y)/zone;
+  else if(d.y > bot - zone) v = (d.y - (bot - zone))/zone;
+  if(v){ scrollBy(0, Math.max(-1.5, Math.min(1.5, v)) * dt * 0.9); cardDragUpdate(); }
+  d.raf = requestAnimationFrame(cardAutoScroll);
+}
+var DRAG_ENDED = 0;   // 끌기가 막 끝난 시각 - 뒤따르는 click 이 카드 상세를 열지 않게 한다
+function cardDragEnd(commit){
+  var d = DRAG; if(!d) return;
+  DRAG = null; DRAG_ENDED = Date.now();
+  cancelAnimationFrame(d.raf);
+  document.documentElement.classList.remove('card-dragging');
+  el('cards').removeAttribute('data-drop');
+  var spot = commit ? d.spot : null, item = d.item;
+  var before = item.getBoundingClientRect();
+  item.style.translate = '';
+  if(spot && !spot.noop){
+    cardSaveMove(item.getAttribute('data-l'), spot.ref ? spot.ref.getAttribute('data-l') : null, item, spot.ref, before);
+  } else {
+    if(!commit) el('cards-status').textContent = '순서 바꾸기 취소';
+    cardFlip([item], {}, before, item, function(){ item.classList.remove('lifted'); });
+  }
+}
+// FLIP - 옮기기 전 자리(rects)에서 지금 자리로 미끄러지게 한다. 동작 줄이기 설정이면 바로 끝낸다.
+function cardFlip(items, rects, liftedFrom, lifted, done){
+  if(reduced()){ if(done) done(); return; }
+  var anims = [];
+  items.forEach(function(c){
+    var r0 = c === lifted ? liftedFrom : rects[c.getAttribute('data-l')];
+    if(!r0) return;
+    var r1 = c.getBoundingClientRect(), dx = r0.left - r1.left, dy = r0.top - r1.top;
+    if(!dx && !dy) return;
+    anims.push(c.animate({translate: [dx+'px '+dy+'px', '0 0']}, {duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)'}).finished.catch(function(){}));
+  });
+  Promise.all(anims).then(function(){ if(done) done(); });
+}
+// 숨긴 계정까지 담은 전체 순서에서 label 을 ref 앞(ref 가 없으면 마지막으로 보이는 카드 뒤)으로 옮긴다
+function cardOrderAfterMove(labels, hidden, label, ref){
+  var out = labels.filter(function(l){ return l !== label; });
+  var i = ref ? out.indexOf(ref) : -1;
+  if(i < 0){
+    var lastShown = -1;
+    out.forEach(function(l, k){ if(hidden.indexOf(l) < 0) lastShown = k; });
+    i = lastShown + 1;
+  }
+  out.splice(i, 0, label);
+  return out;
+}
+function cardSaveMove(label, refLabel, item, refEl, liftedFrom){
+  var host = el('cards'), items = cardEls(), rects = {};
+  items.forEach(function(c){ rects[c.getAttribute('data-l')] = c.getBoundingClientRect(); });
+  cardMove(host, item, refEl);
+  item.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  var labels = S.accounts.map(function(a){ return a.label; });
+  var hidden = S.accounts.filter(function(a){ return a.hidden; }).map(function(a){ return a.label; });
+  var order = cardOrderAfterMove(labels, hidden, label, refLabel);
+  var pos = cardEls().indexOf(item) + 1;
+  var shown = new Promise(function(res){ cardFlip(cardEls(), rects, liftedFrom, item, res); })
+    .then(function(){ item.classList.remove('lifted'); });
+  el('cards-status').textContent = '';
+  setTimeout(function(){ el('cards-status').textContent = label+' 을(를) '+pos+'번째로 옮김'; }, 500);
+  var saved = api('/api/card-order', {labels: order});
+  return Promise.all([saved, shown]).then(function(rs){
+    var r = rs[0];
+    if(r.state){ RAW = r.state; S = toView(r.state); render(); }
+  }).catch(function(e){
+    toast('카드 순서 저장 실패: '+e.message, true);
+    renderCards();   // 서버 순서로 되돌린다
+  });
+}
+el('cards').addEventListener('pointerdown', function(e){
+  var h = e.target.closest ? e.target.closest('[data-drag]') : null;
+  if(!h || DRAG || e.button !== 0 || !e.isPrimary || !writeOn()) return;
+  var item = h.closest('article.acct[data-l]'); if(!item) return;
+  e.preventDefault();
+  closeMenus(null);
+  item.getAnimations().forEach(function(a){ a.finish(); });
+  h.setPointerCapture(e.pointerId);
+  var ir = item.getBoundingClientRect(), hr = el('cards').getBoundingClientRect();
+  DRAG = {item: item, handle: h, id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY,
+          sy0: scrollY, spot: null, t: 0, raf: 0,
+          minDx: Math.min(0, hr.left - ir.left), maxDx: Math.max(0, hr.right - ir.right)};
+  document.documentElement.classList.add('card-dragging');
+  item.classList.add('lifted');
+  DRAG.raf = requestAnimationFrame(cardAutoScroll);
+});
+document.addEventListener('pointermove', function(e){
+  if(!DRAG || e.pointerId !== DRAG.id) return;
+  DRAG.x = e.clientX; DRAG.y = e.clientY;
+  cardDragUpdate();
+});
+document.addEventListener('pointerup', function(e){ if(DRAG && e.pointerId === DRAG.id) cardDragEnd(true); });
+document.addEventListener('pointercancel', function(e){ if(DRAG && e.pointerId === DRAG.id) cardDragEnd(false); });
+el('cards').addEventListener('lostpointercapture', function(e){ if(DRAG && e.pointerId === DRAG.id) cardDragEnd(false); });
+document.addEventListener('keydown', function(e){
+  if(DRAG && e.key === 'Escape'){ e.preventDefault(); cardDragEnd(false); }
+});
+// 키보드: 손잡이에서 Alt+화살표로 한 칸씩 옮긴다(←↑ 앞으로, →↓ 뒤로). 같은 동작이 ⋯ → 카드 순서 창에도 있다.
+el('cards').addEventListener('keydown', function(e){
+  var h = e.target.closest ? e.target.closest('[data-drag]') : null;
+  if(!h || !e.altKey || DRAG || !writeOn()) return;
+  var dir = {ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1}[e.key]; if(!dir) return;
+  e.preventDefault();
+  var items = cardEls(), item = h.closest('article.acct[data-l]'), i = items.indexOf(item), j = i + dir;
+  if(j < 0 || j >= items.length) return;
+  var ref = dir < 0 ? items[j] : (items[j+1] || null);
+  var label = item.getAttribute('data-l');
+  cardSaveMove(label, ref ? ref.getAttribute('data-l') : null, item, ref, item.getBoundingClientRect())
+    .then(function(){ var nh = el('cards').querySelector('[data-drag][data-l="'+label+'"]'); if(nh) nh.focus({preventScroll: true}); });
+});
+
+// 카드 순서 창 - 행은 지금 화면 순서(S.accounts)를 그대로 쓴다. 숨긴 계정도 자리를 갖는다.
+function cardOrderList(accounts){
+  if(!accounts.length) return '<li class="hint">등록된 계정이 없습니다.</li>';
+  return accounts.map(function(a){
+    var l = esc(a.label);
+    return '<li class="fb-row" data-l="'+l+'"><span class="mono">'+l+'</span>'
+      + (a.hidden ? '<span class="badge">숨김</span>' : '')
+      + '<span class="fb-mv"><button class="btn sm icon" type="button" data-co="up" aria-label="'+l+' 위로">&#8593;</button>'
+      + '<button class="btn sm icon" type="button" data-co="down" aria-label="'+l+' 아래로">&#8595;</button></span></li>';
+  }).join('');
+}
+function coSend(btn, body, msg){
+  if(!writeOn()) return;
+  fbInflight(btn, api('/api/card-order', body))
+    .then(function(r){
+      if(r.state){ RAW = r.state; S = toView(r.state); render(); }
+      el('co-list').innerHTML = cardOrderList(S.accounts);
+      toast(msg);
+    })
+    .catch(function(e){ toast('카드 순서 저장 실패: '+e.message, true); });
 }
 function swSelected(){
   return Array.prototype.map.call(el('sw-list').querySelectorAll('input[type=checkbox]:checked'), function(c){ return c.value; });
@@ -1026,6 +1243,13 @@ document.addEventListener('click', function(e){
     if(acc(n)){ toast(n+' 계정이 이미 존재함', true); return; }
     return act(b, '이름 변경', function(){ return api('/api/rename', {old:l, 'new':n}); });
   }
+  if(a==='hide'){
+    return act(b, l+' 카드 숨기기', function(){ return api('/api/hide', {label:l, hidden:true}); });
+  }
+  if(a==='unhide'){
+    if(!writeOn()) return;
+    return act(b, l+' 다시 보이기', function(){ return api('/api/hide', {label:l, hidden:false}); });
+  }
   if(a==='rm'){
     if(!confirm(l+' 계정을 삭제할까요?\n지갑 백업 후 잠금 트랜잭션으로 삭제됩니다.')) return;
     return act(b, l+' 삭제', function(){ return api('/api/rm', {label:l}); });
@@ -1075,7 +1299,7 @@ el('chk-write').addEventListener('change', function(){
   document.body.classList.toggle('write', this.checked);
   syncWrite();
   try { sessionStorage.setItem('cct-write', this.checked ? '1':'0'); } catch(_){}
-  toast(this.checked ? '쓰기 모드 켬 - 토큰 값은 화면·로그에 표시되지 않음' : '쓰기 모드 끔 (읽기 전용)');
+  toast(this.checked ? '편집 모드 켬 - 토큰 값은 화면·로그에 표시되지 않음' : '편집 모드 끔 (읽기 전용)');
 });
 el('sel-hist').addEventListener('change', function(){ HIST_HOURS = +this.value || 24; loadHist(); });
 el('sel-tok-days').addEventListener('change', function(){ TOK_DAYS = +this.value || 30; loadTok(); });
@@ -1375,6 +1599,7 @@ el('detail').addEventListener('submit', function(e){
 // 카드 빈 곳(버튼·메뉴·폼 제외)을 누르면 상세로
 el('cards').addEventListener('click', function(e){
   var t = e.target;
+  if(Date.now() - DRAG_ENDED < 400) return;
   if(t.closest('button, a, details, form, input, label, select')) return;
   var card = t.closest('article.acct[data-l]'); if(!card) return;
   location.hash = '#/account/'+card.getAttribute('data-l');
@@ -1415,6 +1640,23 @@ el('fb-reset').addEventListener('click', function(){
     .then(function(r){ fbRender(r.fallback); toast('이름순 전체 포함으로 되돌림'); })
     .catch(function(e){ toast('되돌리기 실패: '+e.message, true); });
 });
+// 카드 순서 창
+el('btn-card-order').addEventListener('click', function(){
+  closeMenus(null);
+  if(!S) return;
+  el('co-list').innerHTML = cardOrderList(S.accounts);
+  el('dlg-order').showModal();
+});
+el('co-close').addEventListener('click', function(){ el('dlg-order').close(); });
+el('co-list').addEventListener('click', function(e){
+  var b = e.target.closest ? e.target.closest('button[data-co]') : null; if(!b) return;
+  fbMove(b.closest('li'), b.getAttribute('data-co') === 'up' ? -1 : 1, 'co-status');
+});
+el('co-save').addEventListener('click', function(){
+  var labels = Array.prototype.map.call(el('co-list').querySelectorAll('li.fb-row'), function(li){ return li.getAttribute('data-l'); });
+  coSend(this, {labels: labels}, '카드 순서 저장');
+});
+el('co-reset').addEventListener('click', function(){ coSend(this, {reset: true}, '카드를 기본 순서로 되돌림'); });
 // 강제 전환 창
 el('sw-cancel').addEventListener('click', function(){ el('dlg-switch').close(); });
 el('sw-list').addEventListener('change', swSync);
@@ -1430,6 +1672,8 @@ if(window.__cctTest){
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
   window.__cctTest.syncWrite = syncWrite;
+  window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
+  window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
 }
 
 // ── 기동 ──────────────────────────────────────────────────────────

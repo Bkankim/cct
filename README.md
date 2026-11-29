@@ -140,11 +140,11 @@ uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(실�
 기본은 `127.0.0.1` 바인드와 읽기 우선이고, 토큰 값은 화면·응답·로그 어디에도 나오지 않는다. 사용률 조회는 실제 API 호출이라 사용량을 조금 소비한다. 화면 구성, 프로브 비용, 상시 실행, GPT·Grok 연동과 고지는 [dashboard/README.md](dashboard/README.md)에 있다.
 
 <details>
-<summary>400px 모바일 · 쓰기 모드 화면</summary>
+<summary>400px 모바일 · 편집 모드 화면</summary>
 
 ![400px 모바일](dashboard/screenshots/mobile-400.png)
 
-![쓰기 모드](dashboard/screenshots/write-mode-1400.png)
+![편집 모드](dashboard/screenshots/write-mode-1400.png)
 
 </details>
 

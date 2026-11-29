@@ -2,6 +2,22 @@
 
 ## Unreleased - account fallback
 
+- **Dashboard: "write mode" is now called "edit mode" (편집 모드).** Only the label changes; the
+  `X-CCT-Write` header and the `?write=1` URL stay the same.
+- **Dashboard: reorder account cards in edit mode.** Drag a card by its handle (⠿, shown only in
+  edit mode; works with touch, auto-scrolls near the screen edge, `Esc` cancels) or press
+  `Alt`+arrow keys on the handle; the new order is saved on drop. `···` → "카드 순서" opens a
+  dialog with up/down buttons as an alternative. The order only affects the dashboard (not the fallback order or the wallet);
+  labels not in the saved order follow in wallet order. New edit-gated endpoint
+  `POST /api/card-order` (`{labels}` or `{reset: true}`), stored as `settings.card_order`;
+  rename and rm carry it along.
+- **Dashboard: hide account cards in edit mode.** The card `···` menu gets "카드 숨기기"; hidden
+  accounts fold into a collapsed "숨긴 계정 N개" row and come back with "다시 보이기" in edit
+  mode. Hiding is view-only: the wallet, fallback order, and auto refresh are unchanged, and
+  hidden accounts are left out of the recommendation, nearest-reset tile, and reset timeline.
+  The active account is always shown. New write-gated endpoint `POST /api/hide`
+  (`{label, hidden}`), stored as `settings.hidden` in `cct-dash-state.json`; rename and rm
+  carry the flag along.
 - **Sessions launched by cct fall back to the next account on a 429.** cct now launches claude
   with `--settings` carrying an `apiKeyHelper` (`cct-fallback.sh helper`) and a `StopFailure`
   hook (`cct-fallback.sh stopfail`); nothing is added to `~/.claude/settings.json`. When the

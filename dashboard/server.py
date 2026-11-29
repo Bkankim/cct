@@ -13,7 +13,7 @@
 - 표준 라이브러리만 쓴다(의존성 0).
 - 토큰 값은 응답·로그·예외 메시지·argv 어디에도 남기지 않는다. cct 로는 stdin 으로만 넘긴다.
 - 127.0.0.1 바인드만 허용한다. 테일넷 노출은 tailscale serve 가 맡는다.
-- 쓰기 엔드포인트(add/rm/rename)는 X-CCT-Write: 1 헤더가 없으면 403.
+- 쓰기 엔드포인트(add/rm/rename/hide/card-order)는 X-CCT-Write: 1 헤더가 없으면 403.
 - 자동갱신 하한 15분은 서버가 강제한다. 기동 직후 자동 프로브는 하지 않는다.
 
 HTTP 응답 형태(프론트 WP3 계약):
@@ -138,6 +138,18 @@ def now_i() -> int:
 
 def today_str() -> str:
     return time.strftime("%Y-%m-%d", time.localtime())
+
+
+CARD_ORDER_MAX = 200
+
+
+def clean_card_order(labels: list) -> list[str]:
+    """카드 순서 목록에서 형식이 틀린 값과 중복을 빼고 앞에서부터 CARD_ORDER_MAX 개만 남긴다."""
+    out: list[str] = []
+    for label in labels:
+        if isinstance(label, str) and LABEL_RE.match(label) and label not in out:
+            out.append(label)
+    return out[:CARD_ORDER_MAX]
 
 
 def label_format_ok(label: Any) -> bool:
@@ -1394,7 +1406,7 @@ class State:
             "accounts": {},
             "settings": {"auto_min": auto_min, "alert_warn": ALERT_WARN_DEFAULT,
                          "alert_crit": ALERT_CRIT_DEFAULT, "notify": NOTIFY_DEFAULT,
-                         "plan_usd": {}},
+                         "plan_usd": {}, "hidden": [], "card_order": []},
             "alerts": {"active": {}, "events": []},
             "budget": {"day": today_str(), "usage_probes": 0, "fallback_probes": 0,
                        "check_probes": 0},
@@ -1431,6 +1443,13 @@ class State:
                     self.data["settings"]["plan_usd"] = {
                         k: v for k, v in plans.items()
                         if isinstance(k, str) and LABEL_RE.match(k) and valid_plan_usd(v)}
+                hidden = raw["settings"].get("hidden")
+                if isinstance(hidden, list):
+                    self.data["settings"]["hidden"] = sorted(
+                        {h for h in hidden if isinstance(h, str) and LABEL_RE.match(h)})
+                order = raw["settings"].get("card_order")
+                if isinstance(order, list):
+                    self.data["settings"]["card_order"] = clean_card_order(order)
             if isinstance(raw.get("alerts"), dict):
                 active = raw["alerts"].get("active")
                 events = raw["alerts"].get("events")
@@ -1486,12 +1505,23 @@ class State:
         with self._lock:
             self.data["accounts"].pop(label, None)
             (self.data["settings"].get("plan_usd") or {}).pop(label, None)
+            self._set_hidden(label, False)
+            order = self.data["settings"].get("card_order") or []
+            if label in order:
+                order.remove(label)
 
     def rename_account(self, old: str, new: str) -> None:
         with self._lock:
             plans = self.data["settings"].get("plan_usd") or {}
             if old in plans:
                 plans[new] = plans.pop(old)
+            if old in (self.data["settings"].get("hidden") or []):
+                self._set_hidden(old, False)
+                self._set_hidden(new, True)
+            order = self.data["settings"].get("card_order") or []
+            if old in order:
+                order[order.index(old)] = new
+                self.data["settings"]["card_order"] = clean_card_order(order)
             acc = self.data["accounts"].pop(old, None)
             if acc is None:
                 return
@@ -1514,6 +1544,8 @@ class State:
         with self._lock:
             view = dict(self.data["settings"])
             view["plan_usd"] = dict(view.get("plan_usd") or {})
+            view["hidden"] = list(view.get("hidden") or [])
+            view["card_order"] = list(view.get("card_order") or [])
             return view
 
     def plan_usd(self, label: str) -> float | None:
@@ -1527,6 +1559,24 @@ class State:
                 plans.pop(label, None)
             else:
                 plans[label] = usd
+
+    def _set_hidden(self, label: str, hidden: bool) -> None:
+        cur = set(self.data["settings"].get("hidden") or [])
+        if hidden:
+            cur.add(label)
+        else:
+            cur.discard(label)
+        self.data["settings"]["hidden"] = sorted(cur)
+
+    def set_hidden(self, label: str, hidden: bool) -> None:
+        """화면에서만 접는다. 지갑·폴백·프로브에는 영향이 없다."""
+        with self._lock:
+            self._set_hidden(label, hidden)
+
+    def set_card_order(self, labels: list[str]) -> None:
+        """화면 카드 순서만 바꾼다. 폴백 순서(cct fallback order)와는 별개다."""
+        with self._lock:
+            self.data["settings"]["card_order"] = clean_card_order(labels)
 
     def set_setting(self, key: str, value: Any) -> None:
         with self._lock:
@@ -2092,6 +2142,33 @@ class App:
         self.state.save()
         return self._ok({"old": old, "new": new, "message": r.message})
 
+    def api_hide(self, body: dict) -> tuple[int, dict]:
+        """계정 카드를 화면에서 숨기거나 되살린다. 지갑은 건드리지 않는다(cct 호출 0회)."""
+        label, err = self._require_label(body, existing=True)
+        if err:
+            return err
+        hidden = body.get("hidden")
+        if not isinstance(hidden, bool):
+            return self._err(400, "bad_request", "hidden 은 true/false 여야 합니다")
+        self.state.set_hidden(label, hidden)
+        self.state.save()
+        return self._ok({"label": label, "hidden": hidden})
+
+    def api_card_order(self, body: dict) -> tuple[int, dict]:
+        """카드 표시 순서를 저장한다. {labels: [...]} 또는 {reset: true}(지갑 순서로). cct 호출 0회."""
+        if body.get("reset") is True:
+            self.state.set_card_order([])
+        else:
+            labels = body.get("labels")
+            if (not isinstance(labels, list) or len(labels) > CARD_ORDER_MAX
+                    or not all(label_format_ok(x) for x in labels)
+                    or len(set(labels)) != len(labels)):
+                return self._err(400, "bad_request",
+                                 "labels 는 중복 없는 라벨 배열이어야 합니다 (최대 %d개)" % CARD_ORDER_MAX)
+            self.state.set_card_order(labels)
+        self.state.save()
+        return self._ok({"card_order": self.state.settings_view()["card_order"]})
+
     # -- 폴백 순서·강제 전환 (cct fallback 을 그대로 부른다, 프로브 0회)
     def api_fallback(self) -> tuple[int, dict]:
         data, r = self.cct.fallback_show()
@@ -2480,7 +2557,7 @@ class App:
 
 # ---------------------------------------------------------------- HTTP
 
-WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename",   # X-CCT-Write: 1 필요
+WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename", "/api/hide", "/api/card-order",  # X-CCT-Write: 1 필요
                "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock"}
 
 STATIC_TYPES = {
@@ -2635,7 +2712,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in WRITE_PATHS and self.headers.get("X-CCT-Write") != "1":
             self._error(403, "write_disabled",
-                        "쓰기 모드가 꺼져 있습니다 (X-CCT-Write: 1 필요)")
+                        "편집 모드가 꺼져 있습니다 (X-CCT-Write: 1 필요)")
             return
         body = self._read_body()
         if body is None:
@@ -2658,6 +2735,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = app.api_rm(body)
             elif path == "/api/rename":
                 code, payload = app.api_rename(body)
+            elif path == "/api/hide":
+                code, payload = app.api_hide(body)
+            elif path == "/api/card-order":
+                code, payload = app.api_card_order(body)
             elif path == "/api/fallback/order":
                 code, payload = app.api_fallback_order(body)
             elif path == "/api/fallback/switch":

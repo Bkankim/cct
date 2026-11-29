@@ -140,11 +140,11 @@ Clicking an account card opens its detail view: per-5h-window utilization, limit
 It binds to `127.0.0.1` and is read-first by default, and token values never appear on screen, in responses, or in logs. Usage reads are real API calls that consume a little quota. Screen layout, probe cost, always-on setup, and the GPT/Grok integration and caveats are in [dashboard/README.md](dashboard/README.md).
 
 <details>
-<summary>400px mobile and write mode</summary>
+<summary>400px mobile and edit mode</summary>
 
 ![400px mobile](dashboard/screenshots/mobile-400.png)
 
-![Write mode](dashboard/screenshots/write-mode-1400.png)
+![Edit mode](dashboard/screenshots/write-mode-1400.png)
 
 </details>
 

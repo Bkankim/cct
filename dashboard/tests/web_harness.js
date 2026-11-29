@@ -56,7 +56,20 @@ if(process.argv[4] === 'syncwrite'){
   process.stdout.write(JSON.stringify({ idle: idle.disabled, inflight: inflight.disabled }));
   process.exit(0);
 }
+// 끌어 옮긴 뒤 전체 순서 계산: state 가 곧 [labels, hidden, label, ref] 사례 배열이다
+if(process.argv[4] === 'ordermove'){
+  process.stdout.write(JSON.stringify(state.map(c => T.cardOrderAfterMove(c[0], c[1], c[2], c[3]))));
+  process.exit(0);
+}
 const v = T.toView(state);
+// 숨김 모드: {hidden: 숨김 라벨, strip: 접힌 줄 HTML, menus: {라벨: ⋯ 메뉴 HTML}}
+if(process.argv[4] === 'hidden'){
+  const hid = v.accounts.filter(a => a.hidden);
+  const menus = {};
+  v.accounts.forEach(a => { menus[a.label] = T.cardMenu(a); });
+  process.stdout.write(JSON.stringify({ hidden: hid.map(a => a.label), strip: T.hiddenStrip(hid, false), menus }));
+  process.exit(0);
+}
 // renderCards 의 dupMap 과 같은 규칙(org|7d_reset)으로 중복 맵을 만든다
 const dups = {};
 v.accounts.forEach(a => {

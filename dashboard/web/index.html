@@ -37,8 +37,9 @@
         <div class="pop">
           <button class="mi" id="btn-off" type="button">활성 해제 <span class="mono">cct off</span></button>
           <div class="sep"></div>
-          <label class="mi swlabel"><input type="checkbox" id="chk-write"><span>쓰기 모드</span></label>
-          <p class="note">켜면 계정 등록·이름변경·삭제가 보입니다. 토큰 값은 어떤 화면·로그에도 표시하지 않습니다.</p>
+          <label class="mi swlabel"><input type="checkbox" id="chk-write"><span>편집 모드</span></label>
+          <p class="note">켜면 계정 등록·이름변경·삭제·카드 숨기기·카드 순서가 보입니다. 토큰 값은 어떤 화면·로그에도 표시하지 않습니다.</p>
+          <button class="mi write-only" id="btn-card-order" type="button">카드 순서 <span class="mono">화면만</span></button>
           <div class="sep"></div>
           <div class="mi setrow"><span>주의 임계</span><span class="setin"><input type="number" id="in-warn" min="1" max="98" step="1" title="1-98 - 위험 임계보다 작아야 합니다"><i>%</i></span></div>
           <div class="mi setrow"><span>위험 임계</span><span class="setin"><input type="number" id="in-crit" min="2" max="99" step="1" title="2-99 - 주의 임계보다 커야 합니다"><i>%</i></span></div>
@@ -82,6 +83,7 @@
       </div>
       <span class="hint" id="cards-hint"><code>cct usage --all</code> · 사용률 65% 이상 주의, 90% 이상 위험</span>
     </div>
+    <p class="visually-hidden" id="cards-status" role="status"></p>
     <div class="bento" id="cards">
       <div class="t c2 sk"><i></i><i></i><i></i><i></i></div>
       <div class="t c2 sk"><i></i><i></i><i></i><i></i></div>
@@ -152,12 +154,26 @@
   <p class="hint">cct 로 켠 세션이 429(사용량 초과)를 받으면 위에서부터 막히지 않은 다음 계정으로 넘어갑니다. 바꾼 순서는 켜진 세션에 바로 적용되지 않고, 그 세션이 다음에 429 를 받을 때 쓰입니다.</p>
   <ol class="fb-list" id="fb-list"><li class="hint">불러오는 중…</li></ol>
   <p class="visually-hidden" id="fb-status" role="status"></p>
-  <p class="hint write-hint">쓰기 모드에서 저장·막힘 해제를 할 수 있습니다 (⋯ → 쓰기 모드).</p>
+  <p class="hint write-hint">편집 모드에서 저장·막힘 해제를 할 수 있습니다 (⋯ → 편집 모드).</p>
   <div class="dlg-act">
     <button class="btn ghost" id="fb-reset" type="button" data-needs-write>이름순으로 되돌리기</button>
     <span class="grow"></span>
     <button class="btn" id="fb-close" type="button" autofocus>닫기</button>
     <button class="btn accent" id="fb-save" type="button" data-needs-write>저장</button>
+  </div>
+</dialog>
+
+<!-- 카드 순서 - 대시보드 화면의 카드 배치만 바꾼다. 폴백 순서(429 때 전환 순서)와는 별개다. -->
+<dialog class="dlg" id="dlg-order" aria-labelledby="co-title" closedby="any">
+  <h1 id="co-title">카드 순서</h1>
+  <p class="hint">대시보드에 카드가 놓이는 순서만 바꿉니다. 폴백 순서와 지갑은 그대로입니다.</p>
+  <ol class="fb-list" id="co-list"></ol>
+  <p class="visually-hidden" id="co-status" role="status"></p>
+  <div class="dlg-act">
+    <button class="btn ghost" id="co-reset" type="button" data-needs-write>기본 순서로</button>
+    <span class="grow"></span>
+    <button class="btn" id="co-close" type="button" autofocus>닫기</button>
+    <button class="btn accent" id="co-save" type="button" data-needs-write>저장</button>
   </div>
 </dialog>
 
