@@ -2012,3 +2012,52 @@ def test_service_dirs_skip_symlinks(tmp_path):
     (p3 / "pk" / "projects" / "t" / "f.jsonl").symlink_to(real / "svcdemo" / "projects" / "t" / "-x" / "s1.jsonl")
     (p3 / "pk" / "projects" / "sub").symlink_to(real / "svcdemo" / "projects" / "t")  # 하위 폴더가 심링크
     assert srv.service_jsonl_files(p3) == []
+
+
+# -- 외부 서비스 계정 지정 (cct svc-ls / svc-use) ------------------------------------------
+
+def test_services_list_fake(client):
+    code, body = client.get("/api/services")
+    assert code == 200
+    assert body["services"] == [{"name": "memsvc", "label": "main", "state": "ok"}]
+
+
+def test_svc_use_requires_write_header(client, app):
+    code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "alt2"})
+    assert code == 403 and body["error"]["code"] == "write_disabled"
+    assert not any(c["args"][:1] == ["svc-use"] for c in app.fake_cct.calls)
+
+
+def test_svc_use_fake_updates_state(client, app):
+    code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "alt2"}, WRITE)
+    assert code == 200 and body["ok"] is True
+    assert body["services"] == [{"name": "memsvc", "label": "alt2", "state": "ok"}]
+    assert app.fake_cct.calls[-2]["args"] == ["svc-use", "memsvc", "alt2"]
+    code, body = client.get("/api/services")
+    assert body["services"][0]["label"] == "alt2"
+
+
+def test_svc_use_clear_and_bad_input(client):
+    code, body = client.post("/api/svc-use", {"service": "memsvc", "clear": True}, WRITE)
+    assert code == 200 and body["services"] == [{"name": "memsvc", "label": None, "state": "unset"}]
+    code, body = client.post("/api/svc-use", {"service": "Bad!", "label": "main"}, WRITE)
+    assert code == 400
+    code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "No-Good"}, WRITE)
+    assert code == 400
+    code, body = client.post("/api/svc-use", {"service": "memsvc"}, WRITE)
+    assert code == 400
+    code, body = client.post("/api/svc-use", {"service": "nosuch", "label": "main"}, WRITE)
+    assert code == 409
+
+
+def test_svc_use_response_has_no_token(client):
+    assert client.post("/api/add", {"label": "fresh", "token": FAKE_TOKEN}, WRITE)[0] == 200
+    code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "fresh"}, WRITE)
+    assert code == 200
+    assert FAKE_TOKEN not in json.dumps(body)
+
+
+def test_cct_passes_expanded_services_dir(tmp_path):
+    cct = srv.Cct("/x/cct.sh", home=tmp_path, services_dir="~/svc-root")
+    assert cct.base_env()["CCT_SERVICES_DIR"] == str(Path("~/svc-root").expanduser())
+    assert "CCT_SERVICES_DIR" not in srv.Cct("/x/cct.sh", home=tmp_path).base_env()

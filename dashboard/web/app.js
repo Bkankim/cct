@@ -1182,7 +1182,7 @@ function showErr(m){
 
 // ── 상태 로드 ─────────────────────────────────────────────────────
 function load(quiet){
-  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); return st; })
+  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); loadServices(); return st; })
     .catch(function(e){ showErr(e.message); throw e; });
 }
 function act(btn, label, fn){
@@ -1248,6 +1248,15 @@ document.addEventListener('click', function(e){
     if(acc(n)){ toast(n+' 계정이 이미 존재함', true); return; }
     return act(b, '이름 변경', function(){ return api('/api/rename', {old:l, 'new':n}); });
   }
+  if(a==='svc-use'){
+    if(!writeOn()) return;
+    var svc = b.getAttribute('data-svc');
+    if(!confirm(l ? svc+' 서비스가 다음 호출부터 '+l+' 계정을 쓰게 할까요?' : svc+' 서비스의 계정 지정을 해제할까요?\n서비스 기본값(자체 설정)으로 돌아갑니다.')) return;
+    return act(null, svc+' 계정 '+(l ? '→ '+l : '해제'), function(){
+      return api('/api/svc-use', l ? {service:svc, label:l} : {service:svc, clear:true})
+        .then(function(r){ SVC = r.services || SVC; renderServices(); return null; });
+    });
+  }
   if(a==='hide'){
     return act(b, l+' 카드 숨기기', function(){ return api('/api/hide', {label:l, hidden:true}); });
   }
@@ -1303,6 +1312,7 @@ el('sel-auto').addEventListener('change', function(){
 el('chk-write').addEventListener('change', function(){
   document.body.classList.toggle('write', this.checked);
   syncWrite();
+  renderServices();
   try { sessionStorage.setItem('cct-write', this.checked ? '1':'0'); } catch(_){}
   toast(this.checked ? '편집 모드 켬 - 토큰 값은 화면·로그에 표시되지 않음' : '편집 모드 끔 (읽기 전용)');
 });
@@ -1396,6 +1406,38 @@ function splitBar(parts, other, peak, cls, x){
   if((other === null || other === undefined) && !rows.some(function(r){ return r.unknown; })) legend += '<span class="dim" title="세션 기록(훅) 시작 전 구간이거나, 1%당 토큰을 잡을 끝난 창이 아직 없음(7일 창은 첫 주)">그 외 미상</span>';
   return '<div class="split '+(cls||'')+'"><div class="split-bar">'+segs+'</div><div class="split-lg">'+legend+'</div></div>';
 }
+// 외부 서비스 계정 지정(cct svc-ls, 오프라인). 서비스마다 상단 버튼 하나. 토큰은 오지 않는다.
+var SVC = [];
+function loadServices(){
+  return api('/api/services').then(function(r){
+    SVC = r.services || [];
+    // 목록이 그대로여도 다시 그린다: 메뉴의 계정 목록은 지갑(S.accounts)에서 오므로 추가·삭제·숨기기를 따라가야 한다.
+    var host = el('svc-host');
+    if(!(host && host.querySelector('details[open]'))) renderServices();
+  }).catch(function(){});
+}
+function svcLabelText(s){ return s.state === 'ok' ? s.label : s.state === 'unmatched' ? '지갑과 다름' : '미지정'; }
+function renderServices(){
+  var host = el('svc-host'); if(!host) return;
+  var accs = (S && S.accounts || []).filter(function(a){ return a.token && !a.hidden; });
+  var dis = writeOn() ? '' : ' disabled';
+  host.innerHTML = SVC.map(function(s){
+    var warn = s.state === 'unmatched';
+    var items = accs.map(function(a){
+      var cur = s.state === 'ok' && s.label === a.label;
+      return '<button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="'+esc(a.label)+'" data-needs-write'+dis
+        + (cur ? ' aria-current="true"' : '')+'>'+esc(a.label)+(cur ? ' <span class="mono">지금</span>' : '')+'</button>';
+    }).join('');
+    return '<details class="menu svc"><summary class="btn'+(warn ? ' warn' : '')+'" role="button" title="'
+      + esc(s.name+' 서비스가 쓸 계정 - cct svc-use (프로브 0회)')+'">'+esc(s.name)+' · '+esc(svcLabelText(s))+'</summary><div class="pop">'
+      + (warn ? '<p class="note">지정한 토큰이 지갑과 다릅니다(재발급 뒤 등). 다시 지정하세요.</p>' : '')
+      + (items || '<p class="note">지정할 계정이 없습니다.</p>')
+      + '<div class="sep"></div><button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="" data-needs-write'+dis+'>지정 해제 <span class="mono">서비스 기본값</span></button>'
+      + '<p class="note">고르면 그 서비스의 다음 호출부터 그 계정을 씁니다.'+(writeOn() ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+      + '</div></details>';
+  }).join('');
+}
+
 var SPLIT = {};
 function loadSplit(){
   return api('/api/split').then(function(r){

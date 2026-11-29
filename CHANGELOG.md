@@ -2,6 +2,14 @@
 
 ## Unreleased - account fallback
 
+- **Choose an outside service's account.** New `cct svc-use <service> <label|--clear>` writes the
+  chosen account's setup-token to `~/.claude/cct-services/<service>/auth/token` (mode `600`,
+  atomic replace) and appends `{"ts","label"}` to `assign.jsonl` (no token); it only works for a
+  service that created `auth/` itself. `cct svc-ls [--json]` shows each such service's label and
+  state (`ok`, `unmatched`, `unset`). The dashboard adds a `<service> · <label>` button next to
+  "전체 갱신" that switches the account in edit mode (`GET /api/services`,
+  `POST /api/svc-use`). The token is written with shell builtins only and never reaches the
+  dashboard.
 - **Dashboard: tailnet machine names.** SSH origins are named by the tailnet machine name (the
   first label of the MagicDNS name, as set in the admin console) instead of the OS host name, so a
   Windows PC shows as `home-pc` rather than `DESKTOP-XXXX`. `tailscale status` now runs with
