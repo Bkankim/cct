@@ -891,6 +891,100 @@ def origin_at(marks: list[tuple[int, str | None]] | None, at: int) -> str | None
     return origin
 
 
+# 외부 서비스 기록 폴더(<services-dir>/<이름>/{projects/, sessions.jsonl}). README "대시보드 (선택)".
+# 서비스가 cct 계정 토큰으로 띄운 claude CLI 기록을 그 계정에 실제 토큰으로 귀속한다.
+SERVICE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+SVC_ORIGIN_RE = re.compile(r"^svc:[a-z0-9_-]{1,32}$")
+SERVICE_SUFFIX = " · 서비스"
+
+
+def service_dirs(root: str | Path | None) -> list[tuple[str, Path]]:
+    """서비스 폴더 (이름, 경로) 이름순. 루트·서비스 폴더가 심링크면 건너뛴다."""
+    if not root:
+        return []
+    base = Path(root).expanduser()
+    try:
+        if base.is_symlink() or not base.is_dir():
+            return []
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    out = []
+    for p in entries:
+        try:
+            if SERVICE_NAME_RE.match(p.name) and not p.is_symlink() and p.is_dir():
+                out.append((p.name, p))
+        except OSError:
+            continue
+    return out
+
+
+def service_jsonl_files(root: str | Path | None) -> list[Path]:
+    """서비스 폴더들의 projects/ 아래 jsonl. 어느 단계든 심링크는 따라가지 않는다."""
+    files: list[Path] = []
+    for _name, d in service_dirs(root):
+        proj = d / "projects"
+        try:
+            if proj.is_symlink() or not proj.is_dir():
+                continue
+        except OSError:
+            continue
+        for dirpath, dirnames, filenames in os.walk(proj, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = sorted(n for n in dirnames if not (dp / n).is_symlink())
+            for n in sorted(filenames):
+                f = dp / n
+                if n.endswith(".jsonl") and not f.is_symlink():
+                    files.append(f)
+    return files
+
+
+def load_service_sessions(root: str | Path | None) -> tuple[dict[str, list[tuple[int, str]]],
+                                                           dict[str, list[tuple[int, str]]]]:
+    """서비스 sessions.jsonl 들 -> (세션ID -> [(시각, 라벨)], 세션ID -> [(시각, "svc:<이름>")]).
+
+    origin 이 정확히 svc:<자기 폴더 이름> 이 아닌 줄은 통째로 버린다. 같은 세션ID가 여러 서비스에
+    있으면 이름순 첫 서비스만 쓴다.
+    """
+    marks: dict[str, list[tuple[int, str]]] = {}
+    origins: dict[str, list[tuple[int, str]]] = {}
+    owner: dict[str, str] = {}
+    for name, d in service_dirs(root):
+        path = d / "sessions.jsonl"
+        want = "svc:" + name
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts, sid, label, origin = (obj.get("ts"), obj.get("session_id"),
+                                          obj.get("label"), obj.get("origin"))
+                if not (isinstance(ts, int) and not isinstance(ts, bool)
+                        and isinstance(sid, str) and sid
+                        and isinstance(label, str) and LABEL_RE.match(label)
+                        and isinstance(origin, str) and SVC_ORIGIN_RE.match(origin)
+                        and origin == want):
+                    continue
+                if owner.setdefault(sid, name) != name:
+                    continue
+                marks.setdefault(sid, []).append((ts, label))
+                origins.setdefault(sid, []).append((ts, origin))
+    for m in marks.values():
+        m.sort()
+    for o in origins.values():
+        o.sort(key=lambda x: x[0])
+    return marks, origins
+
+
 def load_token_ledger(path: str | Path) -> list[dict]:
     """cct-token.sh 장부(cct-token-log.jsonl, 돌린 .1 포함)를 읽는다. 깨진 줄·형식 밖 값은 건너뛴다."""
     out: list[dict] = []
@@ -1054,9 +1148,17 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
         w["sessions"] = len({m["session"] for m in inside})
         w["by_origin"] = {}
         w["_local"] = []                         # (시각, 로컬 토큰) - 조회 두 점 사이 로컬 사용을 빼는 데 쓴다
+        w["_pre_tokens"] = 0                     # 기록 전 몫에 이미 든 서비스 토큰 - 표에는 보이되 출처 몫·1%당 토큰에는 안 넣는다
+        # untracked 는 기록 시작 직전 조회값이다 - 그 조회 시각까지의 서비스 사용만 그 안에 들어 있다
+        cut = None
+        if tracking_since is not None and w["start"] < tracking_since < w["reset"]:
+            cut = max((at for at, _u in w["_samples"] if at <= tracking_since), default=None)
         for m in inside:
-            o = m.get("origin") or ORIGIN_UNKNOWN
             t = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
+            if m.get("pre_tracking") and cut is not None and m["at"] <= cut:
+                w["_pre_tokens"] += t
+                continue
+            o = m.get("origin") or ORIGIN_UNKNOWN
             w["by_origin"][o] = w["by_origin"].get(o, 0) + t
             w["_local"].append((m["at"], t))
         for ev in limits:
@@ -1121,7 +1223,8 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
     기록 시작 전에 이미 쓴 몫(untracked)은 빼고 그 뒤 증가분만 나눈다.
     """
     def wtokens(w: dict) -> int:
-        return w["input"] + w["output"] + w["cache_create"] + w["cache_read"]
+        return (w["input"] + w["output"] + w["cache_create"] + w["cache_read"]
+                - w.get("_pre_tokens", 0))
 
     def tracked(w: dict) -> float:                 # 기록 시작 뒤 증가분(0-1)
         return max(0.0, w["peak"] - (w["untracked"] or 0.0))
@@ -1190,6 +1293,7 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
     for w in windows:                       # 계산용 칸은 응답에 싣지 않는다
         w.pop("_samples", None)
         w.pop("_local", None)
+        w.pop("_pre_tokens", None)
     return {
         "tokens_per_pct": per_pct,
         "per_pct_basis": basis,
@@ -1208,9 +1312,11 @@ class TokenScanner:
     실프로브·네트워크와 무관한 로컬 디스크 읽기라 프로브 예산을 쓰지 않는다.
     """
 
-    def __init__(self, db: DashDB, root: str | Path, enabled: bool = True):
+    def __init__(self, db: DashDB, root: str | Path, enabled: bool = True,
+                 services_dir: str | Path | None = None):
         self.db = db
         self.root = Path(root).expanduser()
+        self.services_dir = services_dir   # 외부 서비스 기록 폴더(<이름>/projects 도 함께 읽는다)
         self.enabled = enabled
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -1251,6 +1357,7 @@ class TokenScanner:
                 files = sorted(self.root.rglob("*.jsonl"))
             except OSError:
                 files = []
+            files += service_jsonl_files(self.services_dir)
             self.progress = {"done": 0, "total": len(files)}
             for path in files:
                 try:
@@ -2058,9 +2165,10 @@ class App:
                  scanner: TokenScanner | None = None, notifier=None,
                  providers=None, sessions_file: str | Path | None = None,
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
-                 tokens_enabled: bool = True):
+                 tokens_enabled: bool = True, services_dir: str | Path | None = None):
         self.cct = cct
         self.sessions_file = sessions_file     # cct-session-hook.sh 기록 (계정별 귀속)
+        self.services_dir = services_dir       # 외부 서비스 기록 폴더 (sessions.jsonl 로 귀속)
         self.peers = peers or PeerNames()      # 접속 출처 IP -> 테일넷 기기 이름
         self.tokens_enabled = tokens_enabled   # False 면(--no-tokens) 로컬 사용을 모르는 것으로 본다
         self.token_log = token_log             # cct-token.sh 장부 (Aside 등 토큰 브릿지 사용 기록)
@@ -2699,7 +2807,7 @@ class App:
 
     def _session_requests(self, label: str, session: str, days: int) -> dict:
         """세션 1개에서 이 계정에 귀속된 요청 목록(대화 내용 없이 토큰·비용만)."""
-        marks = load_sessions(self.sessions_file) if self.sessions_file else {}
+        marks, _origins, _host = self.session_marks()
         reqs = []
         for (at, _sid, _project, model, i, o, c5m, c1h, cr,
              cost) in self.db.session_entries([session], now_i() - days * 86400):
@@ -2713,10 +2821,10 @@ class App:
     def _account_payload(self, label: str, days: int) -> dict:
         since = now_i() - days * 86400
         month0 = month_start(now_i())
-        marks = load_sessions(self.sessions_file) if self.sessions_file else {}
-        origins = load_session_origins(self.sessions_file) if self.sessions_file else {}
-        mine = [sid for sid, m in marks.items() if any(lbl == label for _, lbl in m)]
-        tracking_since = min((m[0][0] for m in marks.values() if m), default=None)
+        marks, origins, host_ids = self.session_marks()
+        # 기록 시작 시점은 호스트 훅 기록으로만 잡는다 - 서비스 기록을 소급해도 다른 계정의 '기록 전' 몫이 바뀌지 않게
+        tracking_since = min((m[0][0] for sid, m in marks.items() if m and sid in host_ids),
+                             default=None)
         # 7d 창은 since 보다 최대 7일 먼저 열린다 - 창 최고치와 기록 시작 시점 사용률을 알려면 그만큼 더 읽는다
         history_all = self.db.label_history(label, since - WINDOW_7D_SEC)
         wkind = window_kind(history_all)
@@ -2724,6 +2832,10 @@ class App:
         history = [h for h in history_all if h[0] >= since - dur]
         # 가장 오래된 창은 since 보다 먼저 시작할 수 있다 - 창 집계용 메시지는 그 시작부터 모은다
         win_floor = min([since] + [h[ri] - dur for h in history if isinstance(h[ri], int)])
+        # 서비스 세션은 호출마다 하나씩 쌓인다 - 조회 범위 하루 전 이후에 시작한 것만 넣어 SQL 변수 수를 묶는다
+        svc_floor = min(win_floor, month0) - 86400
+        mine = [sid for sid, m in marks.items() if any(lbl == label for _, lbl in m)
+                and (sid in host_ids or m[-1][0] >= svc_floor)]
         msgs, win_msgs = [], []
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
@@ -2735,7 +2847,10 @@ class App:
             if at < win_floor:
                 continue
             m = {"at": at, "session": sid, "project": project or "-",
-                 "origin": self.peers.name(origin_at(origins.get(sid), at)),
+                 # 기록 시작 전의 서비스 사용 후보: 창마다 기록 전 몫에 든 부분만 account_windows 가 뺀다
+                 "pre_tracking": (sid not in host_ids and tracking_since is not None
+                                  and at < tracking_since),
+                 "origin": self.origin_name(origin_at(origins.get(sid), at)),
                  "model": model, "input": int(i or 0), "output": int(o or 0),
                  "cache_create": int(c5m or 0) + int(c1h or 0),
                  "cache_read": int(cr or 0), "cost": float(cost or 0.0)}
@@ -2839,6 +2954,29 @@ class App:
             return {"name": name or "$%g" % usd, "auto": False, "window": window}
         auto = {"5h": "Max", "7d": "Ultra"}.get(window or "")
         return {"name": auto, "auto": True, "window": window}
+
+    def session_marks(self) -> tuple[dict, dict, set]:
+        """세션 귀속 기록: 호스트 훅 기록 + 외부 서비스 기록. (marks, origins, 호스트 세션ID 집합).
+
+        같은 세션ID가 호스트 기록에 있으면 서비스 쪽 기록은 버린다(사람 기록이 이긴다).
+        """
+        marks = load_sessions(self.sessions_file) if self.sessions_file else {}
+        origins: dict = load_session_origins(self.sessions_file) if self.sessions_file else {}
+        host_ids = set(marks) | set(origins)   # 라벨 줄이 형식 밖이어도 훅 기록에 있는 세션이면 사람 기록이다
+        if self.services_dir:
+            smarks, sorigins = load_service_sessions(self.services_dir)
+            for sid, m in smarks.items():
+                if sid in host_ids:
+                    continue
+                marks[sid] = m
+                origins[sid] = sorigins.get(sid, [])
+        return marks, origins, host_ids
+
+    def origin_name(self, origin: str | None) -> str:
+        """출처 값 -> 화면 이름. 서비스(svc:<이름>)는 기기 이름과 섞이지 않게 접미어를 붙인다."""
+        if origin and SVC_ORIGIN_RE.match(origin):
+            return origin[4:] + SERVICE_SUFFIX
+        return self.peers.name(origin)
 
     def ledger_source(self, ev: dict) -> str:
         """장부 한 줄 -> 화면에 보일 출처 이름. 맥의 Aside, 원격 기기, 그 밖의 맥 프로그램을 가른다."""
@@ -3437,6 +3575,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sessions-file",
                    default=str(Path("~/.claude/cct-sessions.jsonl").expanduser()),
                    help="cct-session-hook.sh 가 남기는 세션->라벨 기록 (계정별 상세)")
+    p.add_argument("--services-dir", default="~/.claude/cct-services",
+                   help="외부 서비스 기록 폴더 (기본 ~/.claude/cct-services, README '대시보드')")
     p.add_argument("--no-tokens", action="store_true",
                    help="JSONL 토큰 스캔 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
@@ -3498,7 +3638,8 @@ def main(argv: list[str] | None = None) -> int:
         notifier = None                  # 알림도 이력에만 남긴다
         providers = None if args.no_providers else pv.FakeProviderManager(fixtures)
     else:
-        scanner = None if args.no_tokens else TokenScanner(db, args.projects_dir)
+        scanner = None if args.no_tokens else TokenScanner(db, args.projects_dir,
+                                                           services_dir=args.services_dir)
         notifier = notify_macos
         providers = None if args.no_providers else \
             pv.ProviderManager(pv.ProviderStore(args.providers_file))
@@ -3517,6 +3658,7 @@ def main(argv: list[str] | None = None) -> int:
         token_log=fake_ledger if args.fake else args.token_log,
         tokens_enabled=args.fake or not args.no_tokens,
         peers=PeerNames(FAKE_PEERS) if args.fake else None,
+        services_dir=None if args.fake else args.services_dir,
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,

@@ -156,6 +156,47 @@ test_label_env(){
   rm -rf "$sb"
 }
 
+# cct label-of: stdin 토큰 -> 지갑 라벨(오프라인). 토큰은 출력에 나오면 안 된다.
+test_label_of(){
+  echo "== cct label-of =="
+  local sb sh out rc
+  sb="$(mktemp -d)"; mkdir -p "$sb/home"
+  # 따옴표·CRLF 값, 같은 토큰을 두 라벨이 쓰는 경우(이름순 첫 라벨 alpha 가 이긴다)
+  printf 'CCT_TOKEN_ZED="tok-lo-dup-1"\r\nCCT_TOKEN_BETA='"'"'tok-lo-beta-2'"'"'\nCCT_TOKEN_ALPHA=tok-lo-dup-1\n' > "$sb/tokens.env"
+  chmod 600 "$sb/tokens.env"
+  ln -s "$sb/tokens.env" "$sb/link.env"
+  : > "$sb/empty.env"; chmod 600 "$sb/empty.env"
+  lo(){ # $1 셸 $2 지갑 $3 stdin [$4 인자]  -> "rc|stdout+stderr"
+    local o r
+    # shellcheck disable=SC2016  # $1 은 안쪽 셸이 푼다
+    o="$(printf '%s' "$3" | env -i HOME="$sb/home" PATH="/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$2" \
+      "$1" -f -c '. "$1"; shift; cct label-of "$@"' lo "$REPO/cct.sh" ${4:+"$4"} 2>&1)"; r=$?
+    printf '%s|%s' "$r" "$o"
+  }
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || { echo "  ($sh 없음 - 건너뜀)"; continue; }
+    out="$(lo "$sh" "$sb/tokens.env" $'tok-lo-dup-1\n')"
+    chk "[$sh] 같은 토큰 두 라벨이면 이름순 첫 라벨" "0|alpha" "$out"
+    out="$(lo "$sh" "$sb/tokens.env" $'  tok-lo-beta-2 \r\n')"
+    chk "[$sh] 따옴표 값·앞뒤 공백·CR 정리 뒤 일치" "0|beta" "$out"
+    out="$(lo "$sh" "$sb/tokens.env" $'tok-lo-nope-3\n')"
+    chk "[$sh] 불일치 rc=1 출력 없음" "1|" "$out"
+    out="$(lo "$sh" "$sb/missing.env" $'tok-lo-dup-1\n')"
+    chk "[$sh] 지갑 없음 rc=1" "1|" "$out"
+    out="$(lo "$sh" "$sb/empty.env" $'tok-lo-dup-1\n')"
+    chk "[$sh] 빈 지갑 rc=1" "1|" "$out"
+    out="$(lo "$sh" "$sb/link.env" $'tok-lo-dup-1\n')"
+    chk_has "[$sh] 심링크 지갑 rc=3" "3|" "${out:0:2}"
+    chk_not_has "[$sh] 심링크 지갑 출력에 토큰 없음" "tok-lo-" "$out"
+    out="$(lo "$sh" "$sb/tokens.env" '')"
+    chk "[$sh] 빈 stdin rc=2 사용법" "2|사용법: cct label-of < 토큰" "$out"
+    out="$(lo "$sh" "$sb/tokens.env" $'tok-lo-dup-1\n' extra)"
+    chk "[$sh] 인자 있음 rc=2 사용법" "2|사용법: cct label-of < 토큰" "$out"
+  done
+  unset -f lo
+  rm -rf "$sb"
+}
+
 # SessionStart 훅: claude 가 세션을 열 때 {시각, 세션ID, 라벨, source} 한 줄을 남긴다.
 test_session_hook(){
   echo "== SessionStart 훅 =="
@@ -4181,12 +4222,13 @@ case "${1:-all}" in
   runtime) test_runtime_regressions ;;
   final4) test_final4_runtime_security ;;
   label)  test_label_env ;;
+  label_of) test_label_of ;;
   hook)   test_session_hook ;;
   install-hook) test_install_hook ;;
   fallback) test_fallback ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_session_hook; test_install_hook; test_fallback ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_session_hook; test_install_hook; test_fallback ;;
+  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
 esac
 
 echo

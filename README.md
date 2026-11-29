@@ -64,6 +64,7 @@ cct personal                  # personal 계정으로 전환
 | `cct check [라벨]` | 실제 호출로 토큰 유효성 점검 |
 | `cct fp [라벨]` / `cct who [라벨]` | 실제 호출의 계정 지문으로 중복 계정 점검 |
 | `cct usage [--json] [라벨\|--all]` | 구독 5h/7d/7f 사용률과 리셋 시각 (프로브 ≤32토큰). `--json`은 라벨당 JSON 한 줄(NDJSON) |
+| `cct label-of < 토큰` | stdin으로 받은 토큰이 지갑의 어느 라벨인지 라벨만 출력 (오프라인). 외부 서비스 기록을 계정에 귀속할 때 쓴다 |
 | `cct fallback [--json]` | 폴백 순서(포함·제외·막힘과 해제 시각)와 cct로 켠 실행 중 세션 (오프라인) |
 | `cct fallback order <라벨>... \| --reset` | 준 라벨만 그 순서로 포함하고 나머지는 제외 / 이름순 전체 포함 |
 | `cct fallback switch <라벨> <런ID>... \| --all` | 실행 중 세션을 그 계정으로 강제 전환 (캐시가 깨짐) |
@@ -73,7 +74,7 @@ cct personal                  # personal 계정으로 전환
 라벨은 소문자 영문, 숫자, 밑줄만 허용한다: `[a-z0-9_][a-z0-9_]*`.<br>
 서브커맨드 이름(`fallback` 포함)은 라벨로 새로 등록할 수 없다. 이전에 등록한 `fallback` 라벨은 `cct run fallback`으로 실행한다.
 
-**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정으로 `fallback switch`, 실행 중이 아니라 건너뛴 런), `2` 사용법·라벨 형식 오류(`fallback order`의 미등록·중복 라벨 포함)다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 셋이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다.
+**종료 코드**는 `0` 성공, `1` 실행 실패(계정·토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정으로 `fallback switch`, 실행 중이 아니라 건너뛴 런), `2` 사용법·라벨 형식 오류(`fallback order`의 미등록·중복 라벨 포함)다. 실행 명령(`cct`, `cct <라벨>`, `cct run`)은 claude의 종료 코드를 그대로 돌려준다. 예외는 넷이다. `cct doctor`는 FAIL이 있으면 `1`, `cct check`는 토큰이 없으면 `2`이고 전체 점검은 하나라도 문제면 `1`, `cct fp`·`cct who`·`cct usage`는 토큰 없음·응답 실패를 출력으로만 알리고 `0`이다. `cct label-of`는 일치 `0`, 불일치(지갑이 없거나 비어 있어도) `1`, 사용법 `2`, 지갑을 읽을 수 없음(심링크·일반 파일 아님) `3`이다.
 
 ### 기본 동작과 환경 변수
 
@@ -138,6 +139,13 @@ uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(실�
 ```
 
 계정 카드를 누르면 그 계정의 상세(창 구간별 사용률, 한도 도달 시각, 세션·요청별 토큰과 API 환산 비용, 모델·프로젝트별 비중, 어디서 썼는지)가 열린다. 카드와 상세의 "어디서" 막대는 창 사용률을 기록 전 몫, 기기별 몫(SSH로 붙은 세션은 테일넷 기기 이름), `cct-token.sh` 장부로 추정한 출처, 나머지 바깥(웹·앱·cct 밖)으로 나눈다. 5h 한도가 없는 요금제(최근 조회에 5h 창이 없는 계정)는 7일 창으로 나누고 카드에 요금제 배지를 붙인다. 계정 구분은 설치기가 `~/.claude/settings.json`의 SessionStart에 등록하는 `~/.claude/cct-session-hook.sh`가 담당한다. `cct`로 띄운 세션마다 `{시각, 세션ID, 라벨, 접속 출처}` 한 줄을 `~/.claude/cct-sessions.jsonl`(mode `600`)에 남기고, 토큰과 대화 내용은 적지 않는다. 등록을 원하지 않으면 `CCT_NO_SESSION_HOOK=1 bash install.sh`. 상세 화면에 계정의 월 구독료를 넣으면 이번 달 API 환산 비용이 구독료의 몇 배인지 보여 준다. 세션이 돌고 있는 계정의 사용률은 Claude Code가 응답마다 갱신하는 statusline 캐시(`~/.claude/orca-usage-cache.json`)에서 읽어 자동 반영하므로 조회 호출이 없다. 이 맥에서 `cct`로 실행한 세션만 계정별로 나뉘고, 웹·앱·다른 PC 사용은 사용률로만 보인다.
+
+**외부 서비스 기록.** cct 계정 토큰을 쓰는 서비스(예: 메모리 서버가 띄우는 claude CLI)의 사용도 실제 토큰으로 그 계정에 귀속할 수 있다. 서비스 쪽이 `~/.claude/cct-services/<이름>/`(`<이름>`은 `[a-z0-9_-]{1,32}`, 폴더 `700`·파일 `600`)에 두 가지를 쓰면 대시보드(`--services-dir`로 경로 변경)가 함께 읽고, "어디서" 막대에 `<이름> · 서비스`로 따로 보인다.
+
+- `projects/**/*.jsonl`: Claude Code 대화 기록 형식. 남겨도 되는 키는 최상위 `type`, `timestamp`, `sessionId`, `requestId`, `uuid`, `isApiErrorMessage`, `error`, `model`, `costUSD`, `cwd`, `gitBranch`, `quotaLimits`(안은 `rateLimitType`, `resetsAt`)와 `message`의 `id`, `model`, `usage`뿐이다. 본문(`content`, `toolUseResult`, `aiTitle` 등)은 넣지 않는다. 줄 순서는 원본을 지키고 같은 원본에서는 늘 같은 사본을 만든다.
+- `sessions.jsonl`: `{"ts":<epoch>,"session_id":"<ID>","label":"<라벨>","origin":"svc:<이름>"}`. `origin`이 자기 폴더 이름과 다른 줄은 버린다. 라벨은 `cct label-of`로 토큰을 대조해 정한다.
+
+같은 세션ID가 `cct-sessions.jsonl`에도 있으면 그쪽(사람 기록)이 이긴다. 서비스 기록은 "기록 시작 시점"을 앞당기지 않는다. 어느 단계든 심링크는 따라가지 않는다. 한계: 계정 상세는 조회 범위 하루 전 이후에 시작한 서비스 세션만 본다(서비스 세션은 호출 하나라 짧다는 전제). `cct rename` 뒤 옛 라벨로 적힌 줄은 따라가지 않는다(`cct-sessions.jsonl`도 같다).
 
 기본은 `127.0.0.1` 바인드와 읽기 우선이고, 토큰 값은 화면·응답·로그 어디에도 나오지 않는다. 사용률 조회는 실제 API 호출이라 사용량을 조금 소비한다. 화면 구성, 프로브 비용, 상시 실행, GPT·Grok 연동과 고지는 [dashboard/README.md](dashboard/README.md)에 있다.
 

@@ -2,6 +2,14 @@
 
 ## Unreleased - account fallback
 
+- **Outside service usage.** New `cct label-of` reads a token on stdin and prints the wallet
+  label it belongs to (offline; exit 0 match, 1 no match, 2 usage, 3 unreadable wallet; the
+  token is handled with shell builtins only). The dashboard also reads
+  `~/.claude/cct-services/<name>/` (`--services-dir`): Claude Code-format transcripts stripped
+  to a key whitelist under `projects/`, plus `sessions.jsonl` mapping session IDs to labels
+  with `origin: "svc:<name>"`. That usage counts toward the account with real token numbers and
+  shows as `<name> · 서비스` in the "where" split. Host `cct-sessions.jsonl` records win on
+  conflicts, service records never move `tracking_since`, and symlinks are never followed.
 - **Dashboard: "where was it used" split.** Each account card and detail view splits the current
   window's utilization into: the share used before session tracking started, per-machine shares
   (`cct-session-hook.sh` now records `origin`: `local` or `ssh:<client IP>`, named via
