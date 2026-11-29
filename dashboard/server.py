@@ -366,7 +366,7 @@ def month_start(now: int) -> int:
     return int(time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1)))
 
 
-TOKENS_SCHEMA = 2
+TOKENS_SCHEMA = 3              # 3: 세션 제목·브랜치(session_meta) - 올리면 전체 재집계
 ACCOUNT_BUCKET_SEC = 900       # 계정 상세 타임라인 막대 1칸(15분)
 WINDOW_5H_SEC = 5 * 3600
 
@@ -454,6 +454,11 @@ class DashDB:
                 " resets_at INTEGER)")
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            # 세션 1개의 표시 정보. title 은 Claude Code 가 붙인 세션 제목(ai-title) -
+            # 대화 본문은 아니지만 내용을 요약하므로 화면에는 설정(show_titles)이 켜졌을 때만 낸다.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS session_meta ("
+                " session TEXT PRIMARY KEY, title TEXT, branch TEXT)")
         if self.is_file:
             for suffix in ("", "-wal", "-shm"):
                 try:
@@ -525,10 +530,10 @@ class DashDB:
         return series
 
     def label_history(self, label: str, since: int) -> list[tuple]:
-        """계정 1개의 원본 프로브 행 (at, u5, u7, uf, r5) 시각순."""
+        """계정 1개의 원본 프로브 행 (at, u5, u7, uf, r5, r7) 시각순."""
         with self._lock:
             return self.conn.execute(
-                "SELECT at, u5, u7, uf, r5 FROM history WHERE label=? AND at >= ?"
+                "SELECT at, u5, u7, uf, r5, r7 FROM history WHERE label=? AND at >= ?"
                 " ORDER BY at", (label, since)).fetchall()
 
     def history_count(self) -> int:
@@ -571,6 +576,29 @@ class DashDB:
             self.conn.execute("DELETE FROM tokens_entries")
             self.conn.execute("DELETE FROM limit_events")
             self.conn.execute("DELETE FROM tokens_files")
+            self.conn.execute("DELETE FROM session_meta")
+
+    def add_session_meta(self, meta: dict[str, dict]) -> None:
+        """{세션: {title, branch}} - 빈 값은 기존 값을 지우지 않는다."""
+        rows = [(sid, m.get("title"), m.get("branch")) for sid, m in meta.items() if sid]
+        if not rows:
+            return
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "INSERT INTO session_meta (session, title, branch) VALUES (?, ?, ?)"
+                " ON CONFLICT(session) DO UPDATE SET"
+                " title=COALESCE(excluded.title, title), branch=COALESCE(excluded.branch, branch)",
+                rows)
+
+    def session_meta(self, sessions: list[str]) -> dict[str, dict]:
+        if not sessions:
+            return {}
+        marks = ",".join("?" * len(sessions))
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT session, title, branch FROM session_meta WHERE session IN (%s)" % marks,
+                tuple(sessions)).fetchall()
+        return {sid: {"title": t, "branch": b} for sid, t, b in rows}
 
     def tokens_count(self) -> int:
         with self._lock:
@@ -664,7 +692,11 @@ def limit_event(obj: dict, path: Path, lineno: int) -> tuple | None:
             resets if isinstance(resets, int) else None)
 
 
-def parse_claude_jsonl(path: Path, events: list | None = None) -> list[tuple]:
+TITLE_MAX = 120
+
+
+def parse_claude_jsonl(path: Path, events: list | None = None,
+                       meta: dict | None = None) -> list[tuple]:
     """Claude Code 세션 로그 한 파일에서 토큰 사용 엔트리만 뽑는다.
 
     메시지 본문은 읽는 즉시 버린다 - 반환 값에는 날짜·모델·토큰 수·비용만 담는다.
@@ -680,13 +712,21 @@ def parse_claude_jsonl(path: Path, events: list | None = None) -> list[tuple]:
         for lineno, line in enumerate(fh):
             # json.loads 전에 싼 문자열 검사로 사용량 없는 줄(user 등)을 걸러낸다.
             if ('"usage"' not in line and '"costUSD"' not in line
-                    and (events is None or '"rate_limit"' not in line)):
+                    and (events is None or '"rate_limit"' not in line)
+                    and (meta is None or '"ai-title"' not in line)):
                 continue
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
             if not isinstance(obj, dict):
+                continue
+            if obj.get("type") == "ai-title":
+                sid, title = obj.get("sessionId"), obj.get("aiTitle")
+                if meta is not None and isinstance(sid, str) and sid and isinstance(title, str):
+                    title = " ".join(title.split())[:TITLE_MAX]
+                    if title:
+                        meta.setdefault(sid, {})["title"] = title   # 뒤 줄(갱신된 제목)이 이긴다
                 continue
             if obj.get("isApiErrorMessage"):
                 ev = limit_event(obj, path, lineno) if events is not None else None
@@ -737,6 +777,10 @@ def parse_claude_jsonl(path: Path, events: list | None = None) -> list[tuple]:
             cost = entry_cost(model, tokens, obj.get("costUSD"))
             sid = obj.get("sessionId")
             cwd = obj.get("cwd")
+            branch = obj.get("gitBranch")
+            if (meta is not None and isinstance(sid, str) and sid and isinstance(branch, str)
+                    and branch and branch != "HEAD"):
+                meta.setdefault(sid, {})["branch"] = branch[:TITLE_MAX]
             rows.append((uniq, date, model, tokens["input"], tokens["output"],
                          tokens["cache_5m"], tokens["cache_1h"],
                          tokens["cache_read"], cost, iso_epoch(obj.get("timestamp")),
@@ -773,6 +817,118 @@ def load_sessions(path: str | Path) -> dict[str, list[tuple[int, str]]]:
     return out
 
 
+ORIGIN_RE = re.compile(r"^(local|ssh|ssh:[0-9A-Fa-f:.]{2,45})$")
+
+
+def load_session_origins(path: str | Path) -> dict[str, str]:
+    """cct-session-hook.sh 기록에서 세션ID -> 접속 출처(local / ssh:<IP>). 출처를 적기 전 기록은 빠진다.
+
+    한 세션의 첫 기록을 쓴다 - resume·compact 로 다시 적혀도 처음 연 곳이 그 세션의 출처다.
+    """
+    out: dict[str, str] = {}
+    try:
+        fh = open(Path(path).expanduser(), encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    with fh:
+        for line in fh:
+            if '"origin"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            sid, origin = obj.get("session_id"), obj.get("origin")
+            if (isinstance(sid, str) and sid and sid not in out
+                    and isinstance(origin, str) and ORIGIN_RE.match(origin)):
+                out[sid] = origin
+    return out
+
+
+def load_token_ledger(path: str | Path) -> list[dict]:
+    """cct-token.sh 장부(cct-token-log.jsonl, 돌린 .1 포함)를 읽는다. 깨진 줄·형식 밖 값은 건너뛴다."""
+    out: list[dict] = []
+    base = Path(path).expanduser()
+    for p in (base.with_name(base.name + ".1"), base):
+        try:
+            fh = open(p, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts, label = obj.get("ts"), obj.get("label")
+                frm, caller = obj.get("from"), obj.get("caller")
+                if (isinstance(ts, int) and isinstance(label, str) and LABEL_RE.match(label)
+                        and isinstance(frm, str) and ORIGIN_RE.match(frm)):
+                    out.append({"ts": ts, "label": label, "from": frm,
+                                "caller": caller if isinstance(caller, str) else ""})
+    return out
+
+
+ORIGIN_LOCAL = "Mac 직접"
+ORIGIN_UNKNOWN = "Mac (출처 기록 전)"
+TAILSCALE_BINS = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+
+
+class PeerNames:
+    """테일넷 IP -> 기기 이름. `tailscale status --json` 을 10분마다 한 번만 읽는다(로컬 데몬 조회, 네트워크 0)."""
+
+    TTL = 600
+
+    def __init__(self, fixed: dict[str, str] | None = None):
+        self.fixed = fixed          # 픽스처·시험용 고정 표
+        self._map: dict[str, str] = {}
+        self._at = 0
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict[str, str]:
+        exe = next((b for b in TAILSCALE_BINS if shutil.which(b) or Path(b).is_file()), None)
+        if exe is None:
+            return {}
+        try:
+            r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5)
+            data = json.loads(r.stdout) if r.returncode == 0 else {}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {}
+        out: dict[str, str] = {}
+        nodes = list((data.get("Peer") or {}).values()) + [data.get("Self") or {}]
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            name = node.get("HostName") or (node.get("DNSName") or "").split(".")[0]
+            if not isinstance(name, str) or not name:
+                continue
+            for ip in node.get("TailscaleIPs") or []:
+                if isinstance(ip, str):
+                    out[ip] = name[:40]
+        return out
+
+    def name(self, origin: str | None) -> str:
+        if not origin:
+            return ORIGIN_UNKNOWN
+        if origin == "local":
+            return ORIGIN_LOCAL
+        ip = origin[4:] if origin.startswith("ssh:") else ""
+        if self.fixed is not None:
+            table = self.fixed
+        else:
+            with self._lock:
+                if now_i() - self._at > self.TTL:
+                    self._map, self._at = self._load(), now_i()
+                table = self._map
+        if ip and ip in table:
+            return table[ip]
+        return "SSH " + ip if ip else "SSH"
+
+
 def label_at(marks: list[tuple[int, str]], at: int | None) -> str | None:
     """세션 기록 marks 기준으로 시각 at 의 메시지가 어느 라벨인지."""
     label = None
@@ -783,24 +939,50 @@ def label_at(marks: list[tuple[int, str]], at: int | None) -> str | None:
     return label if at is not None else None
 
 
-def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
-                    now: int) -> list[dict]:
-    """프로브 기록의 5h 초기화 시각(r5)으로 창을 나누고, 창마다 로컬 사용·한도 도달을 붙인다.
+WINDOW_7D_SEC = 7 * 86400
+WINDOW_KINDS = {                 # 창 종류 -> (history 의 사용률 칸, 초기화 칸, 길이, 한도 에러 종류)
+    "5h": (1, 4, WINDOW_5H_SEC, "five_hour"),
+    "7d": (2, 5, WINDOW_7D_SEC, "seven_day"),
+}
 
-    도달 시각은 사용률이 처음 100% 로 찍힌 프로브와 첫 five_hour 한도 에러 중 이른 쪽.
+
+def window_kind(history: list[tuple]) -> str:
+    """계정의 기준 창. 가장 최근 조회에 5h 값이 있으면 5h, 없고 7d 만 있으면 7d.
+
+    Ultra 요금제는 5h 한도가 없다(조회에 5h 창이 아예 안 온다). 요금제가 바뀐 날부터 따라가도록
+    기간 전체가 아니라 마지막 조회로 정한다. 조회가 없으면 5h.
     """
+    for row in reversed(history):
+        if row[1] is not None:
+            return "5h"
+        if row[2] is not None:
+            return "7d"
+    return "5h"
+
+
+def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
+                    now: int, kind: str = "5h", tracking_since: int | None = None) -> list[dict]:
+    """프로브 기록의 초기화 시각으로 창(5h 또는 7d)을 나누고, 창마다 로컬 사용·한도 도달을 붙인다.
+
+    도달 시각은 사용률이 처음 100% 로 찍힌 프로브와 첫 한도 에러 중 이른 쪽.
+    untracked: 세션 기록(훅) 시작 시점에 이미 쓴 몫(0-1). 창 전체가 기록 전이면 None,
+    기록 시작 전에 열린 창인데 그 직전 조회가 없어도 None(얼마나 썼는지 모른다).
+    """
+    ui, ri, dur, limit_kind = WINDOW_KINDS[kind]
     wins: dict[int, dict] = {}
-    for at, u5, _u7, _uf, r5 in history:
-        if not isinstance(r5, int):
+    for row in history:
+        at, u, r = row[0], row[ui], row[ri]
+        if not isinstance(r, int):
             continue
-        w = wins.setdefault(r5, {"reset": r5, "start": r5 - WINDOW_5H_SEC,
-                                 "active": r5 > now, "peak": 0.0, "hit_at": None,
-                                 "requests": 0, "input": 0, "output": 0,
-                                 "cache_create": 0, "cache_read": 0, "cost": 0.0,
-                                 "sessions": 0})
-        if isinstance(u5, (int, float)):
-            w["peak"] = max(w["peak"], float(u5))
-            if u5 >= 1.0 and w["hit_at"] is None:
+        w = wins.setdefault(r, {"reset": r, "start": r - dur, "kind": kind,
+                                "active": r > now, "peak": 0.0, "hit_at": None,
+                                "requests": 0, "input": 0, "output": 0,
+                                "cache_create": 0, "cache_read": 0, "cost": 0.0,
+                                "sessions": 0, "_samples": []})
+        if isinstance(u, (int, float)):
+            w["_samples"].append((at, float(u)))
+            w["peak"] = max(w["peak"], float(u))
+            if u >= 1.0 and w["hit_at"] is None:
                 w["hit_at"] = at
     for w in wins.values():
         inside = [m for m in msgs if w["start"] <= m["at"] < w["reset"]]
@@ -809,50 +991,136 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
             for key in ("input", "output", "cache_create", "cache_read", "cost"):
                 w[key] += m[key]
         w["sessions"] = len({m["session"] for m in inside})
+        w["by_origin"] = {}
+        w["_local"] = {}                         # 15분 칸 -> 로컬 토큰(외부 증가분 위치 추정용)
+        for m in inside:
+            o = m.get("origin") or ORIGIN_UNKNOWN
+            t = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
+            w["by_origin"][o] = w["by_origin"].get(o, 0) + t
+            slot = m["at"] - m["at"] % ACCOUNT_BUCKET_SEC
+            w["_local"][slot] = w["_local"].get(slot, 0) + t
         for ev in limits:
-            if ev["kind"] == "five_hour" and w["start"] <= ev["at"] < w["reset"]:
+            if ev["kind"] == limit_kind and w["start"] <= ev["at"] < w["reset"]:
                 if w["hit_at"] is None or ev["at"] < w["hit_at"]:
                     w["hit_at"] = ev["at"]
                 break
+        if tracking_since is None or w["reset"] <= tracking_since:
+            w["untracked"] = None
+        elif w["start"] >= tracking_since:
+            w["untracked"] = 0.0
+        else:
+            before = [u for at, u in w["_samples"] if at <= tracking_since]
+            w["untracked"] = before[-1] if before else None
     return sorted(wins.values(), key=lambda w: -w["reset"])
 
 
-def account_insights(windows: list[dict], summary: dict, history: list[tuple],
-                     now: int, tracking_since: int | None = None) -> dict:
-    """상세 화면 분석 카드용 추정치. 창의 external_pct 도 여기서 채운다.
+LEDGER_ACTIVE_SEC = 3600   # 장부의 토큰 발급 한 번을 이만큼의 활동으로 본다(Aside 는 세션 시작 때만 받는다, 실측)
 
-    tokens_per_pct: 5h 1% 당 로컬 토큰. 외부 사용이 섞인 창은 비율이 낮아지므로
+
+def external_slots(samples: list[tuple[int, float]], local: dict[int, int],
+                   per_pct: float) -> dict[int, float]:
+    """창 안의 연속한 사용률 두 점 사이 증가분 중 로컬 토큰으로 설명 안 되는 몫(%p)을 15분 칸에 나눈다.
+
+    화면 타임라인(app.js extBuckets)과 같은 규칙이다. 0.5%p 미만은 추정 잡음으로 버린다.
+    """
+    out: dict[int, float] = {}
+    for (a_at, a_u), (b_at, b_u) in zip(samples, samples[1:]):
+        if b_u <= a_u:
+            continue
+        first = a_at - a_at % ACCOUNT_BUCKET_SEC
+        slots = list(range(first, b_at, ACCOUNT_BUCKET_SEC))
+        if not slots:
+            continue
+        ext = (b_u - a_u) * 100 - sum(local.get(t, 0) for t in slots) / per_pct
+        if ext < 0.5:
+            continue
+        for t in slots:
+            out[t] = out.get(t, 0.0) + ext / len(slots)
+    return out
+
+
+def ledger_active(events: list[tuple[int, str]]) -> dict[int, set[str]]:
+    """장부 이벤트 (시각, 출처) -> 15분 칸마다 활동 중인 출처들."""
+    out: dict[int, set[str]] = {}
+    for ts, src in events:
+        start = ts - ts % ACCOUNT_BUCKET_SEC
+        for t in range(start, ts + LEDGER_ACTIVE_SEC, ACCOUNT_BUCKET_SEC):
+            out.setdefault(t, set()).add(src)
+    return out
+
+
+def account_insights(windows: list[dict], summary: dict, history: list[tuple],
+                     now: int, tracking_since: int | None = None,
+                     ledger: list[tuple[int, str]] | None = None) -> dict:
+    """상세 화면 분석 카드용 추정치. 창의 external_pct·origin_pct·ext_split 도 여기서 채운다.
+
+    tokens_per_pct: 창 1% 당 로컬 토큰. 외부 사용이 섞인 창은 비율이 낮아지므로
     로컬 사용이 있는 창 중 비율이 가장 높은(가장 순수한) 창을 기준으로 삼는다.
+    기록 시작 전에 이미 쓴 몫(untracked)은 빼고 그 뒤 증가분만 나눈다.
     """
     def wtokens(w: dict) -> int:
         return w["input"] + w["output"] + w["cache_create"] + w["cache_read"]
 
-    ratios = [wtokens(w) / (w["peak"] * 100) for w in windows
-              if w["requests"] and w["peak"] > 0]
-    per_pct = max(ratios) if ratios else None
+    def tracked(w: dict) -> float:                 # 기록 시작 뒤 증가분(0-1)
+        return max(0.0, w["peak"] - (w["untracked"] or 0.0))
+
+    def ratio_of(ws: list[dict]) -> list[float]:
+        return [wtokens(w) / (tracked(w) * 100) for w in ws
+                if w["requests"] and w["untracked"] is not None and tracked(w) > 0]
+
+    # 끝난 창에서 1%당 토큰을 잡는다. 끝난 창이 없으면(7d 창의 첫 주) 지금 창 자신으로 잡게 되어
+    # 그 외가 늘 0 으로 나오므로, 그때는 비율은 기기별 몫 나누기에만 쓰고 그 외는 미상(None)으로 둔다.
+    closed_ratios = ratio_of([w for w in windows if not w["active"]])
+    basis = "closed" if closed_ratios else ("active" if ratio_of(windows) else None)
+    per_pct = max(closed_ratios) if closed_ratios else (max(ratio_of(windows)) if basis else None)
+    active_src = ledger_active(ledger or [])
     for w in windows:
         local = wtokens(w) / per_pct if per_pct else 0.0
-        if tracking_since is None or w["start"] < tracking_since:
+        eff = tracked(w) * 100
+        w["untracked_pct"] = None if w["untracked"] is None else w["untracked"] * 100
+        w["origin_pct"], w["ext_split"] = {}, {}
+        if w["untracked"] is None:
             w["external_pct"] = None                 # 훅 기록 전 - 로컬 몫을 알 수 없다
         elif not w["requests"]:
-            w["external_pct"] = w["peak"] * 100      # 로컬 사용이 없으면 전부 밖에서 쓴 것
+            w["external_pct"] = eff                  # 로컬 사용이 없으면 전부 밖에서 쓴 것
+        elif basis != "closed":
+            w["external_pct"] = None                 # 기준 창 부족 - 그 외를 가를 수 없다
         else:
-            w["external_pct"] = max(0.0, w["peak"] * 100 - local) if per_pct else None
+            w["external_pct"] = max(0.0, eff - local)
+        # 출처별 몫(%p). 1%당 토큰 추정이 어긋나 로컬 합이 증가분을 넘으면 증가분에 맞춰 줄인다.
+        if per_pct and w.get("by_origin") and w["untracked"] is not None:
+            scale = min(1.0, eff / local) if local else 0.0
+            w["origin_pct"] = {o: t / per_pct * scale for o, t in w["by_origin"].items()}
+        # 그 외 몫을 장부 활동이 있던 칸만큼 그 출처에 붙인다(추정). 나머지가 진짜 바깥이다.
+        if w["external_pct"] and active_src:
+            slots = external_slots(w["_samples"], w["_local"], per_pct or 1e18)
+            total = sum(slots.values())
+            shares: dict[str, float] = {}
+            for t, v in slots.items():
+                srcs = active_src.get(t)
+                if srcs:
+                    for src in srcs:
+                        shares[src] = shares.get(src, 0.0) + v / len(srcs)
+            if total > 0:
+                w["ext_split"] = {src: w["external_pct"] * v / total for src, v in shares.items()}
     closed = [w for w in windows if not w["active"] and w["external_pct"] is not None]
-    peak_sum = sum(w["peak"] * 100 for w in closed)
+    peak_sum = sum(tracked(w) * 100 for w in closed)
     eta = None
     active = next((w for w in windows if w["active"]), None)
     if active:
-        pts = [(at, u5) for at, u5, _u7, _uf, r5 in history
-               if r5 == active["reset"] and isinstance(u5, (int, float))]
+        pts = active["_samples"]
         if len(pts) >= 2 and pts[-1][1] > pts[-2][1] and pts[-1][1] < 1.0:
             (t1, u1), (t2, u2) = pts[-2], pts[-1]
             eta = int(t2 + (1.0 - u2) * (t2 - t1) / (u2 - u1))
             if eta >= active["reset"]:
                 eta = None                  # 이 속도면 초기화 전에 안 닿는다
     fed = summary["input"] + summary["cache_create"] + summary["cache_read"]
+    for w in windows:                       # 계산용 칸은 응답에 싣지 않는다
+        w.pop("_samples", None)
+        w.pop("_local", None)
     return {
         "tokens_per_pct": per_pct,
+        "per_pct_basis": basis,
         "external_share": (sum(w["external_pct"] for w in closed) / peak_sum
                            if peak_sum else None),
         "eta_5h": eta,
@@ -918,8 +1186,10 @@ class TokenScanner:
                 meta = (int(st.st_mtime), int(st.st_size))
                 if self.db.file_meta(str(path)) != meta:
                     events: list[tuple] = []
-                    self.db.add_entries(parse_claude_jsonl(path, events))
+                    smeta: dict[str, dict] = {}
+                    self.db.add_entries(parse_claude_jsonl(path, events, smeta))
                     self.db.add_limit_events(events)
+                    self.db.add_session_meta(smeta)
                     self.db.set_file_meta(str(path), *meta)
                 self.progress["done"] += 1
             self.scanned_at = now_i()
@@ -1424,7 +1694,8 @@ class State:
             "accounts": {},
             "settings": {"auto_min": auto_min, "alert_warn": ALERT_WARN_DEFAULT,
                          "alert_crit": ALERT_CRIT_DEFAULT, "notify": NOTIFY_DEFAULT,
-                         "plan_usd": {}, "hidden": [], "card_order": []},
+                         "plan_usd": {}, "hidden": [], "card_order": [],
+                         "show_titles": False},
             "alerts": {"active": {}, "events": []},
             "budget": {"day": today_str(), "usage_probes": 0, "fallback_probes": 0,
                        "check_probes": 0},
@@ -1465,6 +1736,8 @@ class State:
                 if isinstance(hidden, list):
                     self.data["settings"]["hidden"] = sorted(
                         {h for h in hidden if isinstance(h, str) and LABEL_RE.match(h)})
+                if isinstance(raw["settings"].get("show_titles"), bool):
+                    self.data["settings"]["show_titles"] = raw["settings"]["show_titles"]
                 order = raw["settings"].get("card_order")
                 if isinstance(order, list):
                     self.data["settings"]["card_order"] = clean_card_order(order)
@@ -1708,9 +1981,14 @@ class App:
                  live_file: str | Path, bind: str = "127.0.0.1", port: int = 8790,
                  auto_tick: float = 5.0, db: DashDB | None = None,
                  scanner: TokenScanner | None = None, notifier=None,
-                 providers=None, sessions_file: str | Path | None = None):
+                 providers=None, sessions_file: str | Path | None = None,
+                 peers: PeerNames | None = None, token_log: str | Path | None = None):
         self.cct = cct
         self.sessions_file = sessions_file     # cct-session-hook.sh 기록 (계정별 귀속)
+        self.peers = peers or PeerNames()      # 접속 출처 IP -> 테일넷 기기 이름
+        self.token_log = token_log             # cct-token.sh 장부 (Aside 등 토큰 브릿지 사용 기록)
+        self._ledger: tuple[tuple, list] | None = None
+        self._split: tuple[float, dict] | None = None
         self.state = state
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
@@ -1867,6 +2145,7 @@ class App:
                 "usage": rec.get("usage"),
                 "usage_at": rec.get("usage_at"),
                 "check": rec.get("check"),
+                "plan": self.plan_of(e["label"]),
             })
         live = read_live(self.live_file, fake=self.fake)
         live["label_guess"] = active
@@ -2283,6 +2562,12 @@ class App:
                                  % PLAN_USD_MAX)
             self.state.set_plan_usd(label, usd)
             touched = True
+        if "show_titles" in body:
+            v = body.get("show_titles")
+            if not isinstance(v, bool):
+                return self._err(400, "bad_request", "show_titles 는 true/false 여야 합니다")
+            self.state.set_setting("show_titles", v)
+            touched = True
         if "notify" in body:
             notify = body.get("notify")
             if notify not in NOTIFY_LEVELS:
@@ -2352,12 +2637,16 @@ class App:
         since = now_i() - days * 86400
         month0 = month_start(now_i())
         marks = load_sessions(self.sessions_file) if self.sessions_file else {}
+        origins = load_session_origins(self.sessions_file) if self.sessions_file else {}
         mine = [sid for sid, m in marks.items() if any(lbl == label for _, lbl in m)]
         tracking_since = min((m[0][0] for m in marks.values() if m), default=None)
-        history = self.db.label_history(label, since)
-        # 가장 오래된 5h 창은 since 보다 먼저 시작할 수 있다 - 창 집계용 메시지는 그 시작부터 모은다
-        win_floor = min([since] + [r5 - WINDOW_5H_SEC for *_x, r5 in history
-                                   if isinstance(r5, int)])
+        # 7d 창은 since 보다 최대 7일 먼저 열린다 - 창 최고치와 기록 시작 시점 사용률을 알려면 그만큼 더 읽는다
+        history_all = self.db.label_history(label, since - WINDOW_7D_SEC)
+        wkind = window_kind(history_all)
+        _ui, ri, dur, _lk = WINDOW_KINDS[wkind]
+        history = [h for h in history_all if h[0] >= since - dur]
+        # 가장 오래된 창은 since 보다 먼저 시작할 수 있다 - 창 집계용 메시지는 그 시작부터 모은다
+        win_floor = min([since] + [h[ri] - dur for h in history if isinstance(h[ri], int)])
         msgs, win_msgs = [], []
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
@@ -2369,6 +2658,7 @@ class App:
             if at < win_floor:
                 continue
             m = {"at": at, "session": sid, "project": project or "-",
+                 "origin": self.peers.name(origins.get(sid)),
                  "model": model, "input": int(i or 0), "output": int(o or 0),
                  "cache_create": int(c5m or 0) + int(c1h or 0),
                  "cache_read": int(cr or 0), "cost": float(cost or 0.0)}
@@ -2389,11 +2679,13 @@ class App:
         sessions: dict[str, dict] = {}
         models: dict[str, dict] = {}
         projects: dict[str, dict] = {}
+        by_origin: dict[str, dict] = {}
         for m in msgs:
             bump(summary, m)
+            bump(by_origin.setdefault(m["origin"], blank(origin=m["origin"])), m)
             s = sessions.setdefault(m["session"], blank(
-                session=m["session"], project=m["project"], start=m["at"],
-                end=m["at"], models={}, limit_errors=0))
+                session=m["session"], project=m["project"], origin=m["origin"],
+                start=m["at"], end=m["at"], models={}, limit_errors=0))
             s["end"] = m["at"]
             s["models"][m["model"]] = s["models"].get(m["model"], 0) + 1
             bump(s, m)
@@ -2411,29 +2703,118 @@ class App:
             limits.append(ev)
             if sid in sessions:
                 sessions[sid]["limit_errors"] += 1
+        show_titles = bool(self.state.settings_view().get("show_titles"))
+        smeta = self.db.session_meta(list(sessions))
+        for sid, s in sessions.items():
+            meta = smeta.get(sid) or {}
+            s["branch"] = meta.get("branch")
+            s["title"] = meta.get("title") if show_titles else None
         plan = self.state.plan_usd(label)
-        windows = account_windows(history, win_msgs, win_limits, now_i())
+        windows = account_windows(history, win_msgs, win_limits, now_i(), wkind, tracking_since)
+        ledger = self.ledger_for(label)
         buckets: dict[int, dict] = {}
         for m in msgs:
             at = m["at"] - m["at"] % ACCOUNT_BUCKET_SEC
-            b = buckets.setdefault(at, {"at": at, "tokens": 0, "cost": 0.0, "models": {}})
+            b = buckets.setdefault(at, {"at": at, "tokens": 0, "cost": 0.0, "models": {},
+                                        "origins": {}})
             tokens = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
             b["tokens"] += tokens
             b["cost"] += m["cost"]
             b["models"][m["model"]] = b["models"].get(m["model"], 0) + tokens
+            b["origins"][m["origin"]] = b["origins"].get(m["origin"], 0) + tokens
         by_cost = lambda rows: sorted(rows, key=lambda x: -x["cost"])
         return {"ok": True, "label": label, "days": days, "summary": summary,
                 "sessions": sorted(sessions.values(), key=lambda x: -x["start"]),
                 "models": by_cost(models.values()),
                 "projects": by_cost(projects.values()), "limits": limits,
-                "history": [list(h) for h in history], "windows": windows,
+                "origins": by_cost(by_origin.values()), "show_titles": show_titles,
+                "history": [list(h) for h in history if h[0] >= since], "windows": windows,
                 "insights": account_insights(windows, summary, history, now_i(),
-                                             tracking_since),
+                                             tracking_since, ledger),
+                "window_kind": wkind, "window_sec": dur,
+                "ext_attr": {str(t): sorted(v) for t, v in ledger_active(ledger).items()
+                             if t >= since - ACCOUNT_BUCKET_SEC},
                 "tracking_since": tracking_since,
                 "plan": {"usd": plan, "month_cost": month_cost,
                          "multiple": month_cost / plan if plan else None},
                 "bucket_sec": ACCOUNT_BUCKET_SEC,
                 "buckets": sorted(buckets.values(), key=lambda b: b["at"])}
+
+    PLAN_NAMES = {100: "Max", 200: "Ultra"}
+
+    def plan_of(self, label: str) -> dict:
+        """요금제 표시. 월 구독료 설정이 있으면 그것, 없으면 최근 24시간 조회의 창 모양으로 판정한다.
+
+        Ultra 는 5h 한도가 없어 조회에 7d 창만 온다. 주간 한도에 막힌 Max 도 5h 창이 잠시 빠질 수 있어
+        자동 판정은 auto=True 로 표시하고, 확실히 하려면 상세 화면에서 월 구독료를 넣는다.
+        """
+        window = None
+        for row in reversed(self.db.label_history(label, now_i() - 86400)):
+            if row[1] is not None:
+                window = "5h"
+                break
+            if row[2] is not None:
+                window = "7d"
+                break
+        usd = self.state.plan_usd(label)
+        if usd:
+            name = self.PLAN_NAMES.get(int(usd)) if float(usd).is_integer() else None
+            return {"name": name or "$%g" % usd, "auto": False, "window": window}
+        auto = {"5h": "Max", "7d": "Ultra"}.get(window or "")
+        return {"name": auto, "auto": True, "window": window}
+
+    def ledger_source(self, ev: dict) -> str:
+        """장부 한 줄 -> 화면에 보일 출처 이름. 맥의 Aside, 원격 기기, 그 밖의 맥 프로그램을 가른다."""
+        if "aside" in ev["caller"].lower():
+            return "Aside (맥)"
+        if ev["from"].startswith("ssh"):
+            return self.peers.name(ev["from"]) + " · 원격"
+        return "맥 · " + (ev["caller"] or "기타")
+
+    def ledger_for(self, label: str) -> list[tuple[int, str]]:
+        """라벨 하나의 장부 이벤트 (시각, 출처). 파일이 바뀔 때만 다시 읽는다."""
+        if not self.token_log:
+            return []
+        base = Path(self.token_log).expanduser()
+        sig = []
+        for p in (base.with_name(base.name + ".1"), base):
+            try:
+                st = p.stat()
+                sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(None)
+        if self._ledger is None or self._ledger[0] != tuple(sig):
+            self._ledger = (tuple(sig), load_token_ledger(base))
+        return [(e["ts"], self.ledger_source(e)) for e in self._ledger[1] if e["label"] == label]
+
+    SPLIT_TTL = 120
+
+    def api_split(self) -> tuple[int, dict]:
+        """계정마다 지금 열린 5h 창을 출처별(어디서 / 그 외)로 나눈 몫. 카드 막대용, 프로브 0회.
+
+        계정 상세와 같은 계산(최근 7일 창으로 1%당 토큰을 추정)을 라벨마다 돌려 2분 캐시한다.
+        """
+        cached = self._split
+        if cached and time.monotonic() - cached[0] < self.SPLIT_TTL:
+            return 200, cached[1]
+        out: dict[str, dict] = {}
+        if self.sessions_file:
+            labels = [a.get("label") for a in (self.build_state().get("accounts") or [])]
+            for label in labels:
+                if not isinstance(label, str) or not LABEL_RE.match(label):
+                    continue
+                p = self._account_payload(label, 7)
+                w = next((x for x in p["windows"] if x["active"]), None)
+                if w is None:
+                    continue
+                out[label] = {"peak": w["peak"], "reset": w["reset"], "kind": p["window_kind"],
+                              "origins": w.get("origin_pct") or {},
+                              "untracked": w.get("untracked_pct"),
+                              "ext_split": w.get("ext_split") or {},
+                              "other": w.get("external_pct")}
+        payload = {"ok": True, "split": out}
+        self._split = (time.monotonic(), payload)
+        return 200, payload
 
     def api_tokens_scan(self) -> tuple[int, dict]:
         if self.scanner is None or not self.scanner.enabled:
@@ -2707,6 +3088,10 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = self.app.api_account(parse_qs(url.query))
             self._send(code, payload)
             return
+        if path == "/api/split":
+            code, payload = self.app.api_split()
+            self._send(code, payload)
+            return
         if path == "/api/tokens":
             code, payload = self.app.api_tokens(parse_qs(url.query))
             self._send(code, payload)
@@ -2804,6 +3189,110 @@ def make_server(bind: str, port: int, app: App) -> DashServer:
 
 # ---------------------------------------------------------------- 진입점
 
+FAKE_PEERS = {"100.64.0.2": "laptop", "100.64.0.3": "desktop"}   # 픽스처 기기 이름(중립)
+FAKE_TASKS = [("cct", "main", "Add card reorder to dashboard"),
+              ("blog", "draft/nov", "Polish November retrospective"),
+              ("api-server", "fix/login", "Fix session timeout on login"),
+              ("notes", "main", "Summarize meeting notes"),
+              ("cct", "feat/usage", "Split usage by origin")]
+
+
+def seed_fake_sessions(db: DashDB, cct: "FakeCct", path: Path, ledger_path: Path) -> None:
+    """픽스처 모드의 계정 상세용 합성 세션·장부(결정적 수식만, 실측 아님).
+
+    앞의 두 계정에 최근 50시간 동안 세션을 출처(로컬·SSH 두 기기)를 돌려 가며 만든다.
+    첫 계정은 5h 창(Max 류), 둘째 계정은 5h 없이 7d 창만(Ultra 류)으로 사용률 히스토리를 다시 쓴다.
+    창마다 '그 외' 몫을 섞고, 그 일부에는 토큰 장부(Aside·원격 기기) 이벤트를 붙인다.
+    """
+    now = now_i()
+    labels = [l for l in cct.order if (cct.usage_lines.get(l) or {}).get("windows")][:2]
+    origins = ["local", "ssh:100.64.0.2", "local", "ssh:100.64.0.3"]
+    hook_lines, rows, meta, ledger = [], [], {}, []
+    win0 = now - now % WINDOW_5H_SEC
+    with db._lock, db.conn:
+        for label in labels:
+            db.conn.execute("DELETE FROM history WHERE label=?", (label,))
+    first_ts = None
+    for li, label in enumerate(labels):
+        ultra = li == 1
+        spent: list[tuple[int, int]] = []          # (시각, 토큰)
+        ext_events: list[tuple[int, float]] = []   # (시각, 그 외 %p) - 사용률에 더할 외부 사용
+        for k in range(10):                        # 지금 창 포함 최근 10개 5h 구간(50시간)
+            start = win0 - k * WINDOW_5H_SEC
+            n_ses = 1 + (k + li) % 3
+            for j in range(n_ses):
+                sid = "f%07d-%04d-4000-8000-%012d" % (li, k, j)
+                origin = origins[(k + j + li) % len(origins)]
+                proj, branch, title = FAKE_TASKS[(k * 2 + j + li) % len(FAKE_TASKS)]
+                t0 = start + 600 + j * 3000
+                if t0 > now:
+                    continue
+                first_ts = t0 if first_ts is None else min(first_ts, t0)
+                hook_lines.append({"ts": t0, "session_id": sid, "label": label,
+                                   "source": "startup", "cwd": "/work/" + proj, "origin": origin})
+                meta[sid] = {"title": title, "branch": branch}
+                for q in range(6):
+                    at = t0 + q * 400
+                    if at > now:
+                        break
+                    base = 90_000 + ((k * 7 + j * 3 + q) % 5) * 40_000
+                    tok = {"input": base // 50, "output": base // 40, "cache_5m": 0,
+                           "cache_1h": base // 8, "cache_read": base}
+                    spent.append((at, sum(tok.values())))
+                    model = "claude-opus-5-5" if (j + q) % 3 else "claude-sonnet-5-5"
+                    rows.append(("fake-ses:%s:%d" % (sid, q),
+                                 time.strftime("%Y-%m-%d", time.localtime(at)), model,
+                                 tok["input"], tok["output"], tok["cache_5m"], tok["cache_1h"],
+                                 tok["cache_read"], entry_cost(model, tok, None), at, sid, proj))
+            ext = [0, 6, 14, 3, 22][(k + li) % 5] * (0.2 if ultra else 1.0)
+            if ext:
+                at = start + 5400
+                if at <= now:
+                    ext_events.append((at, ext))
+                    # 그 외 사용의 절반 정도에 장부 이벤트(맥 Aside 또는 원격 기기)를 남긴다
+                    if (k + li) % 2 == 0:
+                        src = ({"from": "local", "caller": "Aside Daemon"} if k % 4 == 0
+                               else {"from": "ssh:100.64.0.3", "caller": "zsh"})
+                        ledger.append(dict(ts=at - 300, label=label, **src))
+        if not ultra:
+            per_pct = 120_000                      # 5h 1% 당 토큰(합성)
+            for k in range(10):
+                start = win0 - k * WINDOW_5H_SEC
+                reset = start + WINDOW_5H_SEC
+                last = min(now, reset - 60)
+                for at in list(range(start + 900, last, 1800)) + [last]:
+                    used = sum(t for ts, t in spent if start <= ts <= at) / per_pct
+                    used += sum(e for ts, e in ext_events if start <= ts <= at)
+                    db.record_usage(label, {"state": "ok", "windows": {
+                        "5h": {"utilization": round(min(100.0, used) / 100, 3), "reset": reset}}},
+                        at=at)
+        else:
+            # 조회 응답도 Ultra 모양(5h 없음)으로 바꿔 카드와 상세가 같은 계정으로 보이게 한다
+            obj = cct.usage_lines.get(label)
+            if isinstance(obj, dict) and isinstance(obj.get("windows"), dict):
+                obj["windows"]["5h"] = None
+            per_pct = 900_000                      # 7d 1% 당 토큰(합성) - 주간 창은 훨씬 크다
+            start = now - 3 * 86400 - now % 3600   # 3일 전에 열린 7d 창(기록 시작 전부터 30% 사용)
+            reset = start + WINDOW_7D_SEC
+            pre = 30.0
+            for at in range(start + 1800, now, 1800):
+                ramp = pre * min(1.0, (at - start) / max(1, (first_ts or now) - start))
+                used = ramp + sum(t for ts, t in spent if ts <= at) / per_pct
+                used += sum(e for ts, e in ext_events if ts <= at)
+                db.record_usage(label, {"state": "ok", "windows": {
+                    "5h": None, "7d": {"utilization": round(min(100.0, used) / 100, 4),
+                                       "reset": reset}}}, at=at)
+    db.add_entries(rows)
+    db.add_session_meta(meta)
+    for target, items in ((path, sorted(hook_lines, key=lambda x: x["ts"])),
+                          (ledger_path, sorted(ledger, key=lambda x: x["ts"]))):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for line in items:
+                fh.write(json.dumps(line) + "\n")
+
+
 def seed_fake_db(db: DashDB, cct: "FakeCct") -> None:
     """픽스처 모드 렌더 검증용 합성 데이터(결정적 수식만, 실측 아님).
 
@@ -2866,6 +3355,8 @@ def build_parser() -> argparse.ArgumentParser:
                         " --fake 는 .fake.sqlite3)")
     p.add_argument("--projects-dir", default=str(Path("~/.claude/projects").expanduser()),
                    help="Claude Code 세션 로그(JSONL) 루트")
+    p.add_argument("--token-log", default="~/.claude/cct-token-log.jsonl",
+                   help="cct-token.sh 장부 (기본 ~/.claude/cct-token-log.jsonl)")
     p.add_argument("--sessions-file",
                    default=str(Path("~/.claude/cct-sessions.jsonl").expanduser()),
                    help="cct-session-hook.sh 가 남기는 세션->라벨 기록 (계정별 상세)")
@@ -2920,8 +3411,12 @@ def main(argv: list[str] | None = None) -> int:
 
     state = State(args.state_file or default_state)
     db = DashDB(args.db_file or default_db)
+    fake_sessions = fake_ledger = None
     if args.fake:
         seed_fake_db(db, cct)            # type: ignore[arg-type]
+        fake_sessions = Path(args.state_file or default_state).with_name("cct-sessions.fake.jsonl")
+        fake_ledger = fake_sessions.with_name("cct-token-log.fake.jsonl")
+        seed_fake_sessions(db, cct, fake_sessions, fake_ledger)   # type: ignore[arg-type]
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
         providers = None if args.no_providers else pv.FakeProviderManager(fixtures)
@@ -2941,7 +3436,9 @@ def main(argv: list[str] | None = None) -> int:
         scanner=scanner,
         notifier=notifier,
         providers=providers,
-        sessions_file=None if args.fake else args.sessions_file,
+        sessions_file=fake_sessions if args.fake else args.sessions_file,
+        token_log=fake_ledger if args.fake else args.token_log,
+        peers=PeerNames(FAKE_PEERS) if args.fake else None,
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,

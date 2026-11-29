@@ -521,6 +521,29 @@ body.write .write-hint{display:none}
 #cards[data-drop=x]::after{left:calc(var(--drop-x) - 1.5px);top:var(--drop-y);width:3px;height:var(--drop-h)}
 #cards[data-drop=y]::after{left:var(--drop-x);top:calc(var(--drop-y) - 1.5px);width:var(--drop-w);height:3px}
 @media (forced-colors:active){#cards[data-drop]::after{background:Highlight}}
+/* 어디서 썼나 - 5h 사용률 눈금 위에 출처별 몫을 쌓는다. 그 외(웹·앱)는 빗금 */
+.split{display:flex;flex-direction:column;gap:6px;min-width:0}
+.split-bar{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--surface-3)}
+.split-bar i{display:block;height:100%;min-width:2px}
+.split i.ext,.split-lg i.ext{background:repeating-linear-gradient(135deg,var(--warn) 0 3px,transparent 3px 6px);box-shadow:inset 0 0 0 1px rgba(217,164,65,.5)}
+.split-lg{display:flex;flex-wrap:wrap;gap:3px 12px;font-size:11.5px;color:var(--fg-2);line-height:1.5}
+.split-lg i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.split-lg b{font-family:var(--mono);font-weight:600;color:var(--fg)}
+.split.lg .split-bar{height:14px;border-radius:7px}
+.split.lg .split-lg{font-size:12.5px}
+.split.sm .split-bar{height:6px}
+.split.sm .split-lg{font-size:10.5px;gap:2px 9px}
+.split.xs{min-width:150px}
+.split.xs .split-bar{height:6px}
+.split.xs .split-lg{font-size:10.5px;gap:1px 8px}
+.ac-split{display:flex;flex-direction:column;gap:4px;margin:2px 16px 6px}
+.ac-split .k{font-size:10.5px;color:var(--fg-dim)}
+.org-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:0}
+.dt-task{display:flex;flex-direction:column;gap:1px;min-width:180px;max-width:360px}
+.dt-task b{font-weight:600;color:var(--fg);white-space:normal;line-height:1.35}
+.dt-titles{margin-left:auto;font-size:12px;color:var(--fg-2)}
+.dt-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:2px 0 0;font-size:12px;color:var(--fg-2)}
+.legend i.sw.ext{background:repeating-linear-gradient(135deg,var(--warn) 0 2px,rgba(217,164,65,.15) 2px 4px)}
 .hidden-strip{display:block;background:transparent;box-shadow:inset 0 0 0 1px var(--line-soft);padding:10px 16px;font-size:12.5px;color:var(--fg-dim)}
 .hidden-strip summary{cursor:pointer;color:var(--fg-2)}
 .hidden-strip ul{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}

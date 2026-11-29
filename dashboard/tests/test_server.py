@@ -201,7 +201,7 @@ def test_api_state_schema(client, app):
     assert sorted(body) == ["accounts", "alerts", "budget", "doctor", "live", "log",
                             "providers", "refreshing", "server", "settings", "status"]
     assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
-                                       "plan_usd"]
+                                       "plan_usd", "show_titles"]
     assert body["settings"]["alert_warn"] == 65
     assert body["settings"]["alert_crit"] == 90
     assert body["settings"]["notify"] == "crit"
@@ -217,7 +217,7 @@ def test_api_state_schema(client, app):
     assert [a["label"] for a in body["accounts"]] == [
         "main", "alt4", "alt5", "alt2", "alt4b", "team", "spare"]
     first = body["accounts"][0]
-    assert sorted(first) == ["active", "check", "default", "has_token", "label",
+    assert sorted(first) == ["active", "check", "default", "has_token", "label", "plan",
                              "usage", "usage_at"]
     assert first["active"] is True and first["default"] is True
     assert body["accounts"][-1]["has_token"] is False
@@ -1138,6 +1138,166 @@ def test_account_resume_switch_and_breakdowns(client, app, tmp_path, pricing):
         "claude-known-1": 1, "claude-known-2": 1}
     assert {p["project"]: p["requests"] for p in main["projects"]} == {"alpha": 1, "beta": 1}
     assert main["models"][0]["cost"] >= main["models"][-1]["cost"]      # 비용 큰 순
+
+
+def test_account_splits_window_by_origin_and_titles(client, app, tmp_path, pricing):
+    now = srv.now_i()
+    ra, rc = now - 20 * 3600, now + 3 * 3600                      # 끝난 창(기준) + 진행 중
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "a.jsonl", [
+        entry(iso(ra - 100), "claude-known-1", i=1000, o=0, mid="a", rid="1",
+              sessionId="s-old", cwd="/w/a"),                       # 기준 창: 1000토큰 = 10%
+    ])
+    make_jsonl(root / "p" / "b.jsonl", [
+        {"type": "ai-title", "sessionId": "s-mac", "aiTitle": "첫 제목"},
+        entry(iso(now - 900), "claude-known-1", i=2000, o=0, mid="b", rid="2",
+              sessionId="s-mac", cwd="/w/cct", gitBranch="feat/x"),
+        {"type": "ai-title", "sessionId": "s-mac", "aiTitle": "  고친   제목 "},
+    ])
+    make_jsonl(root / "p" / "c.jsonl", [
+        entry(iso(now - 800), "claude-known-1", i=1000, o=0, mid="c", rid="3",
+              sessionId="s-pc", cwd="/w/blog", gitBranch="HEAD"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [
+        {"ts": now - 30 * 3600, "session_id": "s-old", "label": "main", "source": "startup"},
+        {"ts": now - 1000, "session_id": "s-mac", "label": "main", "source": "startup", "origin": "local"},
+        {"ts": now - 1000, "session_id": "s-pc", "label": "main", "source": "startup",
+         "origin": "ssh:100.64.0.2"},
+        {"ts": now - 500, "session_id": "s-pc", "label": "main", "source": "resume",
+         "origin": "local"},                                         # 첫 기록의 출처가 이긴다
+    ])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.peers = srv.PeerNames({"100.64.0.2": "laptop"})
+    app.db.record_usage("main", usage5(0.10, ra), at=ra - 50)
+    app.db.record_usage("main", usage5(0.45, rc), at=now - 60)      # 지금 창 45% = 로컬 30% + 그 외 15%
+    scan_into(app, root)
+
+    _, body = client.get("/api/account?label=main&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["origin_pct"] == {"Mac 직접": pytest.approx(20.0), "laptop": pytest.approx(10.0)}
+    assert w["external_pct"] == pytest.approx(15.0)
+    ses = {x["session"]: x for x in body["sessions"]}
+    assert ses["s-mac"]["origin"] == "Mac 직접" and ses["s-pc"]["origin"] == "laptop"
+    assert ses["s-old"]["origin"] == "Mac (출처 기록 전)"
+    assert ses["s-mac"]["branch"] == "feat/x" and ses["s-pc"]["branch"] is None   # HEAD 는 버린다
+    assert ses["s-mac"]["title"] is None and body["show_titles"] is False        # 기본은 제목을 내지 않는다
+    assert {o["origin"] for o in body["origins"]} == {"Mac 직접", "laptop", "Mac (출처 기록 전)"}
+
+    client.post("/api/settings", {"show_titles": True})
+    _, body = client.get("/api/account?label=main&days=3")
+    ses = {x["session"]: x for x in body["sessions"]}
+    assert ses["s-mac"]["title"] == "고친 제목"                      # 뒤 줄이 이기고 공백은 접는다
+    assert client.post("/api/settings", {"show_titles": "yes"})[0] == 400
+
+    code, sp = client.get("/api/split")
+    assert code == 200 and sp["split"]["main"]["peak"] == pytest.approx(0.45)
+    assert sp["split"]["main"]["origins"]["laptop"] == pytest.approx(10.0)
+    assert sp["split"]["main"]["other"] == pytest.approx(15.0)
+
+
+def usage7(u7, r7):
+    """Ultra 요금제 응답 모양 - 5h 창이 없고 7d 만 온다."""
+    return {"state": "ok", "windows": {"5h": None, "7d": {"utilization": u7, "reset": r7}}}
+
+
+def test_ultra_account_splits_seven_day_window(client, app, tmp_path, pricing):
+    # 7d 창이 기록 시작 전에 열려 이미 30% 를 썼다. 그 뒤 +20%p 만 출처별로 나눈다.
+    # 끝난 창이 없으면 1%당 토큰을 지금 창 자신으로 잡게 되므로 그 외는 0 이 아니라 미상이어야 한다.
+    now = srv.now_i()
+    r7 = now + 4 * 86400                                   # 3일 전에 열린 창
+    t0 = now - 10 * 3600                                   # 세션 기록 시작
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "a.jsonl", [
+        entry(iso(now - 3600), "claude-known-1", i=5000, o=0, mid="a", rid="1",
+              sessionId="s1", cwd="/w/a"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [
+        {"ts": t0, "session_id": "s1", "label": "main", "source": "startup", "origin": "local"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("main", usage7(0.30, r7), at=t0 - 600)       # 기록 시작 직전 조회
+    app.db.record_usage("main", usage7(0.50, r7), at=now - 60)
+    scan_into(app, root)
+    _, body = client.get("/api/account?label=main&days=3")
+    assert body["window_kind"] == "7d" and body["window_sec"] == 7 * 86400
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["kind"] == "7d" and w["peak"] == pytest.approx(0.50)
+    assert w["untracked_pct"] == pytest.approx(30.0)            # 기록 전에 쓴 몫은 따로 뗀다
+    assert w["origin_pct"]["Mac 직접"] == pytest.approx(20.0)   # 기록 뒤 증가분을 기기별로
+    assert w["external_pct"] is None                            # 끝난 창이 없어 그 외는 미상
+    assert body["insights"]["per_pct_basis"] == "active"
+    code, sp = client.get("/api/split")
+    assert sp["split"]["main"]["kind"] == "7d" and sp["split"]["main"]["untracked"] == pytest.approx(30.0)
+
+
+def test_plan_badge_auto_and_manual(client, app):
+    now = srv.now_i()
+    app.db.record_usage("main", usage7(0.3, now + 86400), at=now - 60)
+    app.db.record_usage("alt5", usage5(0.1, now + 3600), at=now - 60)
+    _, st = client.get("/api/state")
+    plans = {a["label"]: a["plan"] for a in st["accounts"]}
+    assert plans["main"] == {"name": "Ultra", "auto": True, "window": "7d"}
+    assert plans["alt5"] == {"name": "Max", "auto": True, "window": "5h"}
+    client.post("/api/settings", {"plan_usd": {"label": "main", "usd": 100}})
+    client.post("/api/settings", {"plan_usd": {"label": "alt5", "usd": 20}})
+    app.invalidate()
+    _, st = client.get("/api/state")
+    plans = {a["label"]: a["plan"] for a in st["accounts"]}
+    assert plans["main"]["name"] == "Max" and plans["main"]["auto"] is False   # 설정이 자동 판정을 이긴다
+    assert plans["alt5"]["name"] == "$20"
+
+
+def test_window_kind_follows_latest_probe():
+    # 요금제를 바꾼 날부터 따라간다 - 예전 조회에 5h 가 있어도 마지막 조회에 없으면 7d
+    old = (1, 0.2, 0.1, None, 100, 200)
+    new = (2, None, 0.3, None, None, 200)
+    assert srv.window_kind([old]) == "5h"
+    assert srv.window_kind([old, new]) == "7d"
+    assert srv.window_kind([]) == "5h"
+
+
+def test_ledger_attributes_external_use_to_active_source(client, app, tmp_path, pricing):
+    now = srv.now_i()
+    ra, rc = now - 20 * 3600, now + 3 * 3600
+    t_ext = now - 2 * 3600                                  # 외부 사용이 오른 구간
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "s.jsonl", [
+        entry(iso(ra - 100), "claude-known-1", i=1000, o=0, mid="a", rid="1",
+              sessionId="s", cwd="/w/a"),                    # 기준 창: 1000토큰 = 10%
+    ])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": now - 40 * 3600, "session_id": "s",
+                                           "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("main", usage5(0.10, ra), at=ra - 50)
+    app.db.record_usage("main", usage5(0.05, rc), at=t_ext - 900)
+    app.db.record_usage("main", usage5(0.25, rc), at=t_ext + 900)  # 로컬 토큰 0, +20%p 전부 외부
+    log = tmp_path / "cct-token-log.jsonl"
+    log.write_text("\n".join(json.dumps(x) for x in [
+        {"ts": t_ext - 600, "label": "main", "from": "ssh:100.64.0.2", "caller": "Aside Daemon"},
+        {"ts": t_ext, "label": "alt5", "from": "local", "caller": "zsh"},          # 다른 계정
+        {"ts": "bad", "label": "main", "from": "local"},                           # 깨진 줄
+        {"ts": t_ext, "label": "main", "from": "ssh:1.2.3.4; x", "caller": "zsh"},  # 형식 밖
+    ]) + "\nnot json\n", encoding="utf-8")
+    app.token_log = log
+    scan_into(app, root)
+    _, body = client.get("/api/account?label=main&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["external_pct"] == pytest.approx(25.0)
+    assert set(w["ext_split"]) == {"Aside (맥)"}                 # Aside 가 SSH 로 시켜도 맥에서 돈 것
+    assert 0 < w["ext_split"]["Aside (맥)"] <= 25.0
+    assert any("Aside (맥)" in v for v in body["ext_attr"].values())
+    assert app.ledger_source({"from": "ssh:100.64.0.2", "caller": "zsh"}) == "SSH 100.64.0.2 · 원격"
+
+
+def test_session_origins_loader_rejects_bad_values(tmp_path):
+    f = tmp_path / "s.jsonl"
+    write_sessions(f, [
+        {"ts": 1, "session_id": "a", "label": "main", "origin": "ssh:100.64.0.9"},
+        {"ts": 1, "session_id": "b", "label": "main", "origin": "ssh:1.2.3.4; rm -rf"},
+        {"ts": 1, "session_id": "c", "label": "main"},
+    ])
+    assert srv.load_session_origins(f) == {"a": "ssh:100.64.0.9"}
+    names = srv.PeerNames({})
+    assert names.name("ssh:100.64.0.9") == "SSH 100.64.0.9" and names.name(None) == "Mac (출처 기록 전)"
 
 
 def test_account_bad_label_and_no_log(client, app):

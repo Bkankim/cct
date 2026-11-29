@@ -6,7 +6,8 @@
 #           런 파일의 session_id·pid 를 채운다(이 훅의 부모 = claude). 자식 claude -p 처럼 pid 가 다르면
 #           런 파일을 건드리지 않고 CCT_LABEL 로 기록한다.
 #   출력  : ${CCT_SESSIONS_FILE:-~/.claude/cct-sessions.jsonl} 에
-#           {"ts":<epoch>,"session_id":"...","label":"...","source":"...","cwd":"..."} 추가 (mode 600)
+#           {"ts":<epoch>,"session_id":"...","label":"...","source":"...","cwd":"...","origin":"..."} 추가 (mode 600)
+#           origin: SSH 로 붙은 세션이면 ssh:<접속한 쪽 IP>(SSH_CONNECTION 첫 칸), 아니면 local
 # 대시보드가 이 기록으로 대화 기록(jsonl)의 메시지를 계정별로 나눈다.
 # stdout 은 claude 컨텍스트로 들어가므로 아무것도 출력하지 않고, 실패해도 세션을 막지 않게 항상 0.
 
@@ -34,6 +35,13 @@ if [ -n "${CCT_RUN_ID:-}" ]; then
   fi
 fi
 
+# 접속 출처 - 대시보드가 테일넷 IP 를 기기 이름으로 바꿔 "어디서 썼나"를 나눈다.
+origin="local"
+if [ -n "${SSH_CONNECTION:-}" ]; then
+  ip="${SSH_CONNECTION%% *}"
+  case "$ip" in ""|*[!0-9A-Fa-f:.]*) origin="ssh" ;; *) origin="ssh:$ip" ;; esac
+fi
+
 # 값은 JSON 에 그대로 박으므로 형식을 좁혀서만 받는다. 하나라도 어긋나면 기록하지 않는다.
 case "$label" in ""|*[!a-z0-9_]*) exit 0 ;; esac
 case "$sid" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
@@ -41,7 +49,7 @@ case "$src" in *[!a-z_]*) exit 0 ;; esac
 
 {
   umask 077
-  printf '{"ts":%s,"session_id":"%s","label":"%s","source":"%s","cwd":"%s"}\n' \
-    "$(date +%s)" "$sid" "$label" "$src" "$cwd" >> "$file"
+  printf '{"ts":%s,"session_id":"%s","label":"%s","source":"%s","cwd":"%s","origin":"%s"}\n' \
+    "$(date +%s)" "$sid" "$label" "$src" "$cwd" "$origin" >> "$file"
 } 2>/dev/null
 exit 0

@@ -141,6 +141,7 @@ function toView(st){
       var hid = ((st.settings && st.settings.hidden) || []).indexOf(a.label) >= 0;
       return {
         label: a.label, token: !!a.has_token, isActive: !!a.active, isDefault: !!a['default'],
+        plan: a.plan || null,
         hidden: hid && !a.active,   // 활성 계정은 숨겨 두었어도 카드를 보인다
         ok: !!(u && u.state === 'ok'),
         state: u ? u.state : null,
@@ -408,6 +409,9 @@ function accountCard(a, dups, rec){
   var badges = '';
   if(a.isActive) badges += '<span class="badge acc"><i class="dot on"></i>활성</span>';
   if(a.isDefault) badges += '<span class="badge">기본</span>';
+  if(a.plan && a.plan.name) badges += '<span class="badge plan" title="'+esc(a.plan.auto
+      ? '자동 판정: 최근 조회에 '+(a.plan.window==='7d' ? '5h 창 없음(주간 한도만)' : '5h 창 있음')+' · 상세에서 월 구독료를 넣으면 그 값을 씁니다'
+      : '월 구독료 설정 기준')+'">'+esc(a.plan.name)+(a.plan.auto ? '' : ' ✓')+'</span>';
   if(isRec) badges += '<span class="badge ok">추천</span>';
   var rej = [['5h',a.w5],['7d',a.w7],['7f',a.wf]].filter(function(p){ return p[1] && p[1].s==='rejected'; })
                                                  .map(function(p){ return p[0]; });
@@ -439,7 +443,8 @@ function accountCard(a, dups, rec){
     note = '<div class="ac-note">아직 프로브하지 않았습니다. 갱신을 누르면 <code>cct usage</code> 를 실행합니다.</div>';
   } else {
     // 5h 가 빠진 건 미지원이 아니라 지금 열린 창이 없다는 뜻이다
-    body = (a.w5 ? metric('5h', a.w5, false, 'a:'+a.label+':5h') : naMetric('5h', '창 없음', false))
+    body = (a.w5 ? metric('5h', a.w5, false, 'a:'+a.label+':5h')
+                 : naMetric('5h', a.plan && a.plan.window==='7d' ? '해당 없음 (주간 한도만)' : '창 없음', false))
          + metric('7d', a.w7, true, 'a:'+a.label+':7d');
     body += a.denied ? naMetric('7f', '프로브 거부 '+a.denied, true) : metric('7f', a.wf, true, 'a:'+a.label+':7f');
   }
@@ -459,7 +464,7 @@ function accountCard(a, dups, rec){
     + '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 · Alt+화살표" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>'
     + provLogo('claude')+'<a class="lbl" href="#/account/'+esc(a.label)+'" title="'+esc(a.label)+' 상세">'+esc(a.label)+'</a>'
     + '<span class="ac-badges">'+badges+'</span>'+cardMenu(a)+'</div>'
-    + '<div class="ac-metrics">'+body+'</div>'+sparkline(a.label)+note+meta+act+'</article>';
+    + '<div class="ac-metrics">'+body+'</div>'+cardSplit(a)+sparkline(a.label)+note+meta+act+'</article>';
 }
 function addCard(){
   return '<article class="acct t c2 add"><div class="ac-head"><span class="lbl">새 계정</span>'
@@ -1177,7 +1182,7 @@ function showErr(m){
 
 // ── 상태 로드 ─────────────────────────────────────────────────────
 function load(quiet){
-  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); return st; })
+  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); return st; })
     .catch(function(e){ showErr(e.message); throw e; });
 }
 function act(btn, label, fn){
@@ -1321,8 +1326,11 @@ el('sel-notify').addEventListener('change', function(){
 // ── 계정 상세 (#/account/<라벨>) ─────────────────────────────────────
 // 세션 훅(cct-session-hook.sh) 기록으로 이 맥의 메시지를 계정에 귀속한 /api/account 를 그린다.
 var DET = null, DET_LABEL = null, DET_RANGE = 24, DET_REQ = {};
-var DET_SHOW = 10, DET_MORE = {};   // 긴 표 기본 노출 행 수 · 표별 펼침 상태(win: 5시간 구간, ses: 세션)
+var DET_SHOW = 10, DET_MORE = {};   // 긴 표 기본 노출 행 수 · 표별 펼침 상태(win: 기준 창 구간, ses: 세션)
+var DET_STACK = 'model', DET_EXT = true, DET_LINE = true;   // 타임라인 필터: 쌓는 기준 · 외부 추정 · 사용률 선
 var DET_DAYS = 7, WIN5 = 5*H;
+function detWin(){ return DET && DET.window_sec ? DET.window_sec*1000 : WIN5; }      // 이 계정의 기준 창 길이(ms)
+function detWinName(){ return DET && DET.window_kind === '7d' ? '7일' : '5시간'; }
 function modelName(m){
   var s = String(m||'').replace(/^claude-/, '').replace(/-\d{8}$/, '').split('-');
   if(!s[0]) return '-';
@@ -1333,6 +1341,71 @@ function modelColor(m){
   if(/sonnet/.test(m)) return 'var(--m-sonnet)';
   if(/haiku/.test(m)) return 'var(--m-haiku)';
   return 'var(--fg-dim)';
+}
+// ── 어디서 썼나 (세션 훅의 접속 출처 + 테일넷 기기 이름) ───────────────────
+// 막대 폭은 기준 창(5h 또는 7d) 사용률 눈금(0-100%) 그대로다. 출처 몫 합 + 그 외 = 그 창의 최고 사용률.
+var ORIGIN_LOCAL = 'Mac 직접', ORIGIN_UNKNOWN = 'Mac (출처 기록 전)';
+var ORIGIN_PALETTE = ['#E8A87C', '#9CC5A1', '#C3A6E0', '#E6C27A', '#7FB2E5'];
+function originColor(o){
+  o = String(o).replace(/ · 원격$/, '');   // 장부의 원격 출처는 같은 기기의 세션과 같은 색
+  if(o === ORIGIN_LOCAL) return 'var(--accent)';
+  if(o === ORIGIN_UNKNOWN) return 'var(--fg-dim)';
+  // 처음 본 순서대로 색을 준다 - 이름 해시는 기기 두 대가 같은 색에 걸렸다(laptop·desktop)
+  if(!(o in ORIGIN_SEEN)) ORIGIN_SEEN[o] = Object.keys(ORIGIN_SEEN).length;
+  return ORIGIN_PALETTE[ORIGIN_SEEN[o] % ORIGIN_PALETTE.length];
+}
+var ORIGIN_SEEN = {};
+// parts: {출처: %p}, other: 그 외 %p(null = 기록 전이라 모름), peak: 0-1
+// x: {untracked: 기록 시작 전에 이미 쓴 %p, extSplit: {장부 출처: 그 외 중 그 출처로 추정한 %p}}
+function splitParts(parts, other, peak, x){
+  x = x || {};
+  var rows = [];
+  if(x.untracked >= 0.05) rows.push({o: '기록 전', v: x.untracked, pre: true});
+  rows = rows.concat(Object.keys(parts || {}).map(function(o){ return {o: o, v: parts[o]}; })
+    .filter(function(r){ return r.v >= 0.05; }).sort(function(a, b){ return b.v - a.v; }));
+  var est = x.extSplit || {}, estSum = 0;
+  Object.keys(est).sort(function(a, b){ return est[b] - est[a]; }).forEach(function(o){
+    estSum += est[o];
+    if(est[o] >= 0.05) rows.push({o: o, v: est[o], est: true});
+  });
+  var rest = (other === null || other === undefined) ? null : other - estSum;
+  if(rest !== null && rest >= 0.05) rows.push({o: estSum > 0 ? '바깥' : '그 외', v: rest, ext: true});
+  if(!rows.length && peak > 0) rows.push({o: '그 외', v: peak*100, ext: true});
+  return rows;
+}
+function segStyle(r){
+  if(r.ext) return '';
+  if(r.pre) return 'background:var(--surface-3);box-shadow:inset 0 0 0 1px var(--line-strong)';
+  if(r.est) return 'background:repeating-linear-gradient(135deg,'+originColor(r.o)+' 0 3px,transparent 3px 6px)';
+  return 'background:'+originColor(r.o);
+}
+function splitBar(parts, other, peak, cls, x){
+  var rows = splitParts(parts, other, peak, x);
+  if(!rows.length) return '';
+  var name = function(r){ return r.est ? r.o+' (추정)' : r.o; };
+  var segs = rows.map(function(r){
+    return '<i class="'+(r.ext ? 'ext' : '')+'" style="width:'+Math.min(100, r.v)+'%;'+segStyle(r)+'" title="'+esc(name(r))+' '+Math.round(r.v)+'%"></i>';
+  }).join('');
+  var legend = rows.map(function(r){
+    return '<span><i class="'+(r.ext ? 'ext' : '')+'" style="'+segStyle(r)+'"></i>'+esc(name(r))+' <b>'+Math.round(r.v)+'%</b></span>';
+  }).join('');
+  if(other === null || other === undefined) legend += '<span class="dim" title="세션 기록(훅) 시작 전 구간이거나, 1%당 토큰을 잡을 끝난 창이 아직 없음(7일 창은 첫 주)">그 외 미상</span>';
+  return '<div class="split '+(cls||'')+'"><div class="split-bar">'+segs+'</div><div class="split-lg">'+legend+'</div></div>';
+}
+var SPLIT = {};
+function loadSplit(){
+  return api('/api/split').then(function(r){
+    var next = r.split || {};
+    if(JSON.stringify(next) === JSON.stringify(SPLIT)) return;
+    SPLIT = next;
+    if(S && !menuOpen() && !DRAG) renderCards();
+  }).catch(function(){});
+}
+function cardSplit(a){
+  var sp = SPLIT[a.label];
+  if(!sp || !(sp.peak > 0)) return '';
+  return '<div class="ac-split"><span class="k">'+(sp.kind==='7d' ? '7일' : '5h')+' 어디서</span>'
+    + splitBar(sp.origins, sp.other, sp.peak, 'sm', {untracked: sp.untracked, extSplit: sp.ext_split})+'</div>';
 }
 function toneOf(p){ return p>=CRIT_AT ? 'bad' : p>=WARN_AT ? 'warn' : 'ok'; }
 function hm(ts){ return clock(ts, false); }
@@ -1379,8 +1452,8 @@ function detTiles(a){
   var ins = DET ? DET.insights : {}, sum = DET ? DET.summary : null;
   var eta = ins && ins.eta_5h ? ms(ins.eta_5h) : null;
   var etaTile = eta
-    ? tile('5h 도달 예상', hm(eta), '', '최근 조회 두 번의 속도 유지 시 · 초기화 '+(a&&a.w5&&a.w5.r?fmtDur(a.w5.r-eta)+' 전':'-'))
-    : tile('5h 도달 예상', '-', '', '이 속도면 초기화 전에 닿지 않거나 조회 기록 부족');
+    ? tile(detWinName()+' 도달 예상', mdhm(eta), '', '최근 조회 두 번의 속도 유지 시')
+    : tile(detWinName()+' 도달 예상', '-', '', '이 속도면 초기화 전에 닿지 않거나 조회 기록 부족');
   return '<div class="dt-tiles">'
     + utilTile('5시간', a && a.w5, false) + utilTile('7일', a && a.w7, true) + utilTile('7일 Opus', a && a.wf, true)
     + etaTile + planTile(sum)
@@ -1398,6 +1471,29 @@ function planTile(sum){
     + (sum ? '<br>최근 '+DET_DAYS+'일 요청 '+sum.requests+' · 세션 '+sum.sessions : '') + form);
 }
 // 사용률 선 + 모델별 토큰 막대 + 외부 사용 음영 + 한도 도달 점
+// 장부 출처마다 SVG 빗금 패턴 id 를 하나씩 준다(출처 이름은 id 에 못 쓰는 글자가 있다)
+var HATCH = {};
+function hatchIds(src){ if(!(src in HATCH)) HATCH[src] = Object.keys(HATCH).length; return HATCH[src]; }
+// 외부 사용을 토큰 단위로 15분 칸에 얹는다. 같은 창의 연속한 사용률 기록 두 점 사이에서
+// (사용률 증가분 - 그 사이 이 맥 토큰을 %p 로 바꾼 값)을 1%당 토큰으로 되돌려 그 사이 칸들에 고르게 나눈다.
+// 기록 간격이 길면 평평하게 퍼진다 - 언제가 아니라 그 구간에 대략 얼마인지를 보여 준다.
+function extBuckets(hist, buckets, bsec, perPct){
+  var out = {};
+  if(!perPct) return out;
+  var byAt = {};
+  buckets.forEach(function(b){ byAt[b.at*1000] = b.tokens; });
+  for(var i=1;i<hist.length;i++){
+    var a = hist[i-1], b = hist[i];
+    if(a.r !== b.r || !(b.u > a.u)) continue;
+    var first = Math.floor(a.at/bsec)*bsec, slots = [], local = 0;
+    for(var t = first; t < b.at; t += bsec){ slots.push(t); local += byAt[t] || 0; }
+    var extPct = (b.u - a.u)*100 - local/perPct;
+    if(extPct < 0.5 || !slots.length) continue;          // 0.5%p 미만은 추정 잡음으로 본다
+    var per = extPct*perPct/slots.length;
+    slots.forEach(function(t){ out[t] = (out[t] || 0) + per; });
+  }
+  return out;
+}
 function detChart(){
   var host = el('dt-chart'); if(!host || !DET) return;
   var W = Math.max(560, host.clientWidth), Hh = 250, L = 36, R = 8, T = 10, B = 24;
@@ -1406,43 +1502,64 @@ function detChart(){
   function Y(u){ return T + ih - ih*Math.max(0, Math.min(1, u)); }
   var bsec = DET.bucket_sec*1000, bw = Math.max(1, bsec/(now-t0)*iw);
   var bk = DET.buckets.filter(function(b){ return b.at*1000 >= t0 - bsec; });
-  var maxTok = 1; bk.forEach(function(b){ maxTok = Math.max(maxTok, b.tokens); });
-  var hist = DET.history.map(function(h){ return {at:h[0]*1000, u:h[1], r:h[4]}; })
-                        .filter(function(h){ return h.u!==null && h.at >= t0 - WIN5; });
+  var d7 = DET.window_kind === '7d', WINL = detWin();
+  var hist = DET.history.map(function(h){ return {at:h[0]*1000, u:d7 ? h[2] : h[1], r:d7 ? h[5] : h[4]}; })
+                        .filter(function(h){ return h.u!==null && h.u!==undefined && h.at >= t0 - WINL; });
+  var perPct = DET.insights && DET.insights.tokens_per_pct;
+  var ext = DET_EXT ? extBuckets(hist, DET.buckets, bsec, perPct) : {};
+  var maxTok = 1;
+  bk.forEach(function(b){ maxTok = Math.max(maxTok, b.tokens + (ext[b.at*1000] || 0)); });
+  Object.keys(ext).forEach(function(t){ if(+t >= t0 - bsec && !bk.some(function(b){ return b.at*1000 === +t; })) maxTok = Math.max(maxTok, ext[t]); });
   var s = '';
   [0,.25,.5,.75,1].forEach(function(p){
     s += '<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(p)+'" y2="'+Y(p)+'" stroke="var(--line-soft)"/>'
       + '<text x="'+(L-5)+'" y="'+(Y(p)+3.5)+'" fill="var(--fg-dim)" font-size="10" text-anchor="end">'+(p*100)+'%</text>';
   });
   // 외부 사용 음영: 같은 창의 연속 조회 사이 사용률이 올랐는데 그 사이 로컬 토큰이 0
-  for(var i=1;i<hist.length;i++){
+  for(var i=1;i<hist.length && DET_EXT && !perPct;i++){   // 1%당 토큰을 모르면 예전처럼 구간 음영만
     var a = hist[i-1], b = hist[i];
     if(a.r !== b.r || b.u - a.u < 0.02 || b.at < t0) continue;
     var local = bk.some(function(x){ var t=x.at*1000; return t+bsec > a.at && t < b.at && x.tokens > 0; });
     if(!local) s += '<rect x="'+X(Math.max(a.at,t0))+'" y="'+T+'" width="'+Math.max(2, X(b.at)-X(Math.max(a.at,t0)))+'" height="'+ih+'" fill="var(--ext)"/>';
   }
   DET.windows.forEach(function(w){
-    var st = (w.reset*1000) - WIN5;
+    var st = (w.reset*1000) - WINL;
     if(st > t0) s += '<line x1="'+X(st)+'" x2="'+X(st)+'" y1="'+T+'" y2="'+(T+ih)+'" stroke="var(--line-strong)" stroke-dasharray="2 3"/>';
   });
-  bk.forEach(function(b){
-    var x = X(b.at*1000), y0 = T+ih;
-    Object.keys(b.models).sort().forEach(function(m){
-      var h = ih*.55*b.models[m]/maxTok; if(h <= 0) return; y0 -= h;
-      s += '<rect x="'+(x+bw*.1)+'" y="'+y0+'" width="'+Math.max(1, bw*.8)+'" height="'+h+'" fill="'+modelColor(m)+'" opacity=".78"/>';
+  var slots = {};
+  bk.forEach(function(b){ slots[b.at*1000] = b; });
+  Object.keys(ext).forEach(function(t){ if(+t >= t0 - bsec && !slots[t]) slots[t] = {at: +t/1000, tokens: 0, models: {}, origins: {}}; });
+  Object.keys(slots).forEach(function(t){
+    var b = slots[t], x = X(b.at*1000), y0 = T+ih;
+    var parts = DET_STACK === 'origin' ? (b.origins || {}) : b.models;
+    var colorOf = DET_STACK === 'origin' ? originColor : modelColor;
+    Object.keys(parts).sort().forEach(function(m){
+      var h = ih*.55*parts[m]/maxTok; if(h <= 0) return; y0 -= h;
+      s += '<rect x="'+(x+bw*.1)+'" y="'+y0+'" width="'+Math.max(1, bw*.8)+'" height="'+h+'" fill="'+colorOf(m)+'" opacity=".78"/>';
     });
+    var e = ext[b.at*1000];
+    if(e){
+      // 장부에 그 시간 활동이 있던 출처가 있으면 그 출처 색 빗금, 없으면 바깥(노란 빗금)
+      var srcs = (DET.ext_attr || {})[String(b.at)] || [];
+      var per = e/Math.max(1, srcs.length);
+      (srcs.length ? srcs : [null]).forEach(function(src){
+        var he = ih*.55*per/maxTok; y0 -= he;
+        var pid = src === null ? 'dt-hatch' : 'dt-hatch-'+hatchIds(src);
+        s += '<rect x="'+(x+bw*.1)+'" y="'+y0+'" width="'+Math.max(1, bw*.8)+'" height="'+he+'" fill="url(#'+pid+')" stroke="'+(src === null ? 'var(--warn)' : originColor(src))+'" stroke-opacity=".55" stroke-width=".6"/>';
+      });
+    }
   });
   // 사용률 선: 창이 바뀌면 이전 창 초기화 시각에 0 으로 떨어뜨린다
   var pts = [], prev = null;
   hist.forEach(function(h){
     if(prev && h.r !== prev.r && prev.r && prev.r*1000 <= h.at){
-      pts.push([prev.r*1000, prev.u], [prev.r*1000, 0], [Math.max(prev.r*1000, h.r*1000 - WIN5), 0]);
+      pts.push([prev.r*1000, prev.u], [prev.r*1000, 0], [Math.max(prev.r*1000, h.r*1000 - WINL), 0]);
     }
     pts.push([h.at, h.u]); prev = h;
   });
   if(prev) pts.push([prev.r && prev.r*1000 < now ? prev.r*1000 : now, prev.u]);
   pts = pts.filter(function(p){ return p[0] >= t0; });
-  if(pts.length > 1)
+  if(pts.length > 1 && DET_LINE)
     s += '<path d="'+pts.map(function(p,j){ return (j?'L':'M')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1); }).join(' ')+'" fill="none" stroke="var(--fg)" stroke-width="1.5"/>';
   DET.windows.forEach(function(w){
     if(w.hit_at && w.hit_at*1000 >= t0) s += '<circle cx="'+X(w.hit_at*1000)+'" cy="'+Y(1)+'" r="4" fill="var(--bad)"><title>한도 도달 '+mdhm(w.hit_at*1000)+'</title></circle>';
@@ -1461,26 +1578,49 @@ function detChart(){
   if(!hist.some(function(h){ return h.at >= t0; }))
     s += '<text class="dt-empty" x="'+(L+iw/2)+'" y="'+(T+18)+'" text-anchor="middle">이 기간에 사용률 조회 기록이 없습니다 - 카드의 갱신이나 자동 갱신으로 쌓입니다</text>';
   s += '<rect class="dt-hit" x="'+L+'" y="'+T+'" width="'+iw+'" height="'+ih+'" fill="transparent"/>';
-  host.innerHTML = '<svg width="'+W+'" height="'+Hh+'" viewBox="0 0 '+W+' '+Hh+'">'+s+'</svg>';
+  function hatch(id, color){
+    return '<pattern id="'+id+'" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+      + '<rect width="5" height="5" fill="'+color+'" opacity=".14"/><line x1="0" y1="0" x2="0" y2="5" stroke="'+color+'" stroke-width="2" opacity=".8"/></pattern>';
+  }
+  var defs = '<defs>'+hatch('dt-hatch', 'var(--warn)')
+    + Object.keys(HATCH).map(function(src){ return hatch('dt-hatch-'+HATCH[src], originColor(src)); }).join('')+'</defs>';
+  host.innerHTML = '<svg width="'+W+'" height="'+Hh+'" viewBox="0 0 '+W+' '+Hh+'">'+defs+s+'</svg>';
   var hit = host.querySelector('.dt-hit'), tip = el('dt-tip');
   hit.onmousemove = function(e){
     var r = host.querySelector('svg').getBoundingClientRect(), t = t0 + (e.clientX - r.left - L)/iw*(now-t0);
     var b = bk.filter(function(x){ return x.at*1000 <= t && t < x.at*1000 + bsec; })[0];
     var h = null; hist.forEach(function(x){ if(x.at <= t) h = x; });
     var rows = '<b>'+mdhm(t)+'</b>'+(h ? ' · 5h '+pct(h.u)+' <span class="hint">('+ago(h.at)+' 조회)</span>' : '');
-    if(b) rows += '<br>'+Object.keys(b.models).map(function(m){ return modelName(m)+' '+fmtTok(b.models[m]); }).join(' · ')+' · '+usd(b.cost);
+    if(b){
+      var tp = DET_STACK === 'origin' ? (b.origins || {}) : b.models;
+      rows += '<br>'+Object.keys(tp).map(function(m){ return (DET_STACK === 'origin' ? esc(m) : modelName(m))+' '+fmtTok(tp[m]); }).join(' · ')+' · '+usd(b.cost);
+    }
+    var eb = b ? ext[b.at*1000] : ext[Math.floor(t/bsec)*bsec];
+    if(eb){
+      var es = (DET.ext_attr || {})[String((b ? b.at*1000 : Math.floor(t/bsec)*bsec)/1000)] || [];
+      rows += '<br><span class="warn">외부 추정 ≈ '+fmtTok(eb)+'</span> <span class="hint">'
+        + (es.length ? '· 장부 활동: '+es.map(esc).join(', ') : '(사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫 · 장부 활동 없음 = 바깥)')+'</span>';
+    }
     tip.innerHTML = rows; tip.hidden = false;
     tip.style.left = Math.min(e.clientX+12, innerWidth-260)+'px'; tip.style.top = (e.clientY+12)+'px';
   };
   hit.onmouseleave = function(){ tip.hidden = true; };
 }
 function detLegend(){
-  var ms_ = {};
-  DET.buckets.forEach(function(b){ Object.keys(b.models).forEach(function(m){ ms_[m] = 1; }); });
-  return Object.keys(ms_).sort().map(function(m){ return '<span><i class="sw" style="background:'+modelColor(m)+'"></i>'+esc(modelName(m))+'</span>'; }).join('')
-    + '<span><i class="sw" style="background:var(--fg)"></i>5h 사용률</span>'
-    + '<span><i class="sw" style="background:var(--ext)"></i>외부 사용 추정</span>'
+  var ms_ = {}, byOrigin = DET_STACK === 'origin';
+  DET.buckets.forEach(function(b){ Object.keys(byOrigin ? (b.origins || {}) : b.models).forEach(function(m){ ms_[m] = 1; }); });
+  return Object.keys(ms_).sort().map(function(m){
+      return '<span><i class="sw" style="background:'+(byOrigin ? originColor(m) : modelColor(m))+'"></i>'+esc(byOrigin ? m : modelName(m))+'</span>'; }).join('')
+    + (DET_LINE ? '<span><i class="sw" style="background:var(--fg)"></i>'+detWinName()+' 사용률</span>' : '')
+    + (DET_EXT ? '<span><i class="sw ext"></i>외부 사용 추정'+(DET.insights && DET.insights.tokens_per_pct ? ' (토큰 환산)' : '')+'</span>' : '')
     + '<span><i class="sw" style="background:var(--bad);border-radius:50%"></i>한도 도달</span>';
+}
+function detFilters(){
+  return '<span class="dt-seg" role="group" aria-label="막대 쌓는 기준">'
+    + '<button class="btn sm'+(DET_STACK==='model'?' on':'')+'" data-stack="model" aria-pressed="'+(DET_STACK==='model')+'">모델별</button>'
+    + '<button class="btn sm'+(DET_STACK==='origin'?' on':'')+'" data-stack="origin" aria-pressed="'+(DET_STACK==='origin')+'">어디서별</button></span>'
+    + '<label class="swlabel"><input type="checkbox" data-chart="ext"'+(DET_EXT?' checked':'')+'><span>외부 추정</span></label>'
+    + '<label class="swlabel"><input type="checkbox" data-chart="line"'+(DET_LINE?' checked':'')+'><span>'+detWinName()+' 선</span></label>';
 }
 // 긴 표는 최근 DET_SHOW 행만 두고 나머지는 접는다. 펼침 상태는 재렌더에도 유지하고 계정이 바뀌면 초기화한다.
 function moreRows(list, key){ return DET_MORE[key] ? list : list.slice(0, DET_SHOW); }
@@ -1489,18 +1629,29 @@ function moreRow(total, key, cols){
   return '<tr class="dt-more"><td colspan="'+cols+'"><button class="btn sm ghost" type="button" data-more="'+key+'">'
     + (DET_MORE[key] ? '접기' : '나머지 '+(total-DET_SHOW)+'개 펼치기')+'</button></td></tr>';
 }
+// 지금 열린 5h 창을 어디서 썼는지. 지난 창은 아래 구간 표의 막대로 본다.
+function detOrigin(){
+  var w = DET && (DET.windows || []).filter(function(x){ return x.active; })[0];
+  var body;
+  if(!w || !(w.peak > 0)) body = '<p class="hint">지금 열린 5시간 창의 사용률 기록이 없습니다. 대화 중이거나 갱신하면 나타납니다.</p>';
+  else body = splitBar(w.origin_pct, w.external_pct, w.peak, 'lg', {untracked: w.untracked_pct, extSplit: w.ext_split})
+    + (DET.insights && DET.insights.per_pct_basis === 'active'
+        ? '<p class="hint warn">끝난 '+detWinName()+' 창 기록이 아직 없어 그 외(웹·앱 등)를 가를 수 없습니다. 기기별 몫은 기록 뒤 증가분을 토큰 비율로 나눈 것입니다.</p>' : '')
+    + '<p class="hint">이 창 최고 '+Math.round(w.peak*100)+'% · 초기화 '+mdhm(w.reset*1000)+' · 기기별 몫은 이 맥 로그 토큰을 1%당 토큰('+(DET.insights && DET.insights.tokens_per_pct ? fmtTok(DET.insights.tokens_per_pct) : '-')+')으로 나눈 추정, 그 외 = 웹·앱·cct 밖 실행</p>';
+  return '<section class="panel"><div class="p-head"><h3>지금 '+detWinName()+' 창 · 어디서 썼나</h3><span class="hint">SSH 로 붙은 세션은 테일넷 기기 이름으로 · 빗금(추정)은 토큰 장부에 그 시간 활동이 있던 출처</span></div><div class="p-body">'+body+'</div></section>';
+}
 function detWindows(){
   var all = DET.windows.filter(function(w){ return w.requests || w.peak > 0; });
   var rows = moreRows(all, 'win').map(function(w){
-    var st = w.reset*1000 - WIN5, p = Math.floor(w.peak*100), ext = w.external_pct;
+    var st = w.reset*1000 - detWin(), p = Math.floor(w.peak*100), ext = w.external_pct;
     return '<tr><td class="tm">'+mdhm(st)+' - '+hm(w.reset*1000)+(w.active?' <span class="badge acc">진행 중</span>':'')+'</td>'
       + '<td class="'+toneOf(p)+'">'+p+'%</td>'
       + '<td>'+(w.hit_at?'<span class="badge bad">'+hm(w.hit_at*1000)+' 도달</span>':'<span class="dim">-</span>')+'</td>'
       + '<td>'+w.sessions+'</td><td>'+fmtTok(w.input+w.output+w.cache_create+w.cache_read)+'</td>'
-      + '<td class="'+(ext?'warn':'dim')+'">'+(ext===null||ext===undefined ? '기록 전' : ext>=1 ? '+'+Math.round(ext)+'%p' : '-')+'</td>'
+      + '<td class="dt-wsplit">'+(w.peak > 0 ? splitBar(w.origin_pct, ext, w.peak, 'xs', {untracked: w.untracked_pct, extSplit: w.ext_split}) : '<span class="dim">-</span>')+'</td>'
       + '<td>'+usd(w.cost)+'</td></tr>';
   }).join('');
-  return rows ? '<div class="dt-scroll"><table class="tok-table dt-table"><thead><tr><th>구간</th><th>최고</th><th>한도</th><th>세션</th><th>로컬 토큰</th><th>외부 추정</th><th>API 환산</th></tr></thead><tbody>'+rows+moreRow(all.length, 'win', 7)+'</tbody></table></div>'
+  return rows ? '<div class="dt-scroll"><table class="tok-table dt-table"><thead><tr><th>구간</th><th>최고</th><th>한도</th><th>세션</th><th>로컬 토큰</th><th>어디서 (그 외 = 웹·앱 등)</th><th>API 환산</th></tr></thead><tbody>'+rows+moreRow(all.length, 'win', 7)+'</tbody></table></div>'
     : '<p class="hint">조회 기록이 없습니다. 카드에서 갱신하거나 자동 갱신을 켜면 쌓입니다.</p>';
 }
 function mixBar(models){
@@ -1520,16 +1671,19 @@ function reqTable(sid){
 function detSessions(){
   if(!DET.sessions.length) return '<p class="hint">이 계정으로 귀속된 세션이 아직 없습니다. 세션 훅이 설치된 뒤 <code>cct</code> 로 실행한 세션부터 집계됩니다.</p>';
   var now = Date.now();
-  return '<div class="dt-scroll"><table class="tok-table dt-table dt-ses"><thead><tr><th>시작</th><th>프로젝트</th><th>시간</th><th>모델</th><th>요청</th><th>입력</th><th>출력</th><th>캐시 읽기</th><th>API 환산</th><th>한도 에러</th></tr></thead><tbody>'
+  return '<div class="dt-scroll"><table class="tok-table dt-table dt-ses"><thead><tr><th>시작</th><th>어디서</th><th>작업</th><th>시간</th><th>모델</th><th>요청</th><th>입력</th><th>출력</th><th>캐시 읽기</th><th>API 환산</th><th>한도 에러</th></tr></thead><tbody>'
     + moreRows(DET.sessions, 'ses').map(function(s){
       var open = DET_REQ.hasOwnProperty(s.session) && DET_REQ['open:'+s.session];
       var live = now - s.end*1000 < 10*M;
       return '<tr class="dt-row'+(open?' open':'')+'" data-sid="'+esc(s.session)+'"><td class="tm"><span class="caret">▸</span> '+mdhm(s.start*1000)
-        + ' <span class="dim">'+esc(s.session.slice(0,8))+'</span></td><td class="tm">'+esc(s.project)+'</td>'
+        + ' <span class="dim">'+esc(s.session.slice(0,8))+'</span></td>'
+        + '<td><span class="org-dot" style="background:'+originColor(s.origin||ORIGIN_UNKNOWN)+'"></span>'+esc(s.origin||ORIGIN_UNKNOWN)+'</td>'
+        + '<td class="dt-task">'+(s.title ? '<b>'+esc(s.title)+'</b>' : '')
+        + '<span class="tm dim">'+esc(s.project)+(s.branch ? ' · '+esc(s.branch) : '')+'</span></td>'
         + '<td>'+durTxt(s.end-s.start)+(live?' <span class="badge acc">진행 중</span>':'')+'</td><td>'+mixBar(s.models)+'</td>'
         + '<td>'+s.requests+'</td><td>'+fmtTok(s.input+s.cache_create)+'</td><td>'+fmtTok(s.output)+'</td><td>'+fmtTok(s.cache_read)+'</td>'
         + '<td class="tc">'+usd(s.cost)+'</td><td class="'+(s.limit_errors?'bad':'dim')+'">'+(s.limit_errors||'-')+'</td></tr>'
-        + (open ? '<tr class="dt-sub"><td colspan="10"><div class="dt-req">'+reqTable(s.session)+'</div></td></tr>' : '');
+        + (open ? '<tr class="dt-sub"><td colspan="11"><div class="dt-req">'+reqTable(s.session)+'</div></td></tr>' : '');
     }).join('') + moreRow(DET.sessions.length, 'ses', 10) + '</tbody></table></div>';
 }
 function hbars(rows, key, colorOf){
@@ -1555,12 +1709,16 @@ function renderDetail(){
   if(!DET){ host.innerHTML = detHead(a)+'<p class="hint dt-loading">불러오는 중…</p>'; return; }
   var seg = '<span class="dt-seg"><button class="btn sm'+(DET_RANGE===24?' on':'')+'" data-range="24">24시간</button>'
           + '<button class="btn sm'+(DET_RANGE===168?' on':'')+'" data-range="168">7일</button></span>';
-  host.innerHTML = detHead(a) + detTiles(a)
-    + '<section class="panel"><div class="p-head"><h3>사용률 · 토큰 타임라인</h3><span class="hint">선 = 5h 사용률(조회 시점) · 막대 = 이 맥에서 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분) · 노란 음영 = 로컬 토큰 없이 사용률 상승</span>'+seg+'</div>'
+  host.innerHTML = detHead(a) + detTiles(a) + detOrigin()
+    + '<section class="panel"><div class="p-head"><h3>사용률 · 토큰 타임라인</h3><span class="hint">선 = '+detWinName()+' 사용률(조회 시점) · 막대 = 이 맥에서 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분) · 빗금 = 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
+    + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'
-    + '<section class="panel"><div class="p-head"><h3>5시간 구간 기록</h3><span class="hint">초기화 시각마다 끊은 구간 · 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
-    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+'(으)로 실행된 세션 · 누르면 요청 단위로 펼침 (대화 내용은 표시하지 않음)</span></div><div class="p-body">'+detSessions()+'</div></section>'
-    + '<div class="cols dt-cols"><section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
+    + '<section class="panel"><div class="p-head"><h3>'+detWinName()+' 구간 기록</h3><span class="hint">초기화 시각마다 끊은 구간 · 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
+    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+'(으)로 실행된 세션 · 누르면 요청 단위로 펼침 (대화 내용은 표시하지 않음)</span>'
+    + '<label class="swlabel dt-titles" title="Claude Code 가 붙인 세션 제목(대화 요약 한 줄)을 보여 줍니다"><input type="checkbox" data-titles'+(DET.show_titles ? ' checked' : '')+'><span>세션 제목 보기</span></label></div><div class="p-body">'+detSessions()+'</div></section>'
+    + '<div class="cols dt-cols"><section class="panel"><div class="p-head"><h3>어디서</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
+    + hbars(DET.origins || [], function(r){ return r.origin; }, function(r){ return originColor(r.origin); }) + '</div></section>'
+    + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
     + hbars(DET.models, function(r){ return modelName(r.model); }, function(r){ return modelColor(r.model); }) + '</div></section>'
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
     + hbars(DET.projects, function(r){ return r.project; }, function(){ return 'var(--accent)'; }) + '</div></section></div>'
@@ -1574,6 +1732,8 @@ el('detail').addEventListener('click', function(e){
   if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail(); return; }
   var r = e.target.closest('[data-range]');
   if(r){ DET_RANGE = +r.getAttribute('data-range'); renderDetail(); return; }
+  var st = e.target.closest('[data-stack]');
+  if(st){ DET_STACK = st.getAttribute('data-stack'); renderDetail(); return; }
   var row = e.target.closest('tr.dt-row'); if(!row) return;
   var sid = row.getAttribute('data-sid'), key = 'open:'+sid;
   DET_REQ[key] = !DET_REQ[key];
@@ -1584,6 +1744,18 @@ el('detail').addEventListener('click', function(e){
       .catch(function(err){ DET_REQ[sid] = []; toast('요청 목록 실패: '+err.message, true); renderDetail(); });
   }
   renderDetail();
+});
+el('detail').addEventListener('change', function(e){
+  var t = e.target;
+  if(t.matches && t.matches('input[data-chart]')){
+    if(t.getAttribute('data-chart') === 'ext') DET_EXT = t.checked; else DET_LINE = t.checked;
+    renderDetail(); return;
+  }
+  if(!t.matches || !t.matches('input[data-titles]')) return;
+  var on = t.checked;
+  api('/api/settings', {show_titles: on})
+    .then(function(){ toast(on ? '세션 제목 표시 - Claude Code 가 붙인 요약 한 줄' : '세션 제목 숨김'); return loadDetail(); })
+    .catch(function(err){ t.checked = !on; toast('설정 실패: '+err.message, true); });
 });
 el('detail').addEventListener('submit', function(e){
   if(!e.target.classList.contains('dt-plan')) return;
@@ -1673,7 +1845,8 @@ if(window.__cctTest){
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
   window.__cctTest.syncWrite = syncWrite;
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
-  window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
+  window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
+  window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
 }
 
 // ── 기동 ──────────────────────────────────────────────────────────

@@ -3,6 +3,10 @@
 # 용도: 명령값 시크릿을 지원하는 외부 도구가 cct 활성 계정을 실시간으로 따라가는 브릿지.
 #       예) aside models.json:  "apiKey": "!<홈경로>/.claude/cct-token.sh"
 # 활성 프로필이 없거나 토큰이 없으면 아무것도 출력하지 않고 비제로 종료.
+# 장부: 토큰을 내줄 때마다 지갑 옆 cct-token-log.jsonl(CCT_TOKEN_LOG 로 바꿈, mode 600)에
+#       {"ts":<epoch>,"label":"...","from":"local|ssh:<IP>","caller":"<부모 프로세스 이름>"} 한 줄을 남긴다.
+#       토큰 값은 적지 않는다. 대시보드가 이 장부로 "어느 기기의 무엇이 이 계정을 썼나"를 추정한다.
+#       CCT_TOKEN_LOG=off 면 남기지 않는다. 기록 실패는 토큰 출력에 영향을 주지 않는다.
 set -u
 
 # LC_ALL=C 고정: 라벨 검증(case)·대소문자 변환(tr)·필드 추출(awk)이 로케일
@@ -47,4 +51,28 @@ tok="$(awk -v k="$key" '
 ' "$ENV_FILE" 2>/dev/null)"
 
 [ -n "$tok" ] || exit 1
+
+# 장부 한 줄. stdout 은 토큰 전용이라 이 블록의 출력은 전부 버린다.
+_cct_ledger() {
+  log="${CCT_TOKEN_LOG:-}"
+  [ "$log" = off ] && return 0
+  if [ -z "$log" ]; then
+    case "$ENV_FILE" in */*) log="${ENV_FILE%/*}/cct-token-log.jsonl" ;; *) log="cct-token-log.jsonl" ;; esac
+  fi
+  from=local
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    ip="${SSH_CONNECTION%% *}"
+    case "$ip" in ""|*[!0-9A-Fa-f:.]*) from=ssh ;; *) from="ssh:$ip" ;; esac
+  fi
+  caller="$(ps -o comm= -p "$PPID" 2>/dev/null)"
+  caller="${caller##*/}"
+  caller="$(printf '%s' "$caller" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)"
+  # 5MB 를 넘으면 한 세대만 남기고 돌린다(요청마다 불리면 하루 수천 줄이 될 수 있다).
+  if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 5242880 ]; then mv -f "$log" "$log.1"; fi
+  ( umask 077
+    printf '{"ts":%s,"label":"%s","from":"%s","caller":"%s"}\n' \
+      "$(date +%s)" "$label" "$from" "$caller" >> "$log" )
+}
+_cct_ledger >/dev/null 2>&1 || :
+
 printf '%s' "$tok"

@@ -2,6 +2,25 @@
 
 ## Unreleased - account fallback
 
+- **Dashboard: "where was it used" split.** Each account card and detail view splits the current
+  window's utilization into: the share used before session tracking started, per-machine shares
+  (`cct-session-hook.sh` now records `origin`: `local` or `ssh:<client IP>`, named via
+  `tailscale status`), sources estimated from the `cct-token.sh` ledger, and the remaining
+  outside use (web, app, anything not launched through cct). New `GET /api/split`. The window
+  table shows the same split per window, and the timeline can stack bars by model or by origin,
+  toggle the external estimate and the utilization line, and stacks the external estimate
+  (converted to tokens) on top of the bars. The session table gains origin, project, branch, and
+  an opt-in session title (`settings.show_titles`, off by default).
+- **`cct-token.sh` ledger.** Every token it hands out appends `{ts, label, from, caller}` to
+  `cct-token-log.jsonl` next to the wallet (mode 600, no token values, rotates once past 5MB).
+  `CCT_TOKEN_LOG` changes the path; `off` disables it. Logging failures never affect the token
+  on stdout.
+- **Dashboard: plans without a 5h limit.** Accounts whose latest probe has no 5h window are
+  computed on the 7-day window (detail, split, timeline), their 5h meter reads "해당 없음", and
+  cards show a plan badge (from the monthly price setting: $100 Max, $200 Ultra; otherwise
+  auto-detected). Windows that opened before tracking report that pre-tracking share separately,
+  and when no closed window exists to calibrate tokens-per-percent, "outside" is shown as unknown
+  instead of 0.
 - **Dashboard: pricing table updated for current models** (platform.claude.com pricing,
   checked 2026-11-29). Adds Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1/5.2, and the Opus/Sonnet 4.x
   lines; before this, 5.5/5.2 models were silently priced at their older prefix (Opus 5,

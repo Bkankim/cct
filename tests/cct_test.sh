@@ -176,6 +176,18 @@ test_session_hook(){
   chk_not_has "토큰 미기록" "sk-hook-secret" "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
   chk_has "cwd 기록" '"cwd":"/work/proj"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
 
+  echo "-- 접속 출처: SSH 면 접속한 쪽 IP, 아니면 local, 형식이 이상한 값은 ssh 로만"
+  rm -f "$CCT_SESSIONS_FILE"
+  printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | env -u SSH_CONNECTION CCT_LABEL=good bash "$hook"
+  chk_has "로컬 출처" '"origin":"local"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
+  rm -f "$CCT_SESSIONS_FILE"
+  printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | SSH_CONNECTION='100.64.0.2 51234 100.64.0.1 22' CCT_LABEL=good bash "$hook"
+  chk_has "SSH 출처 IP" '"origin":"ssh:100.64.0.2"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
+  rm -f "$CCT_SESSIONS_FILE"
+  printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | SSH_CONNECTION='x","label":"evil 1 2 3' CCT_LABEL=good bash "$hook"
+  chk_has "이상한 SSH 값은 ssh 로만" '"origin":"ssh"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
+  chk "주입 없이 유효한 JSON" "good" "$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["label"])' "$CCT_SESSIONS_FILE" 2>&1)"
+
   echo "-- JSON 에 안전하게 못 싣는 cwd(이스케이프 포함)는 비우고 기록은 남긴다"
   rm -f "$CCT_SESSIONS_FILE"
   printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","cwd":"/w/a\"b","source":"resume"}' \
@@ -898,6 +910,25 @@ INSERT INTO auth_credentials VALUES ('openai', NULL);"
   printf 'AbC_1\n' > "$sb/bridge-active-locale"
   chk "bridge: 대문자 라벨은 로케일 무관 거부 (en_US.UTF-8) rc=1" "rc=1 out=[]" \
     "$(out="$(LC_ALL=en_US.UTF-8 CCT_ENV_FILE="$sb/bridge-locale.env" CCT_ACTIVE_FILE="$sb/bridge-active-locale" sh "$REPO/cct-token.sh" 2>/dev/null)"; printf 'rc=%s out=[%s]' "$?" "$out")"
+
+  echo "-- cct-token.sh 장부: 토큰 없이 시각·라벨·출처만, stdout 은 토큰 그대로"
+  rm -f "$sb/cct-token-log.jsonl"
+  chk "ledger: stdout 은 토큰만" "sk-bridge-material" \
+    "$(env -u SSH_CONNECTION CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh")"
+  chk_has "ledger: 지갑 옆 장부에 라벨·local" '"label":"br1","from":"local"' "$(cat "$sb/cct-token-log.jsonl" 2>/dev/null)"
+  chk_not_has "ledger: 토큰 미기록" "sk-bridge-material" "$(cat "$sb/cct-token-log.jsonl" 2>/dev/null)"
+  chk "ledger: mode 600" "600" "$(wallet_mode "$sb/cct-token-log.jsonl" 2>/dev/null)"
+  SSH_CONNECTION='100.64.0.2 5000 100.64.0.1 22' CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
+  chk_has "ledger: SSH 출처 IP" '"from":"ssh:100.64.0.2"' "$(tail -n1 "$sb/cct-token-log.jsonl" 2>/dev/null)"
+  SSH_CONNECTION='x","label":"evil 1 2 3' CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
+  chk "ledger: 이상한 SSH 값도 유효한 JSON" "br1/ssh" \
+    "$(python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readlines()[-1]); print(d["label"]+"/"+d["from"])' "$sb/cct-token-log.jsonl" 2>&1)"
+  chk "ledger: 활성 없음은 기록 안 함" "3" \
+    "$(CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/no-active" sh "$REPO/cct-token.sh" >/dev/null 2>&1; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
+  chk "ledger: off 면 기록 안 함" "3" \
+    "$(CCT_TOKEN_LOG=off CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
+  chk "ledger: 기록 실패해도 토큰은 나간다" "sk-bridge-material" \
+    "$(CCT_TOKEN_LOG="$sb/no/such/dir/log" CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" 2>/dev/null)"
 
   echo "-- CCT_STICKY=0 이면 inline 만 (셸/디스크 미변경)"
   cap="$(PATH="$sb/bin:$PATH" CCT_ENV_FILE="$sb/tokens.env" CCT_ACTIVE_FILE="$sb/active" CCT_STICKY=0 bash -c ". '$REPO/cct.sh'; cct good >/dev/null 2>&1; echo tok=[\${CLAUDE_CODE_OAUTH_TOKEN:-<unset>}]; echo anth=[\${ANTHROPIC_OAUTH_TOKEN:-<unset>}]; [ -e '$sb/active' ] && echo FILE-YES || echo FILE-NO" 2>&1)"

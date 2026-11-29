@@ -185,3 +185,38 @@ def test_drag_order_keeps_hidden_slots(tmp_path):
         ["h", "b", "a", "c"],
         ["b", "a", "h", "c"],
     ]
+
+
+def test_split_bar_parts(tmp_path):
+    cases = [
+        [{"Mac 직접": 40.2, "laptop": 18, "tiny": 0.01}, 14, 0.72],
+        [{"Mac 직접": 10}, None, 0.3],        # 그 외를 모르면(기록 전) 미상 표시
+        [{}, 0, 0],                           # 사용률 0 이면 막대 없음
+    ]
+    p = tmp_path / "cases.json"
+    p.write_text(json.dumps(cases), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "split"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    full, unknown, empty = json.loads(r.stdout)
+    assert "Mac 직접 <b>40%</b>" in full and "laptop <b>18%</b>" in full and "그 외 <b>14%</b>" in full
+    assert "tiny" not in full                 # 0.05%p 미만은 빼고 그린다
+    assert full.index("Mac 직접") < full.index("laptop") < full.index("그 외")
+    assert "그 외 미상" in unknown
+    assert empty == ""
+
+
+def test_external_estimate_spreads_over_buckets(tmp_path):
+    # 15분 칸, 1%당 1000토큰. 0분 10% -> 30분 25%: 15%p 증가 중 이 맥 토큰 5000(=5%p),
+    # 나머지 10%p = 10000토큰을 두 칸에 5000씩. 다른 창(r 다름)으로 넘어가는 점은 계산하지 않는다.
+    b = 900_000
+    state = {"bsec": b, "perPct": 1000,
+             "hist": [{"at": 0, "u": 0.10, "r": 1}, {"at": 2 * b, "u": 0.25, "r": 1},
+                      {"at": 3 * b, "u": 0.02, "r": 2}],
+             "buckets": [{"at": 0, "tokens": 5000}]}
+    p = tmp_path / "ext.json"
+    p.write_text(json.dumps(state), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "ext"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"0": 5000, str(b): 5000}

@@ -92,13 +92,15 @@ cct personal                  # personal 계정으로 전환
 | `CCT_FALLBACK_SCRIPT` | `~/.claude/cct-fallback.sh` | 폴백 헬퍼 경로. 없거나 실행할 수 없으면 경고 한 줄 뒤 폴백 없이 예전 방식으로 실행 |
 | `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `0` (cct가 띄운 claude에만) | Claude Code의 헬퍼 재호출 간격. `0`이면 요청마다 뒤에서 다시 부른다. 0보다 크게 두면 429 뒤 재시도가 옛 계정으로 갈 수 있어 실행 때 경고한다 |
 | `CCT_FALLBACK_DEBUG` | `0` | `1`이면 `<지갑>.fallback/debug.log`에 라벨·시각·사유만 남긴다 (토큰 없음) |
+| `CCT_TOKEN_LOG` | 지갑 옆 `cct-token-log.jsonl` | `cct-token.sh` 장부 경로. `off`면 남기지 않는다. 5MB를 넘으면 `.1`로 한 세대만 돌린다 |
 
 - 이미 열린 터미널은 다른 터미널의 전환을 자동으로 따라가지 않는다. 그 셸에서 `cct refresh`를 실행한다.
 - 계정을 적용·해제할 때 `CLAUDE_CODE_OAUTH_TOKEN`과 함께 `ANTHROPIC_OAUTH_TOKEN`도 같은 값으로 export·해제해, env를 상속하는 다른 도구(gjc, aside 등)도 활성 계정을 따라간다.
 - 웹 호출 차단에 쓰는 `DISABLE_ERROR_REPORTING` 등은 범용 변수명이다. 같은 변수를 직접 쓰고 있었다면 `cct off`, 활성 계정의 `cct rm`, 활성 라벨이 없을 때의 `cct refresh`, opt-out이 그 셸에서 해제하고, `cct <라벨>`은 `1`로 덮어쓴다.<br>
   `DISABLE_TELEMETRY`는 export하지 않는다. 활성 계정을 현재 셸에 적용하는 경로(셸 시작, `cct <라벨>`, `cct use`, `cct refresh`, 활성 라벨의 `cct add`)는 이 값을 지우고, `CCT_STICKY=0`은 자식 claude에서만 뺀다.<br>
   Claude Code 2.1.330은 이 값을 "기능 플래그 평가 끔"으로 읽어 플래그를 기본값으로 쓰고, 원격에서 시작한 세션 인수를 막는다. 한 번만 끄려면 `DISABLE_TELEMETRY=1 claude ...`처럼 claude 앞에 붙인다(2026-11-23). 자동업데이트를 끄려면 `DISABLE_AUTOUPDATER=1`을 직접 지정한다. cct는 이 변수를 읽거나 쓰지 않는다.
-- env 상속 대신 명령값 시크릿을 받는 도구에는 설치기가 함께 놓는 `~/.claude/cct-token.sh`(mode `700`)를 쓴다. 활성 계정의 setup-token을 stdout으로만 출력하고, 활성 계정·토큰이 없으면 출력 없이 비제로 종료한다. 예: aside `models.json`의 `"apiKey": "!<홈경로>/.claude/cct-token.sh"`는 호출 시점의 활성 계정을 따라간다.
+- env 상속 대신 명령값 시크릿을 받는 도구에는 설치기가 함께 놓는 `~/.claude/cct-token.sh`(mode `700`)를 쓴다. 활성 계정의 setup-token을 stdout으로만 출력하고, 활성 계정·토큰이 없으면 출력 없이 비제로 종료한다. 예: aside `models.json`의 `"apiKey": "!<홈경로>/.claude/cct-token.sh"`는 호출 시점의 활성 계정을 따라간다.<br>
+  토큰을 내줄 때마다 지갑 옆 `cct-token-log.jsonl`(mode `600`)에 시각·라벨·출처(`local` 또는 `ssh:<접속한 쪽 IP>`)·부른 프로그램 이름을 한 줄 남긴다. 토큰 값은 적지 않는다. 대시보드는 이 장부로 cct 밖에서 쓴 사용량을 출처별로 추정한다. aside는 세션을 시작할 때와 끝난 뒤 메모리 정리 때만 토큰을 받고 같은 세션의 다음 턴에서는 받지 않아(2026-11-29 실측), 장부는 요청 수가 아니라 활동 시점을 알려 준다.
 
 ## 계정 폴백
 
@@ -135,7 +137,7 @@ uv run --script dashboard/server.py --port 8790          # 실지갑
 uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(실프로브 0회)
 ```
 
-계정 카드를 누르면 그 계정의 상세(5h 구간별 사용률, 한도 도달 시각, 세션·요청별 토큰과 API 환산 비용, 모델·프로젝트별 비중, 외부 사용 추정)가 열린다. 계정 구분은 설치기가 `~/.claude/settings.json`의 SessionStart에 등록하는 `~/.claude/cct-session-hook.sh`가 담당한다. `cct`로 띄운 세션마다 `{시각, 세션ID, 라벨}` 한 줄을 `~/.claude/cct-sessions.jsonl`(mode `600`)에 남기고, 토큰과 대화 내용은 적지 않는다. 등록을 원하지 않으면 `CCT_NO_SESSION_HOOK=1 bash install.sh`. 상세 화면에 계정의 월 구독료를 넣으면 이번 달 API 환산 비용이 구독료의 몇 배인지 보여 준다. 세션이 돌고 있는 계정의 사용률은 Claude Code가 응답마다 갱신하는 statusline 캐시(`~/.claude/orca-usage-cache.json`)에서 읽어 자동 반영하므로 조회 호출이 없다. 이 맥에서 `cct`로 실행한 세션만 계정별로 나뉘고, 웹·앱·다른 PC 사용은 사용률로만 보인다.
+계정 카드를 누르면 그 계정의 상세(창 구간별 사용률, 한도 도달 시각, 세션·요청별 토큰과 API 환산 비용, 모델·프로젝트별 비중, 어디서 썼는지)가 열린다. 카드와 상세의 "어디서" 막대는 창 사용률을 기록 전 몫, 기기별 몫(SSH로 붙은 세션은 테일넷 기기 이름), `cct-token.sh` 장부로 추정한 출처, 나머지 바깥(웹·앱·cct 밖)으로 나눈다. 5h 한도가 없는 요금제(최근 조회에 5h 창이 없는 계정)는 7일 창으로 나누고 카드에 요금제 배지를 붙인다. 계정 구분은 설치기가 `~/.claude/settings.json`의 SessionStart에 등록하는 `~/.claude/cct-session-hook.sh`가 담당한다. `cct`로 띄운 세션마다 `{시각, 세션ID, 라벨, 접속 출처}` 한 줄을 `~/.claude/cct-sessions.jsonl`(mode `600`)에 남기고, 토큰과 대화 내용은 적지 않는다. 등록을 원하지 않으면 `CCT_NO_SESSION_HOOK=1 bash install.sh`. 상세 화면에 계정의 월 구독료를 넣으면 이번 달 API 환산 비용이 구독료의 몇 배인지 보여 준다. 세션이 돌고 있는 계정의 사용률은 Claude Code가 응답마다 갱신하는 statusline 캐시(`~/.claude/orca-usage-cache.json`)에서 읽어 자동 반영하므로 조회 호출이 없다. 이 맥에서 `cct`로 실행한 세션만 계정별로 나뉘고, 웹·앱·다른 PC 사용은 사용률로만 보인다.
 
 기본은 `127.0.0.1` 바인드와 읽기 우선이고, 토큰 값은 화면·응답·로그 어디에도 나오지 않는다. 사용률 조회는 실제 API 호출이라 사용량을 조금 소비한다. 화면 구성, 프로브 비용, 상시 실행, GPT·Grok 연동과 고지는 [dashboard/README.md](dashboard/README.md)에 있다.
 
