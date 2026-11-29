@@ -1382,11 +1382,30 @@ def test_window_kind_skips_weekly_blocked_probe():
     assert srv.window_kind([blocked]) == "7d"
 
 
-def test_tailnet_names_split_duplicate_hostnames():
+def test_tailnet_names_prefer_machine_name():
     data = {"Self": {"HostName": "mac", "DNSName": "mac.tail.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
             "Peer": {"a": {"HostName": "laptop", "DNSName": "laptop.tail.ts.net.", "TailscaleIPs": ["100.64.0.2"]},
-                     "b": {"HostName": "laptop", "DNSName": "laptop-1.tail.ts.net.", "TailscaleIPs": ["100.64.0.3"]}}}
-    assert srv.tailnet_names(data) == {"100.64.0.1": "mac", "100.64.0.2": "laptop", "100.64.0.3": "laptop-1"}
+                     "b": {"HostName": "laptop", "DNSName": "laptop-1.tail.ts.net.", "TailscaleIPs": ["100.64.0.3"]},
+                     "c": {"HostName": "DESKTOP-ABC123", "DNSName": "home-pc.tail.ts.net.",
+                           "TailscaleIPs": ["100.64.0.4"]},
+                     "d": {"HostName": "nodns", "TailscaleIPs": ["100.64.0.5"]}}}
+    assert srv.tailnet_names(data) == {"100.64.0.1": "mac", "100.64.0.2": "laptop", "100.64.0.3": "laptop-1",
+                                       "100.64.0.4": "home-pc", "100.64.0.5": "nodns"}
+
+
+def test_peer_names_runs_tailscale_as_cli(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["env"] = kw.get("env") or {}
+        class R:
+            returncode = 0
+            stdout = json.dumps({"Self": {"DNSName": "mac.t.ts.net.", "TailscaleIPs": ["100.64.0.1"]}})
+        return R()
+    monkeypatch.setattr(srv.shutil, "which", lambda b: "/bin/tailscale")
+    monkeypatch.setattr(srv.subprocess, "run", fake_run)
+    assert srv.PeerNames()._load() == {"100.64.0.1": "mac"}
+    assert seen["env"].get("TAILSCALE_BE_CLI") == "1"   # 앱 번들 CLI 가 launchd 에서 GUI 를 띄우지 않게
 
 
 def test_session_origins_loader_rejects_bad_values(tmp_path):
