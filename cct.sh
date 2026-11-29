@@ -15,6 +15,7 @@
 #   cct check [라벨]            → 토큰 유효성 점검 (실제 호출)
 #   cct fp|who [라벨]           → 계정 지문 (실제 호출)
 #   cct usage [라벨|--all]      → 구독 사용량 5h/7d/7f(프리미엄) 사용률·리셋 (실제 호출, 기본 활성 라벨, --json 은 라벨당 JSON 한 줄)
+#   cct label-of < 토큰         → stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 일치 0/불일치 1/사용법 2/지갑 3)
 #   cct use <라벨>              → claude 실행 없이 활성(sticky) 라벨만 전환 (대시보드·스크립트용)
 #   cct active                  → 현재 활성(sticky) 라벨 표시
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
@@ -947,6 +948,33 @@ _cct_fp_one() (
   printf '  %-8s org:%s  7d_reset:%-11s  5h_reset:%-11s  util5h:%s\n' "$1" "$org" "$r7" "$r5" "$u5"
 )
 
+# stdin 첫 줄의 토큰이 지갑의 어느 라벨인지 라벨만 출력한다(오프라인). 외부 서비스가 쓰는
+# 토큰을 계정에 귀속할 때 지갑 형식을 직접 파싱하지 않게 하려는 것이다.
+# 받은 토큰은 builtin(read·매개변수 확장·[ = ])으로만 다룬다 - 외부 명령 인자·출력·파일에 넣지 않는다.
+# 종료: 0 일치 / 1 불일치(지갑 없음·빈 지갑 포함) / 2 사용법 / 3 지갑을 읽을 수 없음
+_cct_label_of() {
+  local tok="" state found
+  [ "$#" -eq 0 ] || { echo "사용법: cct label-of < 토큰" >&2; return 2; }
+  IFS= read -r tok || [ -n "$tok" ] || tok=""
+  tok="${tok%$'\r'}"
+  tok="${tok#"${tok%%[![:space:]]*}"}"
+  tok="${tok%"${tok##*[![:space:]]}"}"
+  [ -n "$tok" ] || { echo "사용법: cct label-of < 토큰" >&2; return 2; }
+  state=0
+  _cct_wallet_path_state || state=$?   # 조건 안에서 불러 set -e 셸에서도 3 으로 갈라 돌려준다
+  [ "$state" -ne 1 ] || return 1
+  [ "$state" -eq 0 ] || { echo "❌ wallet 경로가 읽을 수 있는 일반 파일이 아님: $CCT_ENV_FILE" >&2; return 3; }
+  found="$(_cct_labels | _cct_system sort -u | while IFS= read -r lc; do
+    [ -n "$lc" ] || continue
+    [ "$(_cct_envtok "$(_cct_key "$lc")")" = "$tok" ] || continue
+    builtin printf '%s\n' "$lc"
+    break
+  done)"
+  tok=""
+  [ -n "$found" ] || return 1
+  builtin printf '%s\n' "$found"
+}
+
 _cct_fp() {
   [ "$#" -le 1 ] || {
     echo "사용법: cct fp [라벨]" >&2
@@ -1279,6 +1307,8 @@ _cct_help() {
     "  cct fp [라벨] | cct who [라벨]  계정 지문·중복 점검 (실제 호출)" \
     "  cct usage [--json] [라벨|--all]  구독 사용량 5h/7d/7f(프리미엄) 사용률·리셋 (실제 호출, 기본 활성 라벨)" \
     "                                 --json 은 라벨당 JSON 한 줄(NDJSON) 출력 (대시보드·스크립트용)" \
+    "  cct label-of < 토큰         stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 외부 서비스 귀속용)" \
+    "                                 종료: 일치 0 / 불일치 1 / 사용법 2 / 지갑 읽기 불가 3" \
     "  cct use <라벨>              claude 실행 없이 활성(sticky) 라벨만 전환 (열린 다른 셸은 cct refresh)" \
     "  cct active                  현재 sticky 활성 라벨 표시" \
     "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
@@ -3139,6 +3169,7 @@ cct() {
     check)    shift; _cct_check "$@"; return ;;
     fp|who)   shift; _cct_fp "$@"; return ;;
     usage)    shift; _cct_usage "$@"; return ;;
+    label-of) shift; _cct_label_of "$@"; return ;;
     use)      shift; _cct_use "$@"; return ;;
     fallback) shift; _cct_fallback "$@"; return ;;
     off)      shift; [ "$#" -eq 0 ] || { echo "사용법: cct off" >&2; return 2; }; _cct_off; return ;;

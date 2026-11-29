@@ -1815,3 +1815,181 @@ def test_fallback_accepts_existing_legacy_reserved_label(client, app):
 ])
 def test_pricing_table_current_models(model, tokens, usd):
     assert srv.entry_cost(model, tokens, None) == pytest.approx(usd)
+
+
+# ---------------------------------------------------------------- 외부 서비스 기록 폴더
+
+SVC_TOP_KEYS = {"type", "timestamp", "sessionId", "requestId", "uuid", "isApiErrorMessage", "error",
+                "model", "costUSD", "cwd", "gitBranch", "quotaLimits"}
+SVC_MSG_KEYS = {"id", "model", "usage"}
+SVC_QUOTA_KEYS = {"rateLimitType", "resetsAt"}
+
+
+def svc_strip(obj: dict) -> dict:
+    """README 규약의 화이트리스트대로 줄을 줄인다(내보내는 쪽이 할 일을 시험에서 흉내)."""
+    out = {k: v for k, v in obj.items() if k in SVC_TOP_KEYS}
+    if isinstance(obj.get("message"), dict):
+        out["message"] = {k: v for k, v in obj["message"].items() if k in SVC_MSG_KEYS}
+    if isinstance(out.get("quotaLimits"), dict):
+        out["quotaLimits"] = {k: v for k, v in out["quotaLimits"].items() if k in SVC_QUOTA_KEYS}
+    return out
+
+
+def svc_full_lines(sid: str, at: int, i: int = 2000) -> list:
+    """본문이 든 원본 모양: 사용자 줄, 본문이 든 assistant 줄, 제목, 한도 에러."""
+    a = entry(iso(at), "claude-known-1", i=i, o=40, cc=(10, 5), cr=300, mid="m-" + sid,
+              rid="r-" + sid, sessionId=sid, cwd="/tmp/hindsight-x", gitBranch="main",
+              uuid="u-" + sid, toolUseResult={"stdout": "secret body"})
+    a["message"]["content"] = [{"type": "text", "text": "secret body"}]
+    return [
+        {"type": "user", "sessionId": sid, "timestamp": iso(at - 5),
+         "message": {"role": "user", "content": "secret prompt"}},
+        a,
+        {"type": "ai-title", "sessionId": sid, "aiTitle": "secret title"},
+        entry(iso(at + 30), "<synthetic>", i=0, o=0, mid="e-" + sid, rid="e-" + sid,
+              sessionId=sid, cwd="/tmp/hindsight-x", isApiErrorMessage=True, error="rate_limit",
+              uuid="ue-" + sid,
+              quotaLimits={"status": "rejected", "rateLimitType": "five_hour",
+                           "resetsAt": at + 7200}),
+    ]
+
+
+def make_service(base: Path, name: str, files: dict, sessions: list) -> Path:
+    d = base / name
+    for rel, lines in files.items():
+        make_jsonl(d / "projects" / rel, [svc_strip(l) for l in lines])
+    d.mkdir(parents=True, exist_ok=True)
+    write_sessions(d / "sessions.jsonl", sessions)
+    return d
+
+
+def test_service_whitelist_copy_parses_same(tmp_path, pricing):
+    full = tmp_path / "full" / "s1.jsonl"
+    lines = svc_full_lines("s1", srv.now_i() - 600)
+    make_jsonl(full, lines)
+    copy = tmp_path / "copy" / "s1.jsonl"
+    make_jsonl(copy, [svc_strip(l) for l in lines])
+    ev_full, ev_copy = [], []
+    rows_full = srv.parse_claude_jsonl(full, ev_full, {})
+    rows_copy = srv.parse_claude_jsonl(copy, ev_copy, {})
+    assert rows_full and rows_full == rows_copy
+    assert ev_full and ev_full == ev_copy
+    assert "secret" not in copy.read_text(encoding="utf-8")
+
+
+def test_service_usage_attributed_as_own_origin(client, app, tmp_path, pricing):
+    now = srv.now_i()
+    ra, rc = now - 20 * 3600, now + 3 * 3600
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "a.jsonl", [
+        entry(iso(ra - 100), "claude-known-1", i=1000, o=0, mid="a", rid="1",
+              sessionId="s-old", cwd="/w/a"),                    # 기준 창: 1000토큰 = 10%
+    ])
+    write_sessions(tmp_path / "s.jsonl", [
+        {"ts": now - 30 * 3600, "session_id": "s-old", "label": "main", "source": "startup"},
+    ])
+    svc = tmp_path / "cct-services"
+    make_service(svc, "svcdemo",
+                 {"hindsight-claude-code-a/-tmp-x/s-svc.jsonl": svc_full_lines("s-svc", now - 900),
+                  "hindsight-claude-code-b/-tmp-x/s-early.jsonl":
+                      svc_full_lines("s-early", now - 40 * 3600, i=100)},
+                 [{"ts": now - 906, "session_id": "s-svc", "label": "main",
+                   "origin": "svc:svcdemo"},
+                  {"ts": now - 40 * 3600 - 6, "session_id": "s-early", "label": "main",
+                   "origin": "svc:svcdemo"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.services_dir = svc
+    app.db.record_usage("main", usage5(0.10, ra), at=ra - 50)
+    app.db.record_usage("main", usage5(0.45, rc), at=now - 60)
+    app.scanner = srv.TokenScanner(app.db, root, services_dir=svc)
+    app.scanner.kick(force=True)
+    wait_scan(app.scanner)
+
+    _, body = client.get("/api/account?label=main&days=3")
+    name = "svcdemo" + srv.SERVICE_SUFFIX
+    org = {o["origin"]: o for o in body["origins"]}
+    assert name in org
+    o = org[name]
+    assert o["input"] + o["output"] + o["cache_create"] + o["cache_read"] == (2000 + 100) + 2 * (40 + 15 + 300)   # 두 서비스 세션 모두 3일 안
+    ses = {x["session"]: x for x in body["sessions"]}
+    assert ses["s-svc"]["origin"] == name and ses["s-svc"]["project"] == "hindsight-x"
+    assert {"at": now - 870, "session": "s-svc", "kind": "five_hour",
+            "resets_at": now - 900 + 7200} in body["limits"]
+    # 서비스 기록이 호스트보다 이르게 시작해도 기록 시작 시점은 호스트 훅 기록이다
+    assert body["tracking_since"] == now - 30 * 3600
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["origin_pct"][name] > 0
+    _, sp = client.get("/api/split")
+    assert sp["split"]["main"]["origins"][name] > 0
+
+
+def test_service_sessions_rules(client, app, tmp_path, pricing):
+    now = srv.now_i()
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "h.jsonl", [
+        entry(iso(now - 500), "claude-known-1", i=10, o=0, mid="h", rid="h",
+              sessionId="s-host", cwd="/w/a"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [
+        {"ts": now - 1000, "session_id": "s-host", "label": "main", "source": "startup",
+         "origin": "svc:svcdemo"},                                 # 훅 기록의 svc: 는 형식 밖
+    ])
+    svc = tmp_path / "cct-services"
+    make_service(svc, "svcdemo",
+                 {"t/-x/s-bad.jsonl": svc_full_lines("s-bad", now - 400),
+                  "t/-x/s-dup.jsonl": svc_full_lines("s-dup", now - 300)},
+                 [{"ts": now - 2000, "session_id": "s-host", "label": "alt5",
+                   "origin": "svc:svcdemo"},                       # 호스트 기록이 이긴다
+                  {"ts": now - 406, "session_id": "s-bad", "label": "main",
+                   "origin": "svc:other"},                         # 폴더 이름과 다르면 무시
+                  {"ts": now - 306, "session_id": "s-dup", "label": "main",
+                   "origin": "svc:svcdemo"}])
+    make_service(svc, "zsvc", {}, [{"ts": now - 306, "session_id": "s-dup", "label": "alt5",
+                                    "origin": "svc:zsvc"}])       # 이름순 첫 서비스만
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.services_dir = svc
+    app.scanner = srv.TokenScanner(app.db, root, services_dir=svc)
+    app.scanner.kick(force=True)
+    wait_scan(app.scanner)
+
+    _, main = client.get("/api/account?label=main")
+    _, alt5 = client.get("/api/account?label=alt5")
+    ses = {x["session"]: x for x in main["sessions"]}
+    assert set(ses) == {"s-host", "s-dup"}
+    assert ses["s-host"]["origin"] == srv.ORIGIN_UNKNOWN
+    assert ses["s-dup"]["origin"] == "svcdemo" + srv.SERVICE_SUFFIX
+    assert alt5["sessions"] == []
+    _, one = client.get("/api/account?label=main&session=s-dup")
+    assert len(one["requests"]) == 1
+
+
+def test_service_dirs_skip_symlinks(tmp_path):
+    now = srv.now_i()
+    real = tmp_path / "real"
+    make_service(real, "svcdemo", {"t/-x/s1.jsonl": svc_full_lines("s1", now)},
+                 [{"ts": now - 6, "session_id": "s1", "label": "main", "origin": "svc:svcdemo"}])
+    good = tmp_path / "good"
+    make_service(good, "okay", {"t/-x/s2.jsonl": svc_full_lines("s2", now)},
+                 [{"ts": now - 6, "session_id": "s2", "label": "main", "origin": "svc:okay"}])
+    assert [p.name for p in srv.service_jsonl_files(good)] == ["s2.jsonl"]
+    assert set(srv.load_service_sessions(good)[0]) == {"s2"}
+
+    root_link = tmp_path / "root-link"
+    root_link.symlink_to(real)                                  # 루트가 심링크
+    assert srv.service_dirs(root_link) == []
+
+    (good / "linked").symlink_to(real / "svcdemo")              # 서비스 폴더가 심링크
+    assert [n for n, _ in srv.service_dirs(good)] == ["okay"]
+
+    p2 = tmp_path / "p2"
+    (p2 / "pj").mkdir(parents=True)
+    (p2 / "pj" / "projects").symlink_to(real / "svcdemo" / "projects")   # projects 가 심링크
+    (p2 / "pj" / "sessions.jsonl").symlink_to(real / "svcdemo" / "sessions.jsonl")  # sessions 가 심링크
+    assert srv.service_jsonl_files(p2) == []
+    assert srv.load_service_sessions(p2) == ({}, {})
+
+    p3 = tmp_path / "p3"
+    (p3 / "pk" / "projects" / "t").mkdir(parents=True)
+    (p3 / "pk" / "projects" / "t" / "f.jsonl").symlink_to(real / "svcdemo" / "projects" / "t" / "-x" / "s1.jsonl")
+    (p3 / "pk" / "projects" / "sub").symlink_to(real / "svcdemo" / "projects" / "t")  # 하위 폴더가 심링크
+    assert srv.service_jsonl_files(p3) == []
