@@ -2,6 +2,16 @@
 
 ## Unreleased - account fallback
 
+- **Service 429 fallback.** New `cct svc-fallback <service> on|off` (off by default; the service
+  button menu has a "429 때 폴백 순서 따르기" toggle and the button shows `↻` when on) and
+  `cct svc-429 <service> <label> <epoch>`, which a service-side watcher calls when it sees a 429.
+  When the report belongs to the current assignment (same label and token, at least 30 s after the
+  assignment and after fallback was turned on), cct blocks the label in the shared fallback state
+  (one probe extends it to the reset time) and moves `auth/token` to the next account in the
+  fallback order, logging `{"ts","label","reason":"rate_limit","from"}` to `assign.jsonl`.
+  `svc-use`, `svc-fallback` and `svc-429` now share the fallback lock, `svc-ls` reports
+  `fallback` and prefers the assigned label when two labels share a token, and
+  `POST /api/svc-fallback` toggles it from the dashboard.
 - **Choose an outside service's account.** New `cct svc-use <service> <label|--clear>` writes the
   chosen account's setup-token to `~/.claude/cct-services/<service>/auth/token` (mode `600`,
   atomic replace) and appends `{"ts","label"}` to `assign.jsonl` (no token); it only works for a

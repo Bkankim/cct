@@ -18,6 +18,8 @@
 #   cct label-of < 토큰         → stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 일치 0/불일치 1/사용법 2/지갑 3)
 #   cct svc-use <서비스> <라벨|--clear> → 외부 서비스가 쓸 계정 지정·해제 (서비스 폴더 auth/token, 오프라인)
 #   cct svc-ls [--json]         → 계정 지정을 받는 서비스와 지정된 라벨 (오프라인)
+#   cct svc-fallback <서비스> on|off → 서비스가 429 를 받으면 cct 폴백 순서로 넘어갈지 (오프라인)
+#   cct svc-429 <서비스> <라벨> <epoch> → 서비스 감시가 429 를 알린다 (폴백 전환, 프로브 1회)
 #   cct use <라벨>              → claude 실행 없이 활성(sticky) 라벨만 전환 (대시보드·스크립트용)
 #   cct active                  → 현재 활성(sticky) 라벨 표시
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
@@ -1024,12 +1026,13 @@ _cct_svc_log_ok() {
   if [ -e "$f" ]; then [ -f "$f" ] && [ -w "$f" ]; else [ -w "$(_cct_services_dir)/$1" ]; fi
 }
 
-_cct_svc_log() {  # $1 서비스  $2 JSON 라벨 값("\"beta\"" 또는 null)
+_cct_svc_log() {  # $1 서비스  $2 JSON 라벨 값("\"beta\"" 또는 null)  [$3 덧붙일 JSON 필드(",\"reason\":...")]
   local f
   f="$(_cct_services_dir)/$1/assign.jsonl"
   _cct_svc_log_ok "$1" || return 1
-  ( umask 077; builtin printf '{"ts":%s,"label":%s}\n' "$(_cct_system date +%s)" "$2" >> "$f" ) 2>/dev/null || return 1
-  _cct_system chmod 600 "$f" 2>/dev/null
+  ( umask 077; builtin printf '{"ts":%s,"label":%s%s}\n' "$(_cct_fb_now)" "$2" "${3-}" >> "$f" ) 2>/dev/null || return 1
+  # 줄은 이미 붙었다. 권한 조정 실패(다른 소유자 등)를 실패로 돌려주면 호출자가 토큰만 되돌려 기록과 어긋난다
+  _cct_system chmod 600 "$f" 2>/dev/null || true
 }
 
 # 종료: 0 성공 / 1 실패(토큰 없음, 지정을 받지 않는 서비스, 쓰기 실패) / 2 사용법·형식 오류
@@ -1042,6 +1045,12 @@ _cct_svc_use() {
     echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
     return 1
   }
+  [ "$label" = "--clear" ] || _cct_wallet_require_safe || return 1
+  _cct_svc_locked _cct_svc_use_body "$name" "$label" "$auth"
+}
+
+_cct_svc_use_body() {  # 잠금 안. $1 서비스 $2 라벨|--clear $3 auth 폴더
+  local name="$1" label="$2" auth="$3" tok
   _cct_svc_log_ok "$name" || { echo "❌ 지정 기록을 쓸 수 없음(심링크·일반 파일 아님·쓰기 불가): $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
   if [ "$label" = "--clear" ]; then
     [ ! -L "$auth/token" ] || { echo "❌ 토큰 파일이 심링크: $auth/token" >&2; return 1; }
@@ -1050,7 +1059,6 @@ _cct_svc_use() {
     echo "✅ $name: 계정 지정 해제 (서비스 기본값을 씀)"
     return 0
   fi
-  _cct_wallet_require_safe || return 1
   tok="$(_cct_envtok "$(_cct_key "$label")")"
   [ -n "$tok" ] || { echo "❌ '$label' 계정 토큰 없음" >&2; return 1; }
   _cct_svc_write_token "$auth" "$tok" || { tok=""; echo "❌ 토큰 파일 쓰기 실패: $auth/token" >&2; return 1; }
@@ -1060,11 +1068,221 @@ _cct_svc_use() {
     return 1
   }
   echo "✅ $name → $label (서비스의 다음 호출부터)"
+
+}
+
+# svc-use·svc-fallback·svc-429 의 상태 변경은 cct 폴백 잠금 하나로 직렬화한다. 서브셸이라 Ctrl-C 로 끊겨도
+# 잠금 주인(서브셸 PID)이 죽어 다음 호출이 회수한다. 한 서비스 폴더는 지갑 하나만 다룬다고 가정한다.
+_cct_svc_locked() (
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더를 만들 수 없음: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음: $(_cct_fb_dir)" >&2; exit 1; }
+  rc=0
+  "$@" || rc=$?
+  _cct_fb_unlock
+  exit "$rc"
+)
+
+_cct_svc_epoch_ok() {  # 선행 0 없는 10자리 이하 숫자
+  case "${1-}" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#1}" -le 10 ]
+}
+
+# 429 폴백 켜짐이면 rc 0 과 켠 epoch. <서비스>/fallback 이 심링크 아닌 일반 파일일 때만 켜짐이고,
+# 내용이 "on <epoch>" 가 아니면 지금 켠 것으로 본다(그 이전 429 는 모두 무시된다).
+_cct_svc_fb_on() {
+  local f line="" e=""
+  f="$(_cct_services_dir)/$1/fallback"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  { IFS= read -r line < "$f"; } 2>/dev/null || true
+  case "$line" in "on "*) e="${line#on }" ;; esac
+  _cct_svc_epoch_ok "$e" || e="$(_cct_fb_now)"
+  builtin printf '%s' "$e"
+}
+
+# 지금 지정 구간: assign.jsonl 마지막 줄의 라벨과 ts. 그 라벨의 지갑 토큰이 auth/token 과 같을 때만 유효하다
+# (같은 토큰을 가진 다른 라벨과 헷갈리지 않게). 출력 "라벨 ts". 토큰은 builtin 으로만 비교한다.
+_cct_svc_segment() {  # $1 서비스 $2 auth 폴더
+  local f last lab ts cur="" tok
+  f="$(_cct_services_dir)/$1/assign.jsonl"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  last="$(_cct_system awk 'NF { l = $0 } END { print l }' "$f" 2>/dev/null)"
+  lab="$(builtin printf '%s\n' "$last" | _cct_system sed -n 's/.*"label":"\([a-z0-9_]*\)".*/\1/p')"
+  ts="$(builtin printf '%s\n' "$last" | _cct_system sed -n 's/^{"ts":\([0-9]*\),.*/\1/p')"
+  [ -n "$lab" ] && _cct_svc_epoch_ok "$ts" || return 1
+  [ -f "$2/token" ] && [ ! -L "$2/token" ] || return 1
+  { IFS= read -r cur < "$2/token"; } 2>/dev/null || [ -n "$cur" ] || return 1
+  tok="$(_cct_envtok "$(_cct_key "$lab")")"
+  if [ -z "$tok" ] || [ "$tok" != "$cur" ]; then cur=""; tok=""; return 1; fi
+  cur=""; tok=""
+  builtin printf '%s %s' "$lab" "$ts"
+}
+
+# 종료: 0 성공 / 1 지정을 받지 않는 서비스·일반 파일 아님·쓰기 실패 / 2 사용법
+_cct_svc_fallback() {
+  local name="${1-}" mode="${2-}"
+  [ "$#" -eq 2 ] || { echo "사용법: cct svc-fallback <서비스> on|off" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  case "$mode" in on|off) ;; *) echo "사용법: cct svc-fallback <서비스> on|off" >&2; return 2 ;; esac
+  _cct_svc_auth_dir "$name" >/dev/null || {
+    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    return 1
+  }
+  _cct_svc_locked _cct_svc_fallback_body "$name" "$mode"
+}
+
+_cct_svc_fallback_body() {  # 잠금 안. $1 서비스 $2 on|off
+  local f
+  f="$(_cct_services_dir)/$1/fallback"
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    [ -f "$f" ] && [ ! -L "$f" ] || { echo "❌ 일반 파일이 아님: $f" >&2; return 1; }
+  fi
+  if [ "$2" = off ]; then
+    [ ! -e "$f" ] || /bin/rm -f -- "$f" 2>/dev/null || { echo "❌ 지우기 실패: $f" >&2; return 1; }
+    echo "✅ $1: 429 폴백 꺼짐"
+    return 0
+  fi
+  builtin printf 'on %s\n' "$(_cct_fb_now)" | _cct_fb_write "$f" || { echo "❌ 쓰기 실패: $f" >&2; return 1; }
+  echo "✅ $1: 429 때 cct 폴백 순서를 따름"
+}
+
+# 서비스가 지금 지정 계정으로 429 를 받았다고 알린다(서비스 쪽 감시가 부른다). 오프라인 - 프로브만 1회.
+# 종료: 0 처리함(전환·머묾·꺼짐·무시) / 1 실패(지갑·잠금·막힘·토큰·기록) / 2 사용법
+_cct_svc_429() {
+  local name="${1-}" label="${2-}" ev="${3-}" auth out rc line probe="" plabel rest pfp prec
+  [ "$#" -eq 3 ] || { echo "사용법: cct svc-429 <서비스> <라벨> <epoch>" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  _cct_validate_label "$label" || return 2
+  _cct_svc_epoch_ok "$ev" || { echo "❌ epoch 는 선행 0 없는 10자리 이하 숫자 (받은 값: '$ev')" >&2; return 2; }
+  # 경로(루트·서비스·auth 심링크)를 먼저 확인한 뒤 켜짐을 읽는다. 꺼져 있으면 폴백 폴더·잠금을 만들지 않고 끝낸다
+  auth="$(_cct_svc_auth_dir "$name")" || {
+    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    return 1
+  }
+  _cct_svc_fb_on "$name" >/dev/null || { echo "꺼짐"; return 0; }
+  _cct_wallet_require_safe || return 1
+  rc=0
+  out="$(_cct_svc_locked _cct_svc_429_body "$name" "$label" "$ev" "$auth")" || rc=$?
+  while IFS= read -r line; do
+    case "$line" in "@probe "*) probe="${line#@probe }" ;; "") ;; *) builtin printf '%s\n' "$line" ;; esac
+  done <<CCT_SVC_OUT
+$out
+CCT_SVC_OUT
+  if [ -n "$probe" ]; then
+    plabel="${probe%% *}"; rest="${probe#* }"; pfp="${rest%% *}"; prec="${rest#* }"
+    if [ -n "$pfp" ]; then
+      if [ "${CCT_FALLBACK_PROBE_SYNC:-0}" = "1" ]; then
+        _cct_fb_probe "$plabel" "$pfp" "$prec"
+      else
+        ( trap '' HUP; _cct_fb_probe "$plabel" "$pfp" "$prec" ) </dev/null >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+  return "$rc"
+}
+
+# 이 토큰을 쓰는 다른 라벨이 지금 막혀 있으면 rc 0 (같은 토큰의 별칭 라벨을 후보에서 빼려고).
+_cct_svc_tok_blocked() {  # $1 토큰 $2 지금
+  local f bl tok
+  f="$(_cct_fb_dir)/blocked"
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  while IFS= read -r bl; do
+    [ -n "$bl" ] || continue
+    _cct_fb_is_blocked "$bl" "$2" || continue
+    tok="$(_cct_envtok "$(_cct_key "$bl")")"
+    if [ -n "$tok" ] && [ "$tok" = "$1" ]; then tok=""; return 0; fi
+  done <<CCT_SVC_BLOCKED
+$(_cct_system awk -F '\t' '{ print $1 }' "$f" 2>/dev/null)
+CCT_SVC_BLOCKED
+  tok=""
+  return 1
+}
+
+# 서비스 폴백의 다음 계정: _cct_fb_pick_next 와 같되, 막힌 라벨과 토큰이 같은 후보도 건너뛴다.
+# cct 런의 헬퍼(_cct_fb_pick_next)는 바꾸지 않는다.
+_cct_svc_pick_next() {  # $1 실패 라벨
+  local failed="$1" ftok lc inc tok now tab lines
+  tab="$(builtin printf '\t')"
+  ftok="$(_cct_envtok "$(_cct_key "$failed")")"
+  now="$(_cct_fb_now)"
+  lines="$(_cct_fb_order_lines)"
+  [ -n "$lines" ] || return 1
+  while IFS="$tab" read -r lc inc; do
+    [ -n "$lc" ] && [ "$inc" = "1" ] && [ "$lc" != "$failed" ] || continue
+    ! _cct_fb_is_blocked "$lc" "$now" || continue
+    tok="$(_cct_envtok "$(_cct_key "$lc")")"
+    [ -n "$tok" ] && [ "$tok" != "$ftok" ] || continue
+    ! _cct_svc_tok_blocked "$tok" "$now" || continue
+    tok=""; ftok=""
+    builtin printf '%s' "$lc"
+    return 0
+  done <<CCT_SVC_ORDER
+$lines
+CCT_SVC_ORDER
+  tok=""; ftok=""
+  return 1
+}
+
+_cct_svc_429_body() {  # 잠금 안. $1 서비스 $2 라벨 $3 429 시각 $4 auth 폴더
+  local on seg slab sts now base bf fp recid next ntok ftok
+  on="$(_cct_svc_fb_on "$1")" || { echo "꺼짐"; return 0; }
+  seg="$(_cct_svc_segment "$1" "$4")" || { echo "무시 (지정 없음)"; return 0; }
+  slab="${seg% *}"; sts="${seg#* }"
+  [ "$slab" = "$2" ] || { echo "무시 (지정 라벨 아님)"; return 0; }
+  now="$(_cct_fb_now)"
+  base="$sts"
+  [ "$on" -le "$base" ] || base="$on"
+  # CLI 는 시작할 때 토큰을 읽고 첫 메시지는 그 뒤라, 구간 시작 30초 안의 429 는 이전 구간 것일 수 있다
+  if [ "$3" -lt $((base + 30)) ] || [ "$3" -gt $((now + 60)) ]; then echo "무시 (구간 밖)"; return 0; fi
+  _cct_svc_log_ok "$1" || { echo "❌ 지정 기록을 쓸 수 없음: $(_cct_services_dir)/$1/assign.jsonl" >&2; return 1; }
+  bf="$(_cct_fb_dir)/blocked"
+  if [ -e "$bf" ] || [ -L "$bf" ]; then
+    [ -f "$bf" ] && [ ! -L "$bf" ] || { echo "❌ 막힘 기록이 일반 파일이 아님: $bf" >&2; return 1; }
+  fi
+  fp="$(_cct_fb_fp "$2")"
+  recid="$now.svc-$1.$$.${RANDOM:-0}"
+  _cct_fb_blocked_put "$2" "$((now + 1800))" rate_limit "$3" "$fp" "$recid" || { echo "❌ 막힘 기록 실패: $bf" >&2; return 1; }
+  _cct_fb_debug "svc-429 $1 $2 blocked"
+  builtin printf '@probe %s %s %s\n' "$2" "$fp" "$recid"
+  next="$(_cct_svc_pick_next "$2")" || next=""
+  [ -n "$next" ] || { echo "머묾 $2 (후보 없음)"; return 0; }
+  ntok="$(_cct_envtok "$(_cct_key "$next")")"
+  _cct_svc_write_token "$4" "$ntok" || { ntok=""; echo "❌ 토큰 파일 쓰기 실패: $4/token" >&2; return 1; }
+  ntok=""
+  _cct_svc_log "$1" "\"$next\"" ",\"reason\":\"rate_limit\",\"from\":\"$2\"" || {
+    ftok="$(_cct_envtok "$(_cct_key "$2")")"
+    _cct_svc_write_token "$4" "$ftok" || echo "❌ 토큰 되돌리기도 실패: $4/token" >&2
+    ftok=""
+    echo "❌ 지정 기록 실패 - 토큰을 $2 로 되돌림: $(_cct_services_dir)/$1/assign.jsonl" >&2
+    return 1
+  }
+  _cct_fb_debug "svc-429 $1 $2 -> $next"
+  echo "전환 $2 -> $next"
+}
+
+# cct rename 뒤: 마지막 지정 줄이 옛 라벨인 서비스에 새 라벨 지정 줄을 더한다(같은 토큰, 구간은 지금부터).
+# 그러지 않으면 지정 구간이 무효가 되어 429 폴백이 조용히 멈춘다. 폴백 잠금은 호출자가 잡고 있다.
+_cct_svc_on_rename() {  # $1 옛 라벨 $2 새 라벨
+  local root name f last lab rc=0
+  root="$(_cct_services_dir)"
+  [ -d "$root" ] && [ ! -L "$root" ] || return 0
+  while IFS= read -r name; do
+    _cct_svc_valid_name "$name" || continue
+    _cct_svc_auth_dir "$name" >/dev/null || continue
+    f="$root/$name/assign.jsonl"
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    last="$(_cct_system awk 'NF { l = $0 } END { print l }' "$f" 2>/dev/null)"
+    lab="$(builtin printf '%s\n' "$last" | _cct_system sed -n 's/.*"label":"\([a-z0-9_]*\)".*/\1/p')"
+    [ "$lab" = "$1" ] || continue
+    _cct_svc_log "$name" "\"$2\"" ',"reason":"rename"' || rc=1
+  done <<CCT_SVC_NAMES
+$(_cct_system ls -1 "$root" 2>/dev/null)
+CCT_SVC_NAMES
+  return "$rc"
 }
 
 # 계정 지정을 받는 서비스와 지금 지정된 라벨(오프라인). 상태: ok / unmatched(지갑과 다름) / unset(지정 없음)
 _cct_svc_ls() {
-  local json=0 root name auth label state lrc
+  local json=0 root name auth label state lrc seg fb
   case "$#:${1-}" in 0:) ;; 1:--json) json=1 ;; *) echo "사용법: cct svc-ls [--json]" >&2; return 2 ;; esac
   root="$(_cct_services_dir)"
   _cct_wallet_require_safe || return 1   # 지갑을 못 읽으면 모든 서비스가 '지갑과 다름'으로 잘못 보인다
@@ -1072,17 +1290,19 @@ _cct_svc_ls() {
   _cct_system ls -1 "$root" 2>/dev/null | while IFS= read -r name; do
     _cct_svc_valid_name "$name" || continue
     auth="$(_cct_svc_auth_dir "$name")" || continue
-    label=""; state="unset"
-    if [ -L "$auth/token" ]; then state="unmatched"
+    label=""; state="unset"; fb=false
+    ! _cct_svc_fb_on "$name" >/dev/null || fb=true
+    if seg="$(_cct_svc_segment "$name" "$auth")"; then label="${seg% *}"; state="ok"   # 지정한 라벨 우선(같은 토큰의 다른 라벨과 구분)
+    elif [ -L "$auth/token" ]; then state="unmatched"
     elif [ -f "$auth/token" ]; then
       lrc=0; label="$(_cct_label_of < "$auth/token" 2>/dev/null)" || lrc=$?
       case "$lrc" in 0) state="ok" ;; 2) label=""; state="unset" ;; *) label=""; state="unmatched" ;; esac   # 2 = 빈 토큰 파일
     fi
     if [ "$json" -eq 1 ]; then
-      if [ -n "$label" ]; then builtin printf '{"name":"%s","label":"%s","state":"%s"}\n' "$name" "$label" "$state"
-      else builtin printf '{"name":"%s","label":null,"state":"%s"}\n' "$name" "$state"; fi
+      if [ -n "$label" ]; then builtin printf '{"name":"%s","label":"%s","state":"%s","fallback":%s}\n' "$name" "$label" "$state" "$fb"
+      else builtin printf '{"name":"%s","label":null,"state":"%s","fallback":%s}\n' "$name" "$state" "$fb"; fi
     else
-      builtin printf '  %-12s %-10s %s\n' "$name" "${label:--}" "$state"
+      builtin printf '  %-12s %-10s %-10s 폴백:%s\n' "$name" "${label:--}" "$state" "$fb"
     fi
   done
 }
@@ -1423,6 +1643,8 @@ _cct_help() {
     "                                 종료: 일치 0 / 불일치 1 / 사용법 2 / 지갑 읽기 불가 3" \
     "  cct svc-use <서비스> <라벨|--clear>  외부 서비스가 쓸 계정 지정·해제 (오프라인)" \
     "  cct svc-ls [--json]         계정 지정을 받는 서비스와 지정된 라벨 (오프라인)" \
+    "  cct svc-fallback <서비스> on|off  429 때 cct 폴백 순서를 따를지 (오프라인)" \
+    "  cct svc-429 <서비스> <라벨> <epoch>  서비스 감시가 429 를 알림 (전환, 프로브 1회)" \
     "  cct use <라벨>              claude 실행 없이 활성(sticky) 라벨만 전환 (열린 다른 셸은 cct refresh)" \
     "  cct active                  현재 sticky 활성 라벨 표시" \
     "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
@@ -2366,6 +2588,8 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨 (
       [ -z "$(_cct_fb_blocked_line "$old")" ] || _cct_fb_blocked_put "$old" || rc=1
       ;;
     rename)
+      # 서비스 지정 기록도 새 이름을 따라가게 한다(429 폴백 지정 구간 유지).
+      _cct_svc_on_rename "$old" "$new" || rc=1
       # --resume 복원이 cct-sessions.jsonl 의 옛 이름을 새 이름으로 따라가게 이름 바꾼 기록을 남긴다.
       ( umask 077; builtin printf '%s\t%s\t%s\n' "$old" "$new" "$(_cct_fb_now)" >> "$d/renames" ) 2>/dev/null || rc=1
       if [ -f "$d/order" ] && [ ! -L "$d/order" ]; then
@@ -3286,6 +3510,8 @@ cct() {
     label-of) shift; _cct_label_of "$@"; return ;;
     svc-use)  shift; _cct_svc_use "$@"; return ;;
     svc-ls)   shift; _cct_svc_ls "$@"; return ;;
+    svc-fallback) shift; _cct_svc_fallback "$@"; return ;;
+    svc-429)  shift; _cct_svc_429 "$@"; return ;;
     use)      shift; _cct_use "$@"; return ;;
     fallback) shift; _cct_fallback "$@"; return ;;
     off)      shift; [ "$#" -eq 0 ] || { echo "사용법: cct off" >&2; return 2; }; _cct_off; return ;;

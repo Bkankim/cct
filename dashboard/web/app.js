@@ -1248,6 +1248,14 @@ document.addEventListener('click', function(e){
     if(acc(n)){ toast(n+' 계정이 이미 존재함', true); return; }
     return act(b, '이름 변경', function(){ return api('/api/rename', {old:l, 'new':n}); });
   }
+  if(a==='svc-fb'){
+    if(!writeOn()) return;
+    var fsvc = b.getAttribute('data-svc'), fon = b.getAttribute('data-on') === '1';
+    return act(null, fsvc+' 429 폴백 '+(fon ? '켬' : '끔'), function(){
+      return api('/api/svc-fallback', {service:fsvc, on:fon})
+        .then(function(r){ SVC = r.services || SVC; renderServices(); return null; });
+    });
+  }
   if(a==='svc-use'){
     if(!writeOn()) return;
     var svc = b.getAttribute('data-svc');
@@ -1420,20 +1428,28 @@ function svcLabelText(s){ return s.state === 'ok' ? s.label : s.state === 'unmat
 function renderServices(){
   var host = el('svc-host'); if(!host) return;
   var accs = (S && S.accounts || []).filter(function(a){ return a.token && !a.hidden; });
-  var dis = writeOn() ? '' : ' disabled';
-  host.innerHTML = SVC.map(function(s){
-    var warn = s.state === 'unmatched';
-    var items = accs.map(function(a){
+  host.innerHTML = servicesHtml(SVC, accs, writeOn());
+}
+// 서비스 버튼들(상단 바). svc = /api/services 행, accs = 고를 수 있는 계정, write = 편집 모드.
+function servicesHtml(svc, accs, write){
+  var dis = write ? '' : ' disabled';
+  return (svc || []).map(function(s){
+    var warn = s.state === 'unmatched', fb = s.fallback === true;
+    var items = (accs || []).map(function(a){
       var cur = s.state === 'ok' && s.label === a.label;
       return '<button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="'+esc(a.label)+'" data-needs-write'+dis
         + (cur ? ' aria-current="true"' : '')+'>'+esc(a.label)+(cur ? ' <span class="mono">지금</span>' : '')+'</button>';
     }).join('');
     return '<details class="menu svc"><summary class="btn'+(warn ? ' warn' : '')+'" role="button" title="'
-      + esc(s.name+' 서비스가 쓸 계정 - cct svc-use (프로브 0회)')+'">'+esc(s.name)+' · '+esc(svcLabelText(s))+'</summary><div class="pop">'
+      + esc(s.name+' 서비스가 쓸 계정 - cct svc-use (프로브 0회)'+(fb ? ' · 429 때 cct 폴백 순서를 따름' : ''))+'">'
+      + esc(s.name)+' · '+esc(svcLabelText(s))+(fb ? ' ↻' : '')+'</summary><div class="pop">'
       + (warn ? '<p class="note">지정한 토큰이 지갑과 다릅니다(재발급 뒤 등). 다시 지정하세요.</p>' : '')
       + (items || '<p class="note">지정할 계정이 없습니다.</p>')
-      + '<div class="sep"></div><button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="" data-needs-write'+dis+'>지정 해제 <span class="mono">서비스 기본값</span></button>'
-      + '<p class="note">고르면 그 서비스의 다음 호출부터 그 계정을 씁니다.'+(writeOn() ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+      + '<div class="sep"></div><button class="mi" type="button" role="menuitemcheckbox" aria-checked="'+(fb ? 'true' : 'false')
+      + '" data-act="svc-fb" data-svc="'+esc(s.name)+'" data-on="'+(fb ? '0' : '1')+'" data-needs-write'+dis+'>'
+      + (fb ? '✓ ' : '')+'429 때 폴백 순서 따르기 <span class="mono">cct 폴백</span></button>'
+      + '<button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="" data-needs-write'+dis+'>지정 해제 <span class="mono">서비스 기본값</span></button>'
+      + '<p class="note">고르면 그 서비스의 다음 호출부터 그 계정을 씁니다.'+(fb ? ' 429를 받으면 폴백 순서의 다음 계정으로 넘어갑니다.' : '')+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
       + '</div></details>';
   }).join('');
 }
@@ -1895,6 +1911,7 @@ if(window.__cctTest){
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
   window.__cctTest.syncWrite = syncWrite;
+  window.__cctTest.servicesHtml = servicesHtml;
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;

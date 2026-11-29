@@ -1559,11 +1559,15 @@ class Cct:
                     and SERVICE_NAME_RE.match(obj["name"])
                     and obj.get("state") in ("ok", "unmatched", "unset")
                     and (obj.get("label") is None or label_format_ok(obj.get("label")))):
-                rows.append({"name": obj["name"], "label": obj.get("label"), "state": obj["state"]})
+                rows.append({"name": obj["name"], "label": obj.get("label"), "state": obj["state"],
+                             "fallback": obj.get("fallback") is True})
         return rows, r
 
     def svc_use(self, name: str, label: str | None) -> CctResult:
         return self.run(["svc-use", name, label if label else "--clear"])
+
+    def svc_fallback(self, name: str, on: bool) -> CctResult:
+        return self.run(["svc-fallback", name, "on" if on else "off"])
 
 
 class FakeCct(Cct):
@@ -1620,6 +1624,7 @@ class FakeCct(Cct):
         }
         self.fb_runs: list[dict] = []
         self.svc: dict[str, str | None] = {"memsvc": self.order[0] if self.order else None}
+        self.svc_fb: set[str] = set()
         for r in fb.get("runs", []):
             self.fb_runs.append({
                 "run": r["run"], "session": r.get("session"), "label": r["label"],
@@ -1737,6 +1742,8 @@ class FakeCct(Cct):
             return self._svc_ls(rest)
         if cmd == "svc-use":
             return self._svc_use(rest)
+        if cmd == "svc-fallback":
+            return self._svc_fallback(rest)
         return 2, "", "알 수 없는 명령"
 
     # 픽스처 서비스 하나(중립 이름). 지정 상태만 메모리에 둔다.
@@ -1745,12 +1752,13 @@ class FakeCct(Cct):
             return 2, "", "사용법: cct svc-ls [--json]"
         lines = []
         for name, label in sorted(self.svc.items()):
+            fb = name in self.svc_fb
             if label is None:
-                lines.append({"name": name, "label": None, "state": "unset"})
+                lines.append({"name": name, "label": None, "state": "unset", "fallback": fb})
             elif label in self.accounts and self.accounts[label]["has_token"]:
-                lines.append({"name": name, "label": label, "state": "ok"})
+                lines.append({"name": name, "label": label, "state": "ok", "fallback": fb})
             else:
-                lines.append({"name": name, "label": None, "state": "unmatched"})
+                lines.append({"name": name, "label": None, "state": "unmatched", "fallback": fb})
         return 0, "".join(json.dumps(x) + "\n" for x in lines), ""
 
     def _svc_use(self, rest: list[str]) -> tuple[int, str, str]:
@@ -1769,6 +1777,18 @@ class FakeCct(Cct):
             return 1, "", "❌ '%s' 계정 토큰 없음" % label
         self.svc[name] = label
         return 0, "✅ %s → %s\n" % (name, label), ""
+
+    def _svc_fallback(self, rest: list[str]) -> tuple[int, str, str]:
+        if len(rest) != 2 or not SERVICE_NAME_RE.match(rest[0]) or rest[1] not in ("on", "off"):
+            return 2, "", "사용법: cct svc-fallback <서비스> on|off"
+        name, mode = rest
+        if name not in self.svc:
+            return 1, "", "❌ '%s' 서비스가 계정 지정을 받지 않음" % name
+        if mode == "on":
+            self.svc_fb.add(name)
+        else:
+            self.svc_fb.discard(name)
+        return 0, "✅ %s: 429 폴백 %s\n" % (name, "켜짐" if mode == "on" else "꺼짐"), ""
 
     def _check_one(self, label: str) -> tuple[int, str, str]:
         if not valid_label(label):
@@ -2794,6 +2814,20 @@ class App:
         rows, _ = self.cct.svc_ls()
         return 200, {"ok": True, "message": r.message, "services": rows or []}
 
+    def api_svc_fallback(self, body: dict) -> tuple[int, dict]:
+        name, on = body.get("service"), body.get("on")
+        if not isinstance(name, str) or not SERVICE_NAME_RE.match(name):
+            return self._err(400, "bad_request", "서비스 이름은 [a-z0-9_-] 1~32자여야 합니다")
+        if not isinstance(on, bool):
+            return self._err(400, "bad_request", "on 은 true 또는 false 여야 합니다")
+        r = self.cct.svc_fallback(name, on)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc != 0:
+            return self._cct_err(r)
+        rows, _ = self.cct.svc_ls()
+        return 200, {"ok": True, "message": r.message, "services": rows or []}
+
     def api_settings(self, body: dict) -> tuple[int, dict]:
         """부분 갱신: auto_min / alert_warn / alert_crit / notify 중 온 것만 검증해 반영한다."""
         touched = False
@@ -3261,7 +3295,7 @@ class App:
 
 WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename", "/api/hide", "/api/card-order",  # X-CCT-Write: 1 필요
                "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock",
-               "/api/svc-use"}
+               "/api/svc-use", "/api/svc-fallback"}
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -3458,6 +3492,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = app.api_fallback_unblock(body)
             elif path == "/api/svc-use":
                 code, payload = app.api_svc_use(body)
+            elif path == "/api/svc-fallback":
+                code, payload = app.api_svc_fallback(body)
             elif path == "/api/settings":
                 code, payload = app.api_settings(body)
             elif path == "/api/tokens/scan":
