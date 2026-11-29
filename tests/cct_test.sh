@@ -224,17 +224,17 @@ test_svc(){
     chk "[$sh] assign.jsonl mode 600" "600" "$(wallet_mode "$svc/assign.jsonl" 2>/dev/null)"
     chk "[$sh] 임시 파일(.token.*)이 남지 않음" "" "$(find "$svc/auth" -mindepth 1 ! -name token)"
     out="$(sv "$sh" svc-ls --json)"
-    chk "[$sh] svc-ls --json ok" '0|{"name":"memsvc","label":"beta","state":"ok"}' "$out"
+    chk "[$sh] svc-ls --json ok" '0|{"name":"memsvc","label":"beta","state":"ok","fallback":false}' "$out"
     printf 'tok-svc-reissued-9\n' > "$svc/auth/token"
     out="$(sv "$sh" svc-ls --json)"
-    chk "[$sh] svc-ls --json 지갑과 다르면 unmatched" '0|{"name":"memsvc","label":null,"state":"unmatched"}' "$out"
+    chk "[$sh] svc-ls --json 지갑과 다르면 unmatched" '0|{"name":"memsvc","label":null,"state":"unmatched","fallback":false}' "$out"
     chk_not_has "[$sh] svc-ls 출력에 토큰 없음" "tok-svc-" "$(sv "$sh" svc-ls)"
     out="$(sv "$sh" svc-use memsvc --clear)"
     chk "[$sh] --clear rc=0" "0" "${out%%|*}"
     chk "[$sh] --clear 뒤 토큰 파일 없음" "no" "$([ -e "$svc/auth/token" ] && echo yes || echo no)"
     chk_has "[$sh] --clear 는 label:null 줄" '"label":null' "$(tail -1 "$svc/assign.jsonl")"
     out="$(sv "$sh" svc-ls --json)"
-    chk "[$sh] svc-ls --json 지정 없음 unset" '0|{"name":"memsvc","label":null,"state":"unset"}' "$out"
+    chk "[$sh] svc-ls --json 지정 없음 unset" '0|{"name":"memsvc","label":null,"state":"unset","fallback":false}' "$out"
     mkdir -p "$sb/svc/plain"   # auth/ 없는 서비스 폴더는 목록에 없다
     chk "[$sh] auth/ 없는 서비스는 svc-ls 에 없음" "1" "$(sv "$sh" svc-ls --json | grep -c '"name"')"
     out="$(sv "$sh" svc-use plain alpha)"
@@ -266,6 +266,135 @@ test_svc(){
     chk "[$sh] argv 검사 실행도 토큰을 씀" "tok-svc-alpha-1" "$(cat "$svc/auth/token" 2>/dev/null)"
   done
   unset -f sv
+  rm -rf "$sb"
+}
+
+# 서비스 429 폴백: cct svc-fallback on|off, cct svc-429 <서비스> <라벨> <epoch>
+test_svcfb(){
+  echo "== cct svc-fallback / svc-429 =="
+  local sb sh out svc T=1000000000
+  sf(){ # $1 셸 $2 지금(epoch), 나머지 = cct 인자 -> "rc|출력". 가짜 curl(FB_CURL_MODE)만 쓴다.
+    local s="$1" n="$2" o r; shift 2
+    # shellcheck disable=SC2016  # $1 은 안쪽 셸이 푼다
+    o="$(env -i HOME="$sb/home" PATH="$sb/bin:/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$sb/tokens.env" \
+      CCT_SERVICES_DIR="$sb/svc" CCT_FALLBACK_NOW="$n" CCT_FALLBACK_PROBE_SYNC=1 FB_CURL_MODE="${FB_CURL_MODE:-fail}" \
+      FB_CURL_LOG="$sb/curl.log" "$s" -f -c '. "$1"; shift; _cct_system(){ command "$@"; }; cct "$@"' sf "$REPO/cct.sh" "$@" 2>&1)"; r=$?
+    printf '%s|%s' "$r" "$o"
+  }
+  setup(){ # 새 지갑(폴백 폴더 없음)과 서비스 memsvc. alpha 지정, 폴백 켜짐(T-1000).
+    rm -rf "$sb"; sb="$(mktemp -d)"; mkdir -p "$sb/home" "$sb/svc/memsvc/auth"; chmod 700 "$sb/svc/memsvc" "$sb/svc/memsvc/auth"
+    printf 'CCT_TOKEN_ALPHA=tok-fb-alpha-1\nCCT_TOKEN_BETA=tok-fb-beta-2\nCCT_TOKEN_GAMMA=tok-fb-gamma-3\n' > "$sb/tokens.env"; chmod 600 "$sb/tokens.env"
+    fb_mk_curl "$sb/bin"; svc="$sb/svc/memsvc"
+    sf "$1" $((T - 2000)) svc-use memsvc alpha >/dev/null
+    sf "$1" $((T - 1000)) svc-fallback memsvc on >/dev/null
+  }
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || { echo "  ($sh 없음 - 건너뜀)"; continue; }
+    setup "$sh"
+    chk "[$sh] on: 파일 내용 on <켠 시각>" "on $((T - 1000))" "$(cat "$svc/fallback" 2>/dev/null)"
+    chk "[$sh] on: mode 600" "600" "$(wallet_mode "$svc/fallback" 2>/dev/null)"
+    chk_has "[$sh] svc-ls --json fallback true" '"fallback":true' "$(sf "$sh" "$T" svc-ls --json)"
+    rm -rf "$sb/tokens.env.fallback"
+    out="$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)))"
+    chk "[$sh] 유효 보고 rc=0 전환" "0|전환 alpha -> beta" "$out"
+    chk "[$sh] 전환 뒤 토큰 = beta 값" "tok-fb-beta-2" "$(cat "$svc/auth/token")"
+    chk_has "[$sh] 폴백 줄 reason·from" '"reason":"rate_limit","from":"alpha"' "$(tail -1 "$svc/assign.jsonl")"
+    chk_has "[$sh] 폴백 줄 ts = 지금" "{\"ts\":$T," "$(tail -1 "$svc/assign.jsonl")"
+    chk_has "[$sh] blocked 에 alpha(만료 지금+1800)" "alpha	$((T + 1800))	rate_limit	$((T - 100))" "$(cat "$sb/tokens.env.fallback/blocked" 2>/dev/null)"
+    chk_has "[$sh] svc-ls 가 새 라벨" '"label":"beta","state":"ok","fallback":true' "$(sf "$sh" "$T" svc-ls --json)"
+    # 다음 후보 막힘이면 그다음, 모두 막히면 머묾
+    out="$(sf "$sh" $((T + 100)) svc-429 memsvc beta $((T + 50)))"
+    chk "[$sh] alpha 막힘이라 beta -> gamma" "0|전환 beta -> gamma" "$out"
+    out="$(sf "$sh" $((T + 200)) svc-429 memsvc gamma $((T + 150)))"
+    chk "[$sh] 후보 없음 머묾" "0|머묾 gamma (후보 없음)" "$out"
+    chk "[$sh] 머묾이면 토큰 그대로" "tok-fb-gamma-3" "$(cat "$svc/auth/token")"
+    # 구간 밖·라벨 불일치·꺼짐
+    setup "$sh"
+    for e in $((T - 2000 + 10)) $((T - 1000 + 10)) $((T + 61)); do
+      out="$(sf "$sh" "$T" svc-429 memsvc alpha "$e")"
+      chk "[$sh] 구간 밖 E=$((e - T)) 무시" "0|무시 (구간 밖)" "$out"
+    done
+    chk "[$sh] 라벨 불일치 무시" "0|무시 (지정 라벨 아님)" "$(sf "$sh" "$T" svc-429 memsvc beta $((T - 100)))"
+    chk "[$sh] 무시 뒤 토큰 그대로" "tok-fb-alpha-1" "$(cat "$svc/auth/token")"
+    chk "[$sh] 무시 뒤 blocked 없음" "no" "$([ -s "$sb/tokens.env.fallback/blocked" ] && echo yes || echo no)"
+    # A -> B -> A 재지정 뒤 첫 A 구간의 E 는 무시
+    sf "$sh" $((T - 500)) svc-use memsvc beta >/dev/null; sf "$sh" $((T - 300)) svc-use memsvc alpha >/dev/null
+    chk "[$sh] 재지정 이전 구간 E 무시" "0|무시 (구간 밖)" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 600)))"
+    chk "[$sh] 재지정 뒤 구간 E 처리" "0|전환 alpha -> beta" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 200)))"
+    # 꺼짐: 아무것도 만들지 않는다
+    setup "$sh"; sf "$sh" "$T" svc-fallback memsvc off >/dev/null; rm -rf "$sb/tokens.env.fallback"
+    chk "[$sh] off 면 파일 없음" "no" "$([ -e "$svc/fallback" ] && echo yes || echo no)"
+    chk "[$sh] 꺼짐 보고" "0|꺼짐" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)))"
+    chk "[$sh] 꺼짐 보고는 폴백 폴더를 만들지 않음" "no" "$([ -e "$sb/tokens.env.fallback" ] && echo yes || echo no)"
+    chk_has "[$sh] svc-ls --json fallback false" '"fallback":false' "$(sf "$sh" "$T" svc-ls --json)"
+    # 형식 오류·일반 파일 아님
+    chk "[$sh] epoch 빠짐 rc=2" "2" "$(sf "$sh" "$T" svc-429 memsvc alpha | cut -d'|' -f1)"
+    chk "[$sh] epoch 선행 0 rc=2" "2" "$(sf "$sh" "$T" svc-429 memsvc alpha 0999 | cut -d'|' -f1)"
+    chk "[$sh] on|off 아님 rc=2" "2" "$(sf "$sh" "$T" svc-fallback memsvc yes | cut -d'|' -f1)"
+    mkdir "$svc/fallback"
+    chk "[$sh] fallback 이 폴더면 on rc=1" "1" "$(sf "$sh" "$T" svc-fallback memsvc on | cut -d'|' -f1)"
+    chk_has "[$sh] 폴더 fallback 은 꺼짐" '"fallback":false' "$(sf "$sh" "$T" svc-ls --json)"
+    chk "[$sh] fallback 이 폴더면 off rc=1" "1" "$(sf "$sh" "$T" svc-fallback memsvc off | cut -d'|' -f1)"
+    rmdir "$svc/fallback"
+    : > "$sb/flag-target"; ln -s "$sb/flag-target" "$svc/fallback"
+    chk "[$sh] fallback 이 심링크면 on rc=1" "1" "$(sf "$sh" "$T" svc-fallback memsvc on | cut -d'|' -f1)"
+    chk "[$sh] fallback 이 심링크면 off rc=1" "1" "$(sf "$sh" "$T" svc-fallback memsvc off | cut -d'|' -f1)"
+    chk "[$sh] 심링크 대상은 그대로" "" "$(cat "$sb/flag-target")"
+    rm -f "$svc/fallback"
+    # 형식이 다른 내용은 켜짐 + 켠 시각 = 지금 (이전 429 무시)
+    setup "$sh"; printf 'garbage\n' > "$svc/fallback"
+    chk "[$sh] 깨진 fallback 내용은 지금 켠 것으로" "0|무시 (구간 밖)" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)))"
+    # 같은 토큰의 두 라벨: 뒤 라벨을 지정해도 그 라벨로 처리·표시
+    setup "$sh"; printf 'CCT_TOKEN_DUPE=tok-fb-alpha-1\n' >> "$sb/tokens.env"
+    sf "$sh" $((T - 900)) svc-use memsvc dupe >/dev/null
+    chk_has "[$sh] 같은 토큰이어도 지정 라벨 표시" '"label":"dupe","state":"ok"' "$(sf "$sh" "$T" svc-ls --json)"
+    chk "[$sh] 같은 토큰 뒤 라벨 보고 처리" "0|전환 dupe -> beta" "$(sf "$sh" "$T" svc-429 memsvc dupe $((T - 100)))"
+    # cct rename 뒤에도 폴백이 새 이름으로 동작한다
+    setup "$sh"; sf "$sh" "$T" rename alpha delta >/dev/null
+    chk_has "[$sh] rename 뒤 지정 줄이 새 이름" '"label":"delta","reason":"rename"' "$(tail -1 "$svc/assign.jsonl")"
+    chk "[$sh] rename 뒤 새 이름 보고 처리" "0|전환 delta -> beta" "$(sf "$sh" $((T + 100)) svc-429 memsvc delta $((T + 50)))"
+    # 막힌 라벨과 같은 토큰을 쓰는 별칭은 후보에서 빠진다
+    setup "$sh"; printf 'CCT_TOKEN_BETA_DUP=tok-fb-beta-2\n' >> "$sb/tokens.env"
+    mkdir -p "$sb/tokens.env.fallback/runs"; printf 'beta\t%s\trate_limit\t%s\t\tx1\n' $((T + 1800)) "$T" > "$sb/tokens.env.fallback/blocked"
+    chk "[$sh] 막힌 토큰의 별칭은 건너뜀" "0|전환 alpha -> gamma" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)))"
+    # 막힘 파일이 일반 파일이 아니면 아무것도 바꾸지 않음
+    setup "$sh"; mkdir -p "$sb/tokens.env.fallback/runs" "$sb/tokens.env.fallback/blocked"
+    chk "[$sh] blocked 폴더면 rc=1" "1" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)) | cut -d'|' -f1)"
+    chk "[$sh] blocked 폴더면 토큰 그대로" "tok-fb-alpha-1" "$(cat "$svc/auth/token")"
+    # assign.jsonl 쓰기 불가면 아무것도 바꾸지 않는다
+    setup "$sh"; chmod 400 "$svc/assign.jsonl"
+    chk "[$sh] assign 쓰기 불가 rc=1" "1" "$(sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)) | cut -d'|' -f1)"
+    chk "[$sh] assign 쓰기 불가면 토큰 그대로" "tok-fb-alpha-1" "$(cat "$svc/auth/token")"
+    chk "[$sh] assign 쓰기 불가면 막힘 없음" "no" "$([ -s "$sb/tokens.env.fallback/blocked" ] && echo yes || echo no)"
+    chmod 600 "$svc/assign.jsonl"
+    # 사전 검사 뒤 append 만 실패하면 토큰을 되돌린다
+    setup "$sh"
+    # shellcheck disable=SC2016
+    out="$(env -i HOME="$sb/home" PATH="$sb/bin:/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$sb/tokens.env" CCT_SERVICES_DIR="$sb/svc" \
+      CCT_FALLBACK_NOW="$T" CCT_FALLBACK_PROBE_SYNC=1 FB_CURL_MODE=fail FB_CURL_LOG="$sb/curl.log" "$sh" -f -c \
+      '. "$1"; _cct_system(){ command "$@"; }; _cct_svc_log(){ return 1; }; cct svc-429 memsvc alpha '"$((T - 100))" sf "$REPO/cct.sh" 2>&1; echo "rc=$?")"
+    chk_has "[$sh] append 실패 rc=1" "rc=1" "$out"
+    chk "[$sh] append 실패면 토큰을 되돌림" "tok-fb-alpha-1" "$(cat "$svc/auth/token")"
+    # svc-use 도 같은 잠금을 거친다
+    setup "$sh"; mkdir -p "$sb/tokens.env.fallback/.lock"; printf '%s %s\n' "$$" "$T" > "$sb/tokens.env.fallback/.lock/owner"
+    chk "[$sh] 잠금 중 svc-use rc=1" "1" "$(CCT_FALLBACK_LOCK_WAIT=2 sf "$sh" "$T" svc-use memsvc beta | cut -d'|' -f1)"
+    rm -rf "$sb/tokens.env.fallback/.lock"
+    # 프로브: 가짜 curl 응답으로 막힘이 리셋 시각까지 늘어난다
+    setup "$sh"; : > "$sb/curl.log"
+    out="$(FB_CURL_MODE=rejected sf "$sh" "$T" svc-429 memsvc alpha $((T - 100)))"
+    chk "[$sh] 프로브 가짜 curl 불림" "yes" "$([ -s "$sb/curl.log" ] && echo yes || echo no)"
+    chk_has "[$sh] 프로브가 막힘을 7d 리셋까지" "alpha	1000135000	rate_limit" "$(cat "$sb/tokens.env.fallback/blocked")"
+    # argv 누출: 외부 명령 인자에 합성 토큰이 없다
+    setup "$sh"; : > "$sb/argv.log"
+    # shellcheck disable=SC2016
+    env -i HOME="$sb/home" PATH="$sb/bin:/usr/bin:/bin" CCT_STICKY=0 CCT_ENV_FILE="$sb/tokens.env" CCT_SERVICES_DIR="$sb/svc" \
+      CCT_FALLBACK_NOW="$T" CCT_FALLBACK_PROBE_SYNC=1 FB_CURL_MODE=fail FB_CURL_LOG="$sb/curl.log" ARGV_LOG="$sb/argv.log" "$sh" -f -c \
+      '. "$1"; _cct_system(){ builtin printf "%s\n" "$*" >> "$ARGV_LOG"; command "$@"; }; cct svc-429 memsvc alpha '"$((T - 100))" sf "$REPO/cct.sh" >/dev/null 2>&1
+    chk "[$sh] argv 검사: 외부 명령이 불림" "yes" "$([ -s "$sb/argv.log" ] && echo yes || echo no)"
+    chk_has "[$sh] argv 검사: 프로브 curl 도 기록됨" "curl " "$(cat "$sb/argv.log")"
+    chk_not_has "[$sh] argv 검사: 토큰 없음" "tok-fb-" "$(cat "$sb/argv.log")"
+  done
+  unset -f sf setup
   rm -rf "$sb"
 }
 
@@ -4296,12 +4425,13 @@ case "${1:-all}" in
   label)  test_label_env ;;
   label_of) test_label_of ;;
   svc)    test_svc ;;
+  svcfb)  test_svcfb ;;
   hook)   test_session_hook ;;
   install-hook) test_install_hook ;;
   fallback) test_fallback ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_session_hook; test_install_hook; test_fallback ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback ;;
+  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
 esac
 
 echo

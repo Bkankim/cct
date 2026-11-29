@@ -47,6 +47,12 @@ if(process.argv[4] === 'fallback'){
   }));
   process.exit(0);
 }
+// 서비스 버튼 모드: state = {svc: [...], accs: [...]}  ->  {write, read} HTML
+if(process.argv[4] === 'services'){
+  process.stdout.write(JSON.stringify({ write: T.servicesHtml(state.svc, state.accs, true),
+                                        read: T.servicesHtml(state.svc, state.accs, false) }));
+  process.exit(0);
+}
 // 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다
 if(process.argv[4] === 'syncwrite'){
   const mk = (busy) => ({ disabled: true, getAttribute: (k) => (k === 'aria-busy' && busy) ? 'true' : null,

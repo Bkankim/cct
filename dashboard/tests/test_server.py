@@ -2019,7 +2019,7 @@ def test_service_dirs_skip_symlinks(tmp_path):
 def test_services_list_fake(client):
     code, body = client.get("/api/services")
     assert code == 200
-    assert body["services"] == [{"name": "memsvc", "label": "main", "state": "ok"}]
+    assert body["services"] == [{"name": "memsvc", "label": "main", "state": "ok", "fallback": False}]
 
 
 def test_svc_use_requires_write_header(client, app):
@@ -2031,7 +2031,7 @@ def test_svc_use_requires_write_header(client, app):
 def test_svc_use_fake_updates_state(client, app):
     code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "alt2"}, WRITE)
     assert code == 200 and body["ok"] is True
-    assert body["services"] == [{"name": "memsvc", "label": "alt2", "state": "ok"}]
+    assert body["services"] == [{"name": "memsvc", "label": "alt2", "state": "ok", "fallback": False}]
     assert app.fake_cct.calls[-2]["args"] == ["svc-use", "memsvc", "alt2"]
     code, body = client.get("/api/services")
     assert body["services"][0]["label"] == "alt2"
@@ -2039,7 +2039,7 @@ def test_svc_use_fake_updates_state(client, app):
 
 def test_svc_use_clear_and_bad_input(client):
     code, body = client.post("/api/svc-use", {"service": "memsvc", "clear": True}, WRITE)
-    assert code == 200 and body["services"] == [{"name": "memsvc", "label": None, "state": "unset"}]
+    assert code == 200 and body["services"] == [{"name": "memsvc", "label": None, "state": "unset", "fallback": False}]
     code, body = client.post("/api/svc-use", {"service": "Bad!", "label": "main"}, WRITE)
     assert code == 400
     code, body = client.post("/api/svc-use", {"service": "memsvc", "label": "No-Good"}, WRITE)
@@ -2061,3 +2061,35 @@ def test_cct_passes_expanded_services_dir(tmp_path):
     cct = srv.Cct("/x/cct.sh", home=tmp_path, services_dir="~/svc-root")
     assert cct.base_env()["CCT_SERVICES_DIR"] == str(Path("~/svc-root").expanduser())
     assert "CCT_SERVICES_DIR" not in srv.Cct("/x/cct.sh", home=tmp_path).base_env()
+
+
+def test_svc_fallback_requires_write_header(client, app):
+    code, body = client.post("/api/svc-fallback", {"service": "memsvc", "on": True})
+    assert code == 403 and body["error"]["code"] == "write_disabled"
+    assert not any(c["args"][:1] == ["svc-fallback"] for c in app.fake_cct.calls)
+
+
+def test_svc_fallback_fake_toggles(client, app):
+    code, body = client.post("/api/svc-fallback", {"service": "memsvc", "on": True}, WRITE)
+    assert code == 200 and body["services"][0]["fallback"] is True
+    assert ["svc-fallback", "memsvc", "on"] in [c["args"] for c in app.fake_cct.calls]
+    code, body = client.get("/api/services")
+    assert body["services"][0]["fallback"] is True
+    code, body = client.post("/api/svc-fallback", {"service": "memsvc", "on": False}, WRITE)
+    assert code == 200 and body["services"][0]["fallback"] is False
+    assert client.post("/api/svc-fallback", {"service": "memsvc", "on": "yes"}, WRITE)[0] == 400
+    assert client.post("/api/svc-fallback", {"service": "Bad!", "on": True}, WRITE)[0] == 400
+    assert client.post("/api/svc-fallback", {"service": "nosuch", "on": True}, WRITE)[0] == 409
+
+
+def test_svc_ls_keeps_only_boolean_fallback():
+    class R:
+        rc, out, err, ms, cmd = 0, "", "", 0, "cct svc-ls --json"
+    cct = srv.Cct("/x/cct.sh")
+    r = R()
+    r.out = ('{"name":"a","label":"main","state":"ok","fallback":true}\n'
+             '{"name":"b","label":null,"state":"unset","fallback":"yes"}\n'
+             '{"name":"c","label":null,"state":"unset"}\n')
+    cct.run = lambda *a, **k: r
+    rows, _ = cct.svc_ls()
+    assert [x["fallback"] for x in rows] == [True, False, False]

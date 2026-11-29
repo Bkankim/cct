@@ -222,3 +222,28 @@ def test_external_estimate_spreads_over_buckets(tmp_path):
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == {"0": 5000, str(b): 5000}
+
+
+def render_services(tmp_path: Path, svc: list[dict]) -> dict[str, str]:
+    p = tmp_path / "svc.json"
+    p.write_text(json.dumps({"svc": svc, "accs": [{"label": "alpha"}, {"label": "beta"}]}), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "services"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_service_menu_fallback_toggle(tmp_path):
+    on = render_services(tmp_path, [{"name": "memsvc", "label": "alpha", "state": "ok", "fallback": True}])
+    off = render_services(tmp_path, [{"name": "memsvc", "label": "alpha", "state": "ok", "fallback": False}])
+    assert "memsvc · alpha ↻</summary>" in on["write"]
+    assert "memsvc · alpha</summary>" in off["write"]
+    import re
+    tog = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["write"]).group(0)
+    assert 'data-svc="memsvc"' in tog and 'data-on="0"' in tog and 'aria-checked="true"' in tog
+    assert "data-needs-write" in tog and "disabled" not in tog
+    tog_off = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', off["write"]).group(0)
+    assert 'data-on="1"' in tog_off and 'aria-checked="false"' in tog_off
+    tog_read = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["read"]).group(0)
+    assert "disabled" in tog_read
+    assert "429 때 폴백 순서 따르기" in on["write"]
