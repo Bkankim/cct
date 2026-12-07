@@ -10,7 +10,8 @@
   (epoch, version, label), and remote proxies receive the label and tokens over a long-poll and
   keep them in memory only. On a 429 the proxy retries the same request on the next account in the
   fallback order before sending anything, and the master records the block (shared with cct
-  fallback, one probe) and moves every machine to the next account.
+  fallback, one probe) and moves every machine to the next account. Only a 429 whose unified
+  rate-limit status is `rejected` counts; a 429 without quota headers is passed back unchanged.
 - **`cct proxy` commands.** `state [--json]`, `use <label>`, `pair <machine> --master <URL> --out
   <file>`, `unpair`, `devices [--json]`, `install`, `uninstall`. `proxy` is now a reserved word
   (launch an existing `proxy` label with `cct run proxy`; the dashboard can no longer activate,

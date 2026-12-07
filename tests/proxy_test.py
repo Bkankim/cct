@@ -58,6 +58,7 @@ class Upstream:
     def __init__(self):
         self.requests: list[dict] = []
         self.limited: set[str] = set()
+        self.bare429: set[str] = set()                   # 쿼타 헤더 없는 429(OAuth 클라이언트 신원 거부 등)
         self.gate = threading.Event()
         self.lock = threading.Lock()
         up = self
@@ -86,6 +87,14 @@ class Upstream:
                 common = [("anthropic-ratelimit-unified-7d-utilization", util),
                           ("anthropic-ratelimit-unified-7d-status", "allowed"),
                           ("request-id", "req_" + str(len(up.requests)))]
+                if tok in up.bare429:
+                    data = b'{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}'
+                    self.send_response(429)
+                    self.send_header("x-should-retry", "true")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if tok in up.limited:
                     data = b'{"type":"error","error":{"type":"rate_limit_error"}}'
                     self.send_response(429)
@@ -433,6 +442,18 @@ def test_429_retry_and_report(env, up):
     assert blocked.startswith("a\t")
     log = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))
     assert log[-1]["label"] == "b" and log[-1]["retry_from"] == "a"
+
+
+def test_429_without_quota_headers_is_not_account_limit(env, up):
+    m = env.master(up)
+    up.bare429.add(TOK["a"])
+    r, data = call(m["port"])
+    assert r.status == 429 and b"rate_limit_error" in data   # 그대로 돌려준다
+    assert up.tokens_seen()[-1:] == [TOK["a"]] and len(up.requests) == 1   # 다른 계정으로 다시 보내지 않는다
+    time.sleep(1.0)
+    assert health(m["port"])["master_label"] == "a"          # 전역 계정 그대로
+    assert not (env.wallet.parent / "tokens.env.fallback" / "blocked").exists() or \
+        (env.wallet.parent / "tokens.env.fallback" / "blocked").read_text() == ""
 
 
 def test_429_all_limited_returns_last(env, up):

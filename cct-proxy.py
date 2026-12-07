@@ -639,6 +639,18 @@ def ratelimit_fields(headers: http.client.HTTPMessage) -> dict:
     return out
 
 
+def quota_rejected(headers: http.client.HTTPMessage) -> bool:
+    """계정 쿼타 소진 429 인가. unified 상태가 rejected 인 창이 있을 때만 그렇다.
+
+    쿼타 헤더가 없는 429(예: Claude Code 신원 없는 OAuth 요청을 upstream 이 rate_limit_error 로 거부)는
+    계정 문제가 아니다 - 막고 넘기면 요청 하나가 모든 계정을 차례로 막고 전역 계정을 옮긴다(2026-12-07 실측)."""
+    for k, v in headers.items():
+        k = k.lower()
+        if k.startswith("anthropic-ratelimit-unified") and k.endswith("status") and v.strip() == "rejected":
+            return True
+    return False
+
+
 def block_until(headers: http.client.HTTPMessage) -> int:
     """429 응답 헤더로 막힘 해제 시각: 거부(rejected) 창 reset 중 늦은 값 → 통합 reset → retry-after → 지금+30분."""
     t = now()
@@ -968,7 +980,7 @@ def make_handler(px: Proxy):
                     conn.close()
                     eprint("upstream 연결 실패:", type(e).__name__)
                     return self._err(502, "api_error", "upstream 연결 실패")
-                if resp.status == 429 and mode == "swap" and tok:
+                if resp.status == 429 and mode == "swap" and tok and quota_rejected(resp.headers):
                     raw429 = resp.read()
                     conn.close()
                     until = block_until(resp.headers)
