@@ -1270,6 +1270,58 @@ class PeerNames:
         return "SSH " + ip if ip else "SSH"
 
 
+class DeviceNames:
+    """기기 이름 -> 짧은 별칭. 지갑 옆 로컬 JSON(기본 ~/.claude/cct-device-names.json, {"원래 이름": "별칭"}).
+
+    실제 호스트명이 들어가므로 리포에는 예시(dashboard/device-names.example.json)만 둔다. 파일이 바뀌면
+    다시 읽고, 없거나 깨졌거나 표에 없는 이름은 그대로 돌려준다(대소문자 무시)."""
+
+    MAX = 32
+
+    def __init__(self, path: str | Path | None = None, fixed: dict[str, str] | None = None):
+        self.path = Path(path).expanduser() if path else None
+        self._table: dict[str, str] = self._clean(fixed) if fixed is not None else {}
+        self._sig: tuple | None = None if fixed is None else ("fixed",)
+        self._lock = threading.Lock()
+
+    @classmethod
+    def _clean(cls, raw: Any) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if not isinstance(raw, dict):
+            return out
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str):
+                k, v = k.strip().lower(), " ".join(v.split())
+                if k and v and len(k) <= 128 and len(v) <= cls.MAX:
+                    out[k] = v
+        return out
+
+    def _refresh(self) -> None:
+        if self.path is None or self._sig == ("fixed",):
+            return
+        try:
+            st = self.path.stat()
+            sig: tuple | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig == self._sig:
+            return
+        table: dict[str, str] = {}
+        if sig is not None:
+            try:
+                table = self._clean(json.loads(self.path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                table = {}
+        self._table, self._sig = table, sig
+
+    def get(self, name: str) -> str:
+        if not name:
+            return name
+        with self._lock:
+            self._refresh()
+            return self._table.get(name.strip().lower(), name)
+
+
 def label_at(marks: list[tuple[int, str]], at: int | None) -> str | None:
     """세션 기록 marks 기준으로 시각 at 의 메시지가 어느 라벨인지."""
     label = None
@@ -2496,8 +2548,10 @@ class App:
                  providers=None, sessions_file: str | Path | None = None,
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
                  tokens_enabled: bool = True, services_dir: str | Path | None = None,
-                 proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None):
+                 proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
+                 device_names: DeviceNames | None = None):
         self.cct = cct
+        self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
         self.proxy_log = Path(proxy_log).expanduser() if proxy_log else None
         self.proxy_config_path = Path(proxy_config_path).expanduser() if proxy_config_path else None
@@ -3097,7 +3151,16 @@ class App:
         data, r = self.cct.proxy_state()
         if r.rc != 0 or data is None:
             return self._cct_err(r)
-        return 200, data
+        return 200, self._with_device_names(data)
+
+    def _with_device_names(self, data: dict) -> dict:
+        """프록시 상태에 기기 별칭(names: {원래 이름: 별칭})을 붙인다. 표에 있는 기기만."""
+        st = data.get("status") if isinstance(data.get("status"), dict) else {}
+        devs = set((st.get("peers") or {}).keys())
+        if isinstance(st.get("device"), str):
+            devs.add(st["device"])
+        data["names"] = {d: self.device_names.get(d) for d in devs if self.device_names.get(d) != d}
+        return data
 
     def api_proxy_use(self, body: dict) -> tuple[int, dict]:
         label, err = self._require_label(body, existing=True)
@@ -3109,7 +3172,7 @@ class App:
         if r.rc != 0:
             return self._cct_err(r)
         data, _ = self.cct.proxy_state()
-        return 200, {"ok": True, "message": r.message, "proxy": data}
+        return 200, {"ok": True, "message": r.message, "proxy": self._with_device_names(data) if data else data}
 
     def api_services(self) -> tuple[int, dict]:
         rows, r = self.cct.svc_ls()
@@ -3321,7 +3384,7 @@ class App:
                 continue
             dev = device or "?"
             m = {"at": at, "session": "proxy:" + dev, "project": "-", "pre_tracking": False,
-                 "origin": dev + PROXY_SUFFIX, "model": model or "?", "input": tokens["input"],
+                 "origin": self.device_names.get(dev) + PROXY_SUFFIX, "model": model or "?", "input": tokens["input"],
                  "output": tokens["output"], "cache_create": tokens["cache_5m"],
                  "cache_read": tokens["cache_read"], "cost": cost}
             win_msgs.append(m)
@@ -3448,14 +3511,14 @@ class App:
         """출처 값 -> 화면 이름. 서비스(svc:<이름>)는 기기 이름과 섞이지 않게 접미어를 붙인다."""
         if origin and SVC_ORIGIN_RE.match(origin):
             return origin[4:] + SERVICE_SUFFIX
-        return self.peers.name(origin)
+        return self.device_names.get(self.peers.name(origin))
 
     def ledger_source(self, ev: dict) -> str:
         """장부 한 줄 -> 화면에 보일 출처 이름. 맥의 Aside, 원격 기기, 그 밖의 맥 프로그램을 가른다."""
         if "aside" in ev["caller"].lower():
             return "Aside (맥)"
         if ev["from"].startswith("ssh"):
-            return self.peers.name(ev["from"]) + " · 원격"
+            return self.device_names.get(self.peers.name(ev["from"])) + " · 원격"
         return "맥 · " + (ev["caller"] or "기타")
 
     def ledger_for(self, label: str) -> list[tuple[int, str]]:
@@ -3892,6 +3955,7 @@ def make_server(bind: str, port: int, app: App) -> DashServer:
 # ---------------------------------------------------------------- 진입점
 
 FAKE_PEERS = {"100.64.0.2": "laptop", "100.64.0.3": "desktop"}   # 픽스처 기기 이름(중립)
+FAKE_DEVICE_NAMES = {"desktop": "desk-pc", "pc-one": "pc-1"}    # 픽스처 별칭(중립)
 FAKE_TASKS = [("cct", "main", "Add card reorder to dashboard"),
               ("blog", "draft/nov", "Polish November retrospective"),
               ("api-server", "fix/login", "Fix session timeout on login"),
@@ -4066,6 +4130,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="외부 서비스 기록 폴더 (기본 ~/.claude/cct-services, README '대시보드')")
     p.add_argument("--proxy-config", default="~/.claude/cct-proxy.json",
                    help="로컬 프록시 설정 (기본 ~/.claude/cct-proxy.json, 요청 로그 경로·지갑을 여기서 읽음)")
+    p.add_argument("--device-names", default="~/.claude/cct-device-names.json",
+                   help="기기 이름 별칭 표 (기본 ~/.claude/cct-device-names.json, 예시 dashboard/device-names.example.json)")
     p.add_argument("--no-tokens", action="store_true",
                    help="JSONL 토큰 스캔 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
@@ -4151,6 +4217,7 @@ def main(argv: list[str] | None = None) -> int:
         proxy_log=None if args.fake else (proxy_config(args.proxy_config).get("log")
                                           or "~/.claude/cct-proxy-log.jsonl"),
         proxy_config_path=None if args.fake else args.proxy_config,
+        device_names=DeviceNames(fixed=FAKE_DEVICE_NAMES) if args.fake else DeviceNames(args.device_names),
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,

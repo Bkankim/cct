@@ -1492,7 +1492,9 @@ function proxyHtml(px, accs, write, now){
   var dis = write ? '' : ' disabled';
   var down = false;
   var peers = (px.status && px.status.peers) || {};
-  var names = Object.keys(peers).sort();
+  var alias = px.names || {};                    // 서버가 붙인 기기 별칭(로컬 표에 있는 기기만)
+  var shown = function(n){ return alias[n] || n; };
+  var names = Object.keys(peers).sort(function(a, b){ return shown(a).localeCompare(shown(b)); });
   var dots = names.map(function(n){
     var st = proxyPeerState(peers[n], px, now);
     return '<span class="pxdot '+st+'" aria-hidden="true"></span>';
@@ -1504,7 +1506,7 @@ function proxyHtml(px, accs, write, now){
   }).join('');
   var dev = names.map(function(n){
     var st = proxyPeerState(peers[n], px, now);
-    return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(n)+' · '+PX_STATE_TEXT[st]+'</p>';
+    return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(shown(n))+' · '+PX_STATE_TEXT[st]+'</p>';
   }).join('');
   return '<details class="menu svc"><summary class="btn'+(down ? ' warn' : '')+'" role="button" title="'
     + esc('전 기기 전역 계정 - cct proxy use (프로브 0회) · v'+px.version+(px.reason ? ' · '+px.reason : ''))+'">'

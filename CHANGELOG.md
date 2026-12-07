@@ -2,6 +2,10 @@
 
 ## Unreleased - local proxy
 
+- **Short device names in the dashboard.** An optional local table, `~/.claude/cct-device-names.json`
+  (`{"original name": "alias"}`, `--device-names`; example in `dashboard/device-names.example.json`),
+  shortens machine names in the "where" legend and the proxy menu. Names not in the table are shown as
+  before, and suffixes such as ` · 프록시` stay.
 - **Local proxy with a Mac master (optional).** New `cct-proxy.py` (standard library only,
   `uv run --script`), installed next to `cct.sh` by `install.sh` but off until
   `cct proxy install`. Each machine runs a proxy on `127.0.0.1:8781`; it swaps only the incoming

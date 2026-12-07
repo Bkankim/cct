@@ -2172,6 +2172,38 @@ def test_proxy_unmatched_lines_count_as_device_share(client, app, tmp_path, pric
     assert body["summary"]["input"] == 1005
 
 
+def test_device_names_table(tmp_path):
+    f = tmp_path / "names.json"
+    dn = srv.DeviceNames(f)
+    assert dn.get("Host-A") == "Host-A"                          # 파일 없으면 그대로
+    f.write_text(json.dumps({"Host-A": "a-pc", "host-b": " b  pc ", "bad": 3, "long": "x" * 40}))
+    assert dn.get("host-a") == "a-pc" and dn.get("HOST-A") == "a-pc"   # 대소문자 무시
+    assert dn.get("host-b") == "b pc"                            # 공백 정리
+    assert dn.get("bad") == "bad" and dn.get("long") == "long"   # 잘못된 값·너무 긴 별칭은 무시
+    f.write_text("{broken")
+    os.utime(f, (1, 1))
+    assert dn.get("host-a") == "host-a"                          # 깨지면 표 없음과 같다
+
+
+def test_device_names_apply_to_origins_and_proxy(client, app, tmp_path, pricing):
+    f = tmp_path / "names.json"
+    f.write_text(json.dumps({"pc-one": "one-pc", "laptop": "lap"}))
+    app.device_names = srv.DeviceNames(f)
+    assert app.origin_name("local") == srv.ORIGIN_LOCAL
+    app.peers = srv.PeerNames({"100.64.0.2": "laptop", "100.64.0.3": "desktop"})
+    assert app.origin_name("ssh:100.64.0.2") == "lap"            # 테일넷 이름에 별칭
+    assert app.origin_name("ssh:100.64.0.3") == "desktop"        # 표에 없으면 지금 규칙
+    assert app.origin_name("svc:hindsight").endswith(srv.SERVICE_SUFFIX)
+    log = tmp_path / "proxy.jsonl"
+    write_proxy_log(log, [{"ts": srv.now_i() - 60, "label": "main", "device": "pc-one", "status": 200,
+                           "in": 10, "out": 1}])
+    srv.proxy_ingest(app.db, log)
+    code, body = client.get("/api/account?label=main&days=7")
+    assert "one-pc" + srv.PROXY_SUFFIX in {o["origin"] for o in body["origins"]}   # 꼬리표 유지
+    code, body = client.get("/api/proxy")
+    assert body["names"] == {"pc-one": "one-pc"}                 # 표에 있는 기기만
+
+
 def test_proxy_first_ingest_reads_rotated_file(app, tmp_path):
     log = tmp_path / "proxy.jsonl"
     t = srv.now_i()

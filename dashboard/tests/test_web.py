@@ -271,5 +271,7 @@ def test_proxy_button(tmp_path):
     assert 'data-act="proxy-use" data-l="beta" data-needs-write>' in w
     assert 'data-l="alpha" disabled aria-current="true"' in w                    # 지금 계정은 못 누름
     assert 'data-l="beta" data-needs-write disabled' in out["read"]             # 편집 모드 밖
+    named = render_proxy(tmp_path, dict(px, names={"pc-a": "desk"}))["write"]
+    assert "desk · 적용됨" in named and "pc-a · " not in named and "pc-b · 대기" in named   # 별칭 표에 있는 기기만 바꿈
     assert render_proxy(tmp_path, {"installed": False})["write"] == ""          # 미설치면 숨김
     assert render_proxy(tmp_path, dict(px, proxy="down"))["write"] == ""     # 응답 없음이면 숨김(스펙 3절)
