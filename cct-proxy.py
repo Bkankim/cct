@@ -1290,6 +1290,13 @@ def install_task(args: argparse.Namespace) -> int:
     return rc
 
 
+def supervise_kill_cmd() -> list[str]:
+    script = os.path.basename(os.path.abspath(__file__))
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + script + "*supervise*' } | "
+          "ForEach-Object { & taskkill.exe /F /T /PID $_.ProcessId | Out-Null }")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+
+
 def task_settings_cmd() -> list[str]:
     ps = ("$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries "
           "-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; "
@@ -1303,6 +1310,8 @@ def uninstall_task(args: argparse.Namespace) -> int:
         return 2
     subprocess.call(["schtasks", "/End", "/TN", "cct-proxy"])
     rc = subprocess.call(["schtasks", "/Delete", "/F", "/TN", "cct-proxy"])
+    # /End 는 작업의 첫 프로세스(uvw)만 끝낸다 - python supervise 가 남아 serve 를 다시 띄운다(실측). 트리째 끝낸다.
+    subprocess.call(supervise_kill_cmd())
     # supervise 를 끝내도 serve 자식이 남을 수 있다 - healthz 의 pid 로 찾아 끝낸다.
     try:
         cfg = load_config(expand(args.config) if args.config else default_config_path())

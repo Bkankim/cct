@@ -773,3 +773,8 @@ def test_task_settings_lift_time_limit_and_battery():
     assert cmd[0] == "powershell" and "Set-ScheduledTask -TaskName cct-proxy" in ps
     assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in ps                 # 기본 72시간 제한 해제
     assert "-AllowStartIfOnBatteries" in ps and "-DontStopIfGoingOnBatteries" in ps
+
+
+def test_uninstall_kills_supervise_tree():
+    ps = cp.supervise_kill_cmd()[-1]
+    assert "*cct-proxy.py*supervise*" in ps and "taskkill.exe /F /T" in ps   # serve 를 다시 띄우는 supervise 까지
