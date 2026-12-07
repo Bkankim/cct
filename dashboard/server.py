@@ -1177,7 +1177,7 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
             return 0, start
         return db.proxy_add(rows), pos
 
-    if ino and ino != st.st_ino:
+    if ino != st.st_ino:                    # 첫 적재(ino 0)도 .1 을 먼저 읽는다(대시보드보다 먼저 회전한 경우)
         old = Path(str(p) + ".1")
         try:
             ost = old.stat()
@@ -2636,6 +2636,16 @@ class App:
         last = self.db.proxy_last_at()
         return bool(last and now_i() - last <= LIVE_STALE_SEC)
 
+    def _live_or_blank(self, label_guess: str | None) -> dict:
+        """statusline 캐시. 프록시가 활성이면 어느 계정의 응답인지 알 수 없어 카드에 쓰지 않는다(빈 객체)."""
+        if self._proxy_active():
+            live = read_live(Path("/nonexistent/cct-live"), fake=False)
+            live["proxy"] = True
+            return live
+        live = read_live(self.live_file, fake=self.fake)
+        live["label_guess"] = label_guess
+        return live
+
     def _proxy_tick(self) -> None:
         """프록시 요청 로그를 DB 에 적재하고, 라벨별 마지막 응답 사용률을 그 라벨에 반영한다(실호출 없음)."""
         if self.proxy_log is None:
@@ -2712,8 +2722,7 @@ class App:
                 "check": rec.get("check"),
                 "plan": self.plan_of(e["label"]),
             })
-        live = read_live(self.live_file, fake=self.fake)
-        live["label_guess"] = active
+        live = self._live_or_blank(active)
         auto = self.state.auto_min()
         return {
             "server": {
@@ -2860,10 +2869,8 @@ class App:
 
     def api_live(self) -> tuple[int, dict]:
         status = self.snapshot()[0]
-        live = read_live(self.live_file, fake=self.fake)
         active = status.get("active")
-        live["label_guess"] = None if active in (None, "", "none", "invalid") else active
-        return 200, live
+        return 200, self._live_or_blank(None if active in (None, "", "none", "invalid") else active)
 
     def api_refresh(self, body: dict) -> tuple[int, dict]:
         entries = self.snapshot()[2]

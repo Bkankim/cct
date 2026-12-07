@@ -274,6 +274,12 @@ class State:
             lab = self.current_label_locked()
             return lab, self.tokens.get(lab)
 
+    def current_v(self) -> tuple[str, str | None, int]:
+        """current() 와 같되, 고른 시점의 version 도 함께(늦은 429 보고를 마스터가 거르게)."""
+        with self.lock:
+            lab = self.current_label_locked()
+            return lab, self.tokens.get(lab), self.version
+
     def ok(self) -> bool:
         _, tok = self.current()
         return bool(tok)
@@ -495,6 +501,8 @@ class Remote:
         self.device = cfg["device"]
         self.key = cfg.get("device_key") or ""
         self.logbuf: collections.deque = collections.deque(maxlen=2000)
+        self.log_lock = threading.Lock()
+        self.log_dropped = 0                 # 버퍼가 차서 왼쪽에서 밀려난 줄 수(전송 중인 batch 를 깎는다)
         self.reports: collections.deque = collections.deque(maxlen=200)
         self.wake = threading.Event()
 
@@ -557,6 +565,13 @@ class Remote:
             if not payload.get("unchanged"):
                 if self.state.apply(payload):
                     eprint(f"상태 v{self.state.version} label={self.state.label} ({self.state.reason})")
+                elif not (str(payload.get("epoch")) == self.state.epoch and isinstance(payload.get("version"), int)
+                          and self.state.version >= 0 and payload["version"] <= self.state.version):
+                    # 적용할 수 없는 스냅샷(형식 오류 등) - 바로 다시 묻지 않고 쉰다(마스터 폭주 방지).
+                    # 이미 가진 version 의 재접속 응답은 정상이다 - 그대로 롱폴로 돌아가 적용 확인을 보낸다.
+                    first = True
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
 
     def ship_loop(self) -> None:
         while True:
@@ -574,16 +589,21 @@ class Remote:
                 if st != 200:
                     eprint("막힘 보고 거부:", st)
             while self.logbuf:
-                batch = [self.logbuf[i] for i in range(min(200, len(self.logbuf)))]
+                with self.log_lock:
+                    batch = [self.logbuf[i] for i in range(min(200, len(self.logbuf)))]
+                    dropped0 = self.log_dropped
                 try:
                     st, _ = self._req("POST", "/_cct/master/log", {"batch": self._batch_id(batch), "lines": batch})
                 except (OSError, http.client.HTTPException):
                     break
                 if st != 200:
                     break                    # 200 을 받기 전에는 버퍼에서 지우지 않는다(다음 주기에 다시)
-                for _ in batch:
-                    if self.logbuf:
-                        self.logbuf.popleft()
+                with self.log_lock:
+                    # 전송 중 넘침으로 이미 밀려난 batch 줄만큼 덜 지운다(뒤에 들어온 안 보낸 줄을 지키기 위해).
+                    n = max(0, len(batch) - (self.log_dropped - dropped0))
+                    for _ in range(n):
+                        if self.logbuf:
+                            self.logbuf.popleft()
 
     def report_429(self, label: str, at: int, fp: str, v: int) -> None:
         self.reports.append({"label": label, "status": 429, "at": at, "fp": fp, "v": v})
@@ -594,7 +614,10 @@ class Remote:
         return hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()[:24]
 
     def ship_log(self, line: dict) -> None:
-        self.logbuf.append(line)
+        with self.log_lock:
+            if len(self.logbuf) == self.logbuf.maxlen:
+                self.log_dropped += 1
+            self.logbuf.append(line)
 
 
 # ── 응답 분석(usage·사용률) ───────────────────────────────────────────
@@ -927,12 +950,12 @@ def make_handler(px: Proxy):
             tried: set[str] = set()
             retry_from = ""
             if mode == "swap":
-                label, tok = px.state.current()
+                label, tok, pick_v = px.state.current_v()
                 if not tok:
                     return self._err(503, "api_error", "쓸 계정 토큰이 없음(마스터 상태를 아직 못 받음)")
             else:
                 label = px.state.label_of_token(cred) or ""
-                tok = None
+                tok, pick_v = None, -1
             while True:
                 conn = px.connect()
                 try:
@@ -951,7 +974,7 @@ def make_handler(px: Proxy):
                     until = block_until(resp.headers)
                     fp = fp12(tok)
                     px.state.mark_blocked(label, fp, until)
-                    px.report_429(label, fp, px.state.version)
+                    px.report_429(label, fp, pick_v)
                     tried.add(label)
                     eprint(f"429 label={label} until={until}")
                     nxt = px.state.pick_next(label, tried)
@@ -962,6 +985,7 @@ def make_handler(px: Proxy):
                             px.state.set_override(nxt)
                             retry_from = retry_from or label
                             label, tok = nxt, ntok
+                            pick_v = px.state.version
                             continue
                     # 쓸 계정이 없다 - 마지막 429 를 그대로 돌려준다.
                     self._relay_buffered(resp, raw429)
@@ -1093,6 +1117,14 @@ def make_master_handler(master: Master, state: State, log: RequestLog):
                 wait = max(0, min(POLL_WAIT, int((q.get("wait") or ["0"])[0])))
             except ValueError:
                 return self._json(400, {"error": "bad query"})
+            with state.lock:
+                ready = bool(state.epoch) and state.version >= 0
+            if not ready:
+                # 마스터가 아직 유효한 상태를 못 읽었다 - 적용할 수 없는 스냅샷을 주지 않는다(원격은 백오프).
+                return self._json(503, {"error": "master state not ready"})
+            if after >= 0:
+                # 이 요청의 after 는 기기가 이미 적용한 version 이다 - 긴 대기 전에 적용 확인을 남긴다.
+                master.seen_peer(dev, self.client_address[0], epoch, after)
             if wait:
                 state.wait_change(epoch, after, wait)
             with state.lock:
@@ -1221,7 +1253,7 @@ def task_cmd(args: argparse.Namespace) -> list[str]:
     script = os.path.abspath(__file__)
     tr = f'"{uvw}" run --script "{script}" supervise'
     if args.config:
-        tr += f' --config "{args.config}"'
+        tr += f' --config "{os.path.abspath(os.path.expanduser(args.config))}"'
     return ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", "cct-proxy", "/TR", tr]
 
 

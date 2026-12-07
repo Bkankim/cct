@@ -4523,6 +4523,12 @@ test_proxy(){
   chk "중복 보고: 전역 아님 → 그대로" "delta" "$(px_field "$sb" 3)"
   chk "중복 보고: 막힘 줄 수 그대로" "$n" "$(wc -l < "$d/blocked" | tr -d ' ')"
   rm -f "$d/blocked"
+  # 429 전환으로 온 라벨(delta)은 옛 version 보고도 받는다(한 요청 안 A→B 재시도의 B 429)
+  fpd="$(pxc '_cct_fb_fp delta')"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 delta "$(date +%s)" "$fpd" "$(( $(px_field "$sb" 4) - 1 ))"
+  chk "429 전환 라벨의 옛 version 보고 → 막힘" "delta" "$(awk -F '\t' 'NR==1{print $1}' "$d/blocked" 2>/dev/null)"
+  rm -f "$d/blocked"
+  pxc 'cct proxy use delta' >/dev/null
 
   echo "-- 6: 런처 - 비상구와 프록시 분기"
   printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
@@ -4553,6 +4559,8 @@ test_proxy(){
     chk_has "[$sh] 살아 있으면 export" "A=http://127.0.0.1:18781" "$out"
     chk_has "[$sh] 죽으면 unset" "B=unset" "$out"
     chk_has "[$sh] cct off 는 사용자 URL 보존" "C=http://mine" "$out"
+    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; export ANTHROPIC_BASE_URL=http://mine; _cct_px_healthz(){ return 0; }; cct use alpha >/dev/null; echo \"D=\$ANTHROPIC_BASE_URL M=\${CCT_PROXY_URL-unset}\"" 2>&1)"
+    chk_has "[$sh] 사용자 URL 이 있으면 덮지 않음" "D=http://mine M=unset" "$out"
   done
   CCT_PROXY_CONFIG="$sb/none.json"
   out="$(px_env "$sb" env CCT_PROXY_CONFIG="$sb/none.json" bash --norc -c ". '$REPO/cct.sh'; _cct_px_ready && echo READY || echo NOTREADY")"
@@ -4620,6 +4628,15 @@ PY
     Linux)  chk_has "unit ExecStart" "ExecStart=/usr/bin/true run --script $sb/.claude/cct-proxy.py serve" "$(cat "$sb/su/cct-proxy.service")"
             chk_has "systemctl enable" "enable --now" "$(cat "$sb/svc.log")" ;;
   esac
+  # 설정이 이미 있으면 wallet 만 이번 셸의 지갑으로 맞춘다(다른 키는 그대로)
+  sed -i.orig 's#"wallet": "[^"]*"#"wallet": "/elsewhere/tokens.env"#' "$sb/px.json"; rm -f "$sb/px.json.orig"
+  out="$(px_env "$sb" env CCT_PROXY_UV=/usr/bin/true CCT_PROXY_LAUNCHCTL="$sb/bin/fakesvc" CCT_PROXY_SYSTEMCTL="$sb/bin/fakesvc" \
+    CCT_PROXY_PLIST="$sb/la/com.cct.proxy.plist" CCT_PROXY_UNIT="$sb/su/cct-proxy.service" \
+    bash --norc -c ". '$REPO/cct.sh'; cct proxy install" 2>&1)"; rc=$?
+  chk "재설치 rc=0" "0" "$rc"
+  chk_has "기존 설정 wallet 을 이번 지갑으로" "\"wallet\": \"$sb/tokens.env\"" "$(cat "$sb/px.json")"
+  chk_has "기존 설정의 다른 키 유지" '"master": "local"' "$(cat "$sb/px.json")"
+  chk "갱신 뒤 설정 mode 600" "600" "$(wallet_mode "$sb/px.json")"
   out="$(px_env "$sb" env CCT_PROXY_UV=relative bash --norc -c ". '$REPO/cct.sh'; cct proxy install" 2>&1)"; rc=$?
   chk "uv 절대 경로가 아니면 rc=1" "1" "$rc"
   out="$(px_env "$sb" env CCT_PROXY_LAUNCHCTL="$sb/bin/fakesvc" CCT_PROXY_SYSTEMCTL="$sb/bin/fakesvc" \

@@ -648,3 +648,81 @@ def test_remote_log_kept_until_master_accepts(env, up):
     assert len(r.logbuf) == 1                            # 503 이면 버퍼에 남는다
     r.wake.set()
     wait_until(lambda: len(r.logbuf) == 0, timeout=8)    # 다음 주기에 200 → 비움
+
+
+def test_master_acks_before_long_wait(env, up):
+    m = env.master(up)
+    out = env.tmp / "p.json"
+    env.cct("proxy", "pair", "pc7", "--master", "http://x:1", "--out", str(out))
+    key = json.loads(out.read_text())["device_key"]
+    hdr = {"X-CCT-Device": "pc7", "X-CCT-Key": key}
+    c = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=5)
+    c.request("GET", "/_cct/master/state?after=-1&wait=0", headers=hdr)
+    snap = json.loads(c.getresponse().read())
+
+    def long_poll():
+        c2 = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=30)
+        c2.request("GET", "/_cct/master/state?epoch=%s&after=%d&wait=5" % (snap["epoch"], snap["version"]), headers=hdr)
+        c2.getresponse().read()
+    threading.Thread(target=long_poll, daemon=True).start()
+
+    def acked():
+        c3 = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=3)
+        c3.request("GET", "/_cct/status")
+        return json.loads(c3.getresponse().read())["peers"]["pc7"].get("acked") == snap["version"]
+    wait_until(acked, timeout=2)                         # 긴 대기(5초)가 끝나기 전에 적용됨
+
+
+def test_master_not_ready_is_503_and_remote_backs_off():
+    st = cp.State()
+    r = cp.Remote({"master": "http://127.0.0.1:1", "device": "pc6", "device_key": "k"}, st)
+    calls = []
+
+    def fake_req(method, path, body=None, timeout=10):
+        calls.append(path)
+        return 200, {"epoch": "zz", "version": 3, "label": "", "tokens": {}}   # 적용할 수 없는 스냅샷
+    r._req = fake_req
+    threading.Thread(target=r.poll_loop, daemon=True).start()
+    time.sleep(1.5)
+    assert len(calls) <= 3, len(calls)                   # 쉬지 않고 다시 묻지 않는다
+
+
+def test_remote_reconnect_same_version_returns_to_long_poll():
+    st = cp.State()
+    snap = {"epoch": "ab", "version": 4, "label": "a", "order": ["a"], "tokens": {"a": TOK["a"]}, "blocked": {}}
+    assert st.apply(dict(snap))
+    r = cp.Remote({"master": "http://127.0.0.1:1", "device": "pc4", "device_key": "k"}, st)
+    calls = []
+
+    def fake_req(method, path, body=None, timeout=10):
+        calls.append(path)
+        if len(calls) > 1:
+            time.sleep(0.5)
+        return 200, dict(snap)                           # 재접속: 이미 가진 version 의 전체 스냅샷
+    r._req = fake_req
+    threading.Thread(target=r.poll_loop, daemon=True).start()
+    wait_until(lambda: len(calls) >= 2, timeout=3)
+    assert "after=4" in calls[1] and "wait=25" in calls[1], calls[1]   # 백오프 없이 롱폴(적용 확인 포함)
+
+
+def test_remote_log_overflow_keeps_unsent_lines():
+    st = cp.State()
+    r = cp.Remote({"master": "http://127.0.0.1:1", "device": "pc5", "device_key": "k"}, st)
+    for i in range(r.logbuf.maxlen):
+        r.ship_log({"ts": i, "label": "a"})
+    sent = []
+
+    def fake_req(method, path, body=None, timeout=10):
+        if path == "/_cct/master/log":
+            if not sent:
+                for j in range(50):                      # 전송 중 새 줄 50개(버퍼가 차 있어 왼쪽이 밀려남)
+                    r.ship_log({"ts": 100000 + j, "label": "new"})
+            sent.append(body["lines"])
+        return 200, {"ok": True}
+    r._req = fake_req
+    st.master_status = "connected"
+    threading.Thread(target=r.ship_loop, daemon=True).start()
+    r.wake.set()
+    wait_until(lambda: len(r.logbuf) == 0, timeout=8)
+    shipped = [ln["ts"] for b in sent for ln in b]
+    assert all(100000 + j in shipped for j in range(50))  # 새 줄은 하나도 잃지 않는다

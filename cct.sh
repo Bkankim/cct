@@ -317,7 +317,8 @@ _cct_check_one() {  # $1 = 라벨
   # ANTHROPIC_OAUTH_TOKEN 도 검사 라벨로 덮는다 - sticky 셸의 활성 계정 미러 상속 차단.
   # 현재 claude 는 이 변수를 인증에 쓰지 않지만(실측), 프로브 env 자기일관성을 위한 방어.
   # CCT_LABEL 도 검사 라벨로 - 세션 훅이 프로브 세션을 sticky 셸의 다른 계정에 귀속하지 않게.
-  if CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1; then
+  # 서브셸에서 프록시 URL 을 뺀다 - 프록시는 지갑 토큰을 전역 계정으로 바꿔 보내므로 이 라벨 토큰을 점검하지 못한다.
+  if ( _cct_px_unset_env; CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1 ); then
     echo "  $1 : ✅ 유효"; return 0
   else
     echo "  $1 : ❌ 무효/실패 (재발급 필요할 수 있음)"; return 1
@@ -3403,7 +3404,10 @@ _cct_px_shell_env() {
   local url
   if _cct_px_ready; then
     url="$(_cct_px_url)"
-    export ANTHROPIC_BASE_URL="$url" CCT_PROXY_URL="$url"
+    # 사용자가 직접 넣은 다른 BASE_URL(게이트웨이 등)은 덮지 않는다 - 비었거나 우리 표식과 같을 때만.
+    if [ -z "${ANTHROPIC_BASE_URL:-}" ] || [ "${ANTHROPIC_BASE_URL:-}" = "${CCT_PROXY_URL:-}" ]; then
+      export ANTHROPIC_BASE_URL="$url" CCT_PROXY_URL="$url"
+    fi
   else
     _cct_px_unset_env
   fi
@@ -3418,8 +3422,9 @@ _cct_px_read() {  # 상태 파일 → _cct_px_epoch _cct_px_ver _cct_px_label _c
   f="$(_cct_px_state_file)"
   _cct_px_epoch=""; _cct_px_ver=0; _cct_px_label=""; _cct_px_since=0; _cct_px_updated=0; _cct_px_reason=""
   [ -f "$f" ] && [ ! -L "$f" ] || return 1
-  line="$(_cct_system awk 'NR == 1' "$f" 2>/dev/null)"
-  tab="$(builtin printf '\t')"
+  # 탭은 IFS 공백 문자라 빈 필드(빈 라벨)가 접힌다 - 공백이 아닌 구분자(\037)로 바꿔 읽는다.
+  line="$(_cct_system awk 'NR == 1 { gsub(/\t/, "\037"); print }' "$f" 2>/dev/null)"
+  tab="$(builtin printf '\037')"
   IFS="$tab" read -r _cct_px_epoch _cct_px_ver _cct_px_label _cct_px_since _cct_px_updated _cct_px_reason <<CCT_PX_LINE
 $line
 CCT_PX_LINE
@@ -3537,8 +3542,9 @@ _cct_px_429() (  # $1 라벨 $2 429 시각 $3 지문 $4 보고한 쪽이 쓰던 
   # 토큰 교체 뒤 늦게 온 옛 토큰의 보고: 막힘·전환·프로브 모두 하지 않는다.
   if [ "$(_cct_fb_fp "$label")" != "$fp" ]; then _cct_fb_debug "proxy-429 $label fp-mismatch skip"; _cct_fb_unlock; exit 0; fi
   _cct_px_read || { _cct_fb_unlock; exit 0; }
-  # 보고 뒤 사용자가 그 라벨을 다시 골랐으면 무시한다.
-  if [ "$label" = "$_cct_px_label" ] && [ "$v" -lt "$_cct_px_since" ]; then
+  # 보고 뒤 사용자가 그 라벨을 다시 골랐으면 무시한다. 429 전환(rate_limit)으로 온 라벨은 거르지 않는다 -
+  # 한 요청 안에서 A→B 로 넘긴 기기는 아직 옛 version 이라 B 의 429 가 v < since 로 버려진다.
+  if [ "$label" = "$_cct_px_label" ] && [ "$_cct_px_reason" != rate_limit ] && [ "$v" -lt "$_cct_px_since" ]; then
     _cct_fb_debug "proxy-429 $label stale v=$v since=$_cct_px_since skip"; _cct_fb_unlock; exit 0
   fi
   now="$(_cct_fb_now)"
@@ -3697,6 +3703,30 @@ _cct_px_devices() {
   _cct_system awk -F '\t' 'NF >= 3 { print "  " $1 }' "$df"
 }
 
+_cct_px_cfg_set_wallet() {  # $1 설정 파일 $2 지갑 절대 경로 - 설정이 이미 있으면 wallet 만 이번 셸의 지갑으로 맞춘다
+  local py
+  py="$(command -v python3 2>/dev/null)"
+  [ -n "$py" ] || { echo "❌ python3 없음 - $1 의 wallet 을 직접 $2 로 고친다" >&2; return 1; }
+  ( umask 077; "$py" -I -c '
+import json, os, sys
+p, w = sys.argv[1], sys.argv[2]
+with open(p, encoding="utf-8") as f:
+    c = json.load(f)
+if not isinstance(c, dict):
+    sys.exit("설정이 객체가 아님")
+if c.get("wallet") == w:
+    sys.exit(0)
+c["wallet"] = w
+t = p + ".tmp"
+with open(t, "w", encoding="utf-8") as f:
+    json.dump(c, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.chmod(t, 0o600)
+os.replace(t, p)
+print("✓ 설정 wallet 갱신:", w)
+' "$1" "$2" ) || { echo "❌ 설정 wallet 갱신 실패: $1" >&2; return 1; }
+}
+
 _cct_px_install() {
   local uv cfg py dev plist unit lc sc os
   py="$HOME/.claude/cct-proxy.py"
@@ -3710,6 +3740,8 @@ _cct_px_install() {
       builtin printf '{\n  "port": 8781,\n  "master": "local",\n  "master_port": 8782,\n  "device": "%s",\n  "wallet": "%s"\n}\n' \
         "${dev:-mac}" "$(_cct_fb_abs "$CCT_ENV_FILE")" > "$cfg" ) || { echo "❌ 설정 파일 쓰기 실패: $cfg" >&2; return 1; }
     echo "✓ 마스터 설정 생성: $cfg"
+  else
+    _cct_px_cfg_set_wallet "$cfg" "$(_cct_fb_abs "$CCT_ENV_FILE")" || return 1
   fi
   os="$(_cct_system uname -s 2>/dev/null)"
   case "$os" in

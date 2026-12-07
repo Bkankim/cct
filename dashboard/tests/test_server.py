@@ -2172,6 +2172,15 @@ def test_proxy_unmatched_lines_count_as_device_share(client, app, tmp_path, pric
     assert body["summary"]["input"] == 1005
 
 
+def test_proxy_first_ingest_reads_rotated_file(app, tmp_path):
+    log = tmp_path / "proxy.jsonl"
+    t = srv.now_i()
+    write_proxy_log(Path(str(log) + ".1"), [{"ts": t, "label": "main", "rid": "o%d" % i, "in": 1} for i in range(2)])
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "n0", "in": 1}])
+    assert srv.proxy_ingest(app.db, log) == 3                     # 대시보드보다 먼저 회전했어도 .1 을 읽는다
+    assert srv.proxy_ingest(app.db, log) == 0
+
+
 def test_proxy_log_rotation_keeps_everything_once(app, tmp_path):
     log = tmp_path / "proxy.jsonl"
     t = srv.now_i()
@@ -2211,3 +2220,8 @@ def test_proxy_tick_sets_live_usage_and_suppresses_statusline(app, tmp_path):
     main = app.state.account("main").get("usage") or {}
     assert main.get("source") != "statusline"                    # 프록시가 돌면 statusline 은 쓰지 않는다
     assert calls_of(app, "usage") == []
+    # 라이브 카드에도 statusline 값을 내보내지 않는다(build_state·api_live 둘 다)
+    st, live = app.api_live()
+    assert st == 200 and live["five_hour"] is None and live["label_guess"] is None and live.get("proxy") is True
+    state = app.build_state()
+    assert state["live"]["five_hour"] is None and state["live"]["label_guess"] is None
