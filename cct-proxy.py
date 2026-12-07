@@ -1206,6 +1206,14 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind 는 socket.getfqdn() 으로 역방향 DNS 를 조회한다 - DNS 가 느린 기기(CI macOS 러너 실측)에서
+        # 수십 초 멈춰 healthz 가 늦게 뜬다. 루프백 주소만 쓰므로 이름 조회 없이 묶는다.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name, self.server_port = str(host), int(port)
+
 
 class Server6(Server):
     address_family = socket.AF_INET6

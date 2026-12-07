@@ -754,3 +754,14 @@ def test_remote_log_overflow_keeps_unsent_lines():
     wait_until(lambda: len(r.logbuf) == 0, timeout=8)
     shipped = [ln["ts"] for b in sent for ln in b]
     assert all(100000 + j in shipped for j in range(50))  # 새 줄은 하나도 잃지 않는다
+
+
+def test_server_bind_skips_reverse_dns(monkeypatch):
+    def boom(*a):
+        raise AssertionError("getfqdn called")
+    monkeypatch.setattr(socket, "getfqdn", boom)        # 느린 DNS 에서 healthz 가 늦게 뜨던 원인(CI macOS)
+    s = cp.Server(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    try:
+        assert s.server_name == "127.0.0.1" and s.server_port > 0
+    finally:
+        s.server_close()
