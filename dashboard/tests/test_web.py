@@ -247,3 +247,31 @@ def test_service_menu_fallback_toggle(tmp_path):
     tog_read = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["read"]).group(0)
     assert "disabled" in tog_read
     assert "429 때 폴백 순서 따르기" in on["write"]
+
+
+def render_proxy(tmp_path: Path, px) -> dict:
+    p = tmp_path / "px.json"
+    p.write_text(json.dumps({"px": px, "accs": [{"label": "alpha"}, {"label": "beta"}], "now": 1000}),
+                 encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "proxy"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_proxy_button(tmp_path):
+    px = {"installed": True, "proxy": "up", "epoch": "e1", "version": 5, "label": "alpha", "reason": "use",
+          "status": {"peers": {"pc-a": {"last_seen": 995, "acked_epoch": "e1", "acked": 5},
+                               "pc-b": {"last_seen": 999, "acked_epoch": "e1", "acked": 3},
+                               "pc-c": {"last_seen": 100, "acked_epoch": "e1", "acked": 5}}}}
+    out = render_proxy(tmp_path, px)
+    w = out["write"]
+    assert "전역 · alpha" in w
+    assert "pc-a · 적용됨" in w and "pc-b · 대기" in w and "pc-c · 끊김" in w   # 색만이 아니라 글자로
+    assert 'data-act="proxy-use" data-l="beta" data-needs-write>' in w
+    assert 'data-l="alpha" disabled aria-current="true"' in w                    # 지금 계정은 못 누름
+    assert 'data-l="beta" data-needs-write disabled' in out["read"]             # 편집 모드 밖
+    named = render_proxy(tmp_path, dict(px, names={"pc-a": "desk"}))["write"]
+    assert "desk · 적용됨" in named and "pc-a · " not in named and "pc-b · 대기" in named   # 별칭 표에 있는 기기만 바꿈
+    assert render_proxy(tmp_path, {"installed": False})["write"] == ""          # 미설치면 숨김
+    assert render_proxy(tmp_path, dict(px, proxy="down"))["write"] == ""     # 응답 없음이면 숨김(스펙 3절)

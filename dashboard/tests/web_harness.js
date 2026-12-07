@@ -53,6 +53,12 @@ if(process.argv[4] === 'services'){
                                         read: T.servicesHtml(state.svc, state.accs, false) }));
   process.exit(0);
 }
+// 프록시 버튼 모드: state = {px, accs, now}  ->  {write, read} HTML
+if(process.argv[4] === 'proxy'){
+  process.stdout.write(JSON.stringify({ write: T.proxyHtml(state.px, state.accs, true, state.now),
+                                        read: T.proxyHtml(state.px, state.accs, false, state.now) }));
+  process.exit(0);
+}
 // 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다
 if(process.argv[4] === 'syncwrite'){
   const mk = (busy) => ({ disabled: true, getAttribute: (k) => (k === 'aria-busy' && busy) ? 'true' : null,

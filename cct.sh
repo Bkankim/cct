@@ -25,6 +25,7 @@
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
 #   cct off                     → 활성 라벨과 현재 셸 인증 환경 해제
 #   cct fallback [...]          → 폴백 순서·막힘·실행 중 세션 보기/바꾸기 (429 때 다음 계정)
+#   cct proxy [...]             → 로컬 프록시 전역 계정 (선택, docs/proxy-plan.md)
 #   cct help                    → 도움말
 # (cc / ㅊㅊ 는 별도 alias = 그냥 claude. 단 sticky 활성 시 같은 활성 토큰을 물려받음.)
 #
@@ -181,7 +182,7 @@ _cct_validate_label() {  # $1 = label
 
 # 예약어(서브커맨드)와 충돌하는 라벨 거부.  rc 0 = 예약됨.
 _cct_reserved_label() {  # $1 = label
-  case "${1-}" in help|ls|list|add|run|rm|rename|status|doctor|check|fp|who|usage|use|off|active|refresh|fallback) return 0 ;; *) return 1 ;; esac
+  case "${1-}" in help|ls|list|add|run|rm|rename|status|doctor|check|fp|who|usage|use|off|active|refresh|fallback|proxy) return 0 ;; *) return 1 ;; esac
 }
 
 _cct_list() {
@@ -316,7 +317,8 @@ _cct_check_one() {  # $1 = 라벨
   # ANTHROPIC_OAUTH_TOKEN 도 검사 라벨로 덮는다 - sticky 셸의 활성 계정 미러 상속 차단.
   # 현재 claude 는 이 변수를 인증에 쓰지 않지만(실측), 프로브 env 자기일관성을 위한 방어.
   # CCT_LABEL 도 검사 라벨로 - 세션 훅이 프로브 세션을 sticky 셸의 다른 계정에 귀속하지 않게.
-  if CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1; then
+  # 서브셸에서 프록시 URL 을 뺀다 - 프록시는 지갑 토큰을 전역 계정으로 바꿔 보내므로 이 라벨 토큰을 점검하지 못한다.
+  if ( _cct_px_unset_env; CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1 ); then
     echo "  $1 : ✅ 유효"; return 0
   else
     echo "  $1 : ❌ 무효/실패 (재발급 필요할 수 있음)"; return 1
@@ -1653,6 +1655,10 @@ _cct_help() {
     "  cct fallback order <라벨>... | --reset   폴백 순서 저장(준 라벨만 포함) / 이름순 전체로" \
     "  cct fallback switch <라벨> <런ID>... | --all   실행 중 세션을 그 계정으로 강제 전환(캐시가 깨짐)" \
     "  cct fallback unblock <라벨> 막힘 해제" \
+    "  cct proxy [state [--json]]  로컬 프록시·전역 계정 상태 (선택 기능, 오프라인)" \
+    "  cct proxy use <라벨>        전 기기 전역 계정 전환 (프록시 경유 런타임은 다음 요청부터)" \
+    "  cct proxy pair <기기> --master <URL> --out <파일> | unpair <기기> | devices   원격 기기 키" \
+    "  cct proxy install | uninstall   이 기기 프록시 서비스 등록·해제 (launchd / systemd user)" \
     "  cct help                    이 도움말" \
     "" \
     "종료코드: 일반적으로 성공 0 / 실행·상태 실패 1 / 사용법·라벨 오류 2." \
@@ -1723,6 +1729,8 @@ _cct_apply_env() {  # $1=token $2=label — 현재 셸에 토큰(+웹기능 차�
     unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_TELEMETRY
     export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 DISABLE_ERROR_REPORTING=1 DISABLE_BUG_COMMAND=1 DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH=1
   fi
+  # 로컬 프록시가 살아 있으면 env 를 상속하는 도구(Orca 에이전트, 그냥 claude, gjc, claude -p)도 프록시를 타게 한다.
+  _cct_px_shell_env
 }
 
 # gjc(가재코드) 연동 가드 — 선택적: gjc 는 저장 자격증명(agent.db)이 env 토큰보다
@@ -1882,6 +1890,7 @@ _cct_off() {  # sticky 해제: 저장 파일 삭제 + 현재 셸 env 해제
     return 1
   }
   unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_OAUTH_TOKEN CCT_LABEL CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
+  _cct_px_unset_env
   echo "✓ 활성 프로필 해제 — 이후 cct <라벨> 로 다시 선택"
 }
 
@@ -1891,6 +1900,7 @@ _cct_refresh() {  # 디스크의 활성 라벨을 현재 셸 env 에 재적용 �
   a="$(_cct_active_label)"
   if [ -z "$a" ]; then
     unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_OAUTH_TOKEN CCT_LABEL CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
+    _cct_px_unset_env
     echo "활성 프로필 없음 → 현재 셸 cct 인증 환경 해제 (선택: cct <라벨>)"
     return 0
   fi
@@ -2293,6 +2303,7 @@ _cct_rm() {
     unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_OAUTH_TOKEN CCT_LABEL CLAUDE_CODE_DISABLE_ADVISOR_TOOL \
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH \
       DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
+    _cct_px_unset_env
   fi
   echo "✓ [$label] 계정 삭제 완료"
 }
@@ -2489,7 +2500,9 @@ _cct_fb_order_init() {
 
 # order 파일을 "라벨<TAB>포함" 줄(stdin)로 다시 쓴다. 제외는 -라벨. 잠금 안에서.
 _cct_fb_order_store() {
-  _cct_system awk -F '\t' 'NF >= 2 { if ($2 == "0") print "-" $1; else print $1 }' | _cct_fb_write "$(_cct_fb_dir)/order"
+  _cct_system awk -F '\t' 'NF >= 2 { if ($2 == "0") print "-" $1; else print $1 }' | _cct_fb_write "$(_cct_fb_dir)/order" || return 1
+  _cct_px_bump order
+  return 0
 }
 
 # 라벨은 awk 에서 늘 문자열로 비교한다($1 "" == l ""). 그냥 == 는 "1" 과 "01" 을 같게 본다.
@@ -2530,7 +2543,10 @@ _cct_fb_blocked_put() {  # $1 라벨 [$2 해제 $3 사유 $4 기록 $5 지문 $6
     elif [ "$#" -ge 2 ]; then
       builtin printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5-}"
     fi
-  } | _cct_fb_write "$f"
+  } | _cct_fb_write "$f" || return 1
+  # 프록시 마스터 상태가 있으면 version+1(원격 프록시가 막힘 변경을 받게). 없으면 아무것도 안 한다.
+  _cct_px_bump blocked
+  return 0
 }
 
 _cct_fb_fp() {  # $1 라벨 → 토큰 지문(sha256 앞 12자). 토큰이 없으면 빈 출력.
@@ -2608,6 +2624,8 @@ _cct_fb_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨 (
       done
       ;;
   esac
+  # 프록시 전역 계정(상태 파일이 있을 때만): 지워졌거나 이름이 바뀐 라벨을 맞추고 새 토큰을 배포하게 version+1.
+  _cct_px_on_wallet_change "$op" "$old" "$new" || rc=1
   return "$rc"
 }
 
@@ -2971,6 +2989,9 @@ _cct_fb_main() {
     helper) _cct_fb_helper ;;
     stopfail) _cct_fb_stopfail >/dev/null 2>&1; return 0 ;;
     session) shift; _cct_fb_session "$@" 2>/dev/null; return 0 ;;
+    proxy-snapshot) _cct_px_snapshot 2>/dev/null ;;
+    proxy-429) shift; _cct_px_429 "$@" >/dev/null 2>&1; return 0 ;;
+    proxy-bump) _cct_px_bump_cmd >/dev/null 2>&1 ;;
     *) return 2 ;;
   esac
 }
@@ -3332,6 +3353,475 @@ _cct_fb_launch_prepare() (
   exit "$rc"
 )
 
+# ── 로컬 프록시 (선택, docs/proxy-plan.md) ────────────────────────────
+# 설정 파일(~/.claude/cct-proxy.json)이 없으면 아래 분기는 모두 꺼진다. 전역 계정 상태는
+# <지갑>.fallback/proxy 한 줄: epoch<TAB>version<TAB>label<TAB>label_since<TAB>updated<TAB>reason
+# (폴백 잠금 안에서만 쓴다). 토큰 값은 proxy-snapshot 의 stdout(마스터 프로세스 파이프) 말고 어디에도 쓰지 않는다.
+_cct_px_config() { builtin printf '%s' "${CCT_PROXY_CONFIG:-$HOME/.claude/cct-proxy.json}"; }
+_cct_px_state_file() { builtin printf '%s/proxy' "$(_cct_fb_dir)"; }
+_cct_px_devices_file() { builtin printf '%s/proxy-devices' "$(_cct_fb_dir)"; }
+
+_cct_px_port() {  # 설정의 "port": <숫자> (없거나 이상하면 8781)
+  local p=""
+  [ -f "$(_cct_px_config)" ] && p="$(_cct_system sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$(_cct_px_config)" 2>/dev/null | _cct_system awk 'NR == 1')"
+  case "$p" in ''|*[!0-9]*) p=8781 ;; esac
+  [ "${#p}" -le 5 ] || p=8781
+  builtin printf '%s' "$p"
+}
+
+_cct_px_url() { builtin printf 'http://127.0.0.1:%s' "$(_cct_px_port)"; }
+
+# healthz: HTTP 200 이고 본문에 "ok": true 가 있을 때만 0. 전역 라벨을 _cct_px_hlabel 에 남긴다.
+# 시험은 cct.sh 를 source 한 뒤 이 함수를 다시 정의해 바꾼다.
+_cct_px_healthz() {
+  local tmp code body
+  _cct_px_hlabel=""
+  tmp="$(_cct_system mktemp "${TMPDIR:-/tmp}/cct-px.XXXXXX" 2>/dev/null)" || return 1
+  code="$(_cct_system curl -s -m 1 -o "$tmp" -w '%{http_code}' "$(_cct_px_url)/_cct/healthz" 2>/dev/null)"
+  body="$(_cct_system head -c 4096 "$tmp" 2>/dev/null)"
+  _cct_system rm -f -- "$tmp" 2>/dev/null
+  [ "$code" = "200" ] || return 1
+  case "$body" in '{"ok": true'*|'{"ok":true'*) ;; *) return 1 ;; esac
+  _cct_px_hlabel="$(builtin printf '%s' "$body" | _cct_system sed -n 's/.*"label"[[:space:]]*:[[:space:]]*"\([a-z0-9_]*\)".*/\1/p')"
+  return 0
+}
+
+_cct_px_ready() {
+  [ "${CCT_PROXY:-1}" != "0" ] || return 1
+  [ -f "$(_cct_px_config)" ] || return 1
+  _cct_px_healthz
+}
+
+# 셸 env 의 프록시 URL: cct 가 넣은 값(CCT_PROXY_URL 표식과 같은 값)만 지운다.
+_cct_px_unset_env() {
+  if [ -n "${CCT_PROXY_URL:-}" ]; then
+    [ "${ANTHROPIC_BASE_URL:-}" != "$CCT_PROXY_URL" ] || unset ANTHROPIC_BASE_URL
+    unset CCT_PROXY_URL
+  fi
+}
+
+_cct_px_shell_env() {
+  local url
+  if _cct_px_ready; then
+    url="$(_cct_px_url)"
+    # 사용자가 직접 넣은 다른 BASE_URL(게이트웨이 등)은 덮지 않는다 - 비었거나 우리 표식과 같을 때만.
+    if [ -z "${ANTHROPIC_BASE_URL:-}" ] || [ "${ANTHROPIC_BASE_URL:-}" = "${CCT_PROXY_URL:-}" ]; then
+      export ANTHROPIC_BASE_URL="$url" CCT_PROXY_URL="$url"
+    fi
+  else
+    _cct_px_unset_env
+  fi
+}
+
+_cct_px_rand_hex() {  # $1 = 바이트 수
+  _cct_system od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | _cct_system tr -d ' \n'
+}
+
+_cct_px_read() {  # 상태 파일 → _cct_px_epoch _cct_px_ver _cct_px_label _cct_px_since _cct_px_updated _cct_px_reason (없으면 rc 1)
+  local f line tab
+  f="$(_cct_px_state_file)"
+  _cct_px_epoch=""; _cct_px_ver=0; _cct_px_label=""; _cct_px_since=0; _cct_px_updated=0; _cct_px_reason=""
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  # 탭은 IFS 공백 문자라 빈 필드(빈 라벨)가 접힌다 - 공백이 아닌 구분자(\037)로 바꿔 읽는다.
+  line="$(_cct_system awk 'NR == 1 { gsub(/\t/, "\037"); print }' "$f" 2>/dev/null)"
+  tab="$(builtin printf '\037')"
+  IFS="$tab" read -r _cct_px_epoch _cct_px_ver _cct_px_label _cct_px_since _cct_px_updated _cct_px_reason <<CCT_PX_LINE
+$line
+CCT_PX_LINE
+  case "$_cct_px_epoch" in ''|*[!0-9a-f]*) return 1 ;; esac
+  case "$_cct_px_ver" in ''|*[!0-9]*) _cct_px_ver=0 ;; esac
+  case "$_cct_px_since" in ''|*[!0-9]*) _cct_px_since=0 ;; esac
+  case "$_cct_px_updated" in ''|*[!0-9]*) _cct_px_updated=0 ;; esac
+  _cct_label_is_valid "$_cct_px_label" || _cct_px_label=""
+  case "$_cct_px_reason" in *[!a-z_]*) _cct_px_reason="" ;; esac
+  return 0
+}
+
+_cct_px_write() {  # 잠금 안. $1 epoch $2 version $3 label $4 label_since $5 reason
+  builtin printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(_cct_fb_now)" "$5" | _cct_fb_write "$(_cct_px_state_file)"
+}
+
+# 잠금 안. 상태 파일이 있으면 version+1(라벨·사유 그대로 - 사유는 "전역 계정이 왜 이 값인가"다).
+# 프록시 미설치(파일 없음)면 아무것도 안 한다. $1 은 debug.log 용 계기.
+_cct_px_bump() {
+  _cct_px_read || return 0
+  _cct_fb_debug "proxy bump ${1:-}"
+  _cct_px_write "$_cct_px_epoch" "$((_cct_px_ver + 1))" "$_cct_px_label" "$_cct_px_since" "$_cct_px_reason"
+}
+
+# 잠금 안. 전역 라벨을 바꾼다(version+1, label_since=새 version). 파일이 없으면 새 epoch 로 만든다.
+_cct_px_set_label() {  # $1 라벨(빈 값 허용) $2 사유
+  local v
+  if _cct_px_read; then
+    v=$((_cct_px_ver + 1))
+  else
+    _cct_px_epoch="$(_cct_px_rand_hex 8)"
+    [ -n "$_cct_px_epoch" ] || return 1
+    v=1
+  fi
+  _cct_px_write "$_cct_px_epoch" "$v" "$1" "$v" "$2"
+}
+
+# 잠금 안. 상태 파일이 없으면 초기 라벨로 만든다: 토큰이 있는 sticky 활성 라벨 → 폴백 목록의 첫 사용 가능 계정 → 빈 값.
+_cct_px_ensure() {
+  local l
+  [ ! -f "$(_cct_px_state_file)" ] || return 0
+  l="$(_cct_active_label)"
+  if [ -z "$l" ] || [ -z "$(_cct_fb_tok "$l")" ]; then
+    l="$(_cct_svc_pick_next "")" || l=""
+  fi
+  _cct_px_set_label "$l" init
+}
+
+# 지갑 변경 뒤(폴백 잠금 안, _cct_fb_on_wallet_change 에서): 전역 라벨이 지워졌거나 이름이 바뀌었으면 맞춘다.
+_cct_px_on_wallet_change() {  # $1 store|remove|rename $2 라벨 $3 새 라벨
+  _cct_px_read || return 0
+  case "$1" in
+    rename) if [ "$_cct_px_label" = "$2" ]; then _cct_px_set_label "${3-}" wallet; return; fi ;;
+    remove)
+      if [ "$_cct_px_label" = "$2" ]; then
+        _cct_px_set_label "$(_cct_svc_pick_next "$2" || true)" wallet
+        return
+      fi
+      ;;
+  esac
+  _cct_px_bump wallet
+}
+
+# 마스터 프로세스용 스냅샷 JSON 한 줄(토큰 포함 - 파이프로만). 잠금 안에서 한 번에 읽어 같은 version 은 같은 내용이다.
+_cct_px_snapshot() (
+  _cct_wallet_require_safe 2>/dev/null || exit 1
+  _cct_fb_ensure_dir || exit 1
+  _cct_fb_lock || exit 1
+  _cct_fb_order_init
+  _cct_px_ensure || { _cct_fb_unlock; exit 1; }
+  _cct_px_read || { _cct_fb_unlock; exit 1; }
+  now="$(_cct_fb_now)"
+  tab="$(builtin printf '\t')"
+  order="" toks="" fps="" blk="" sep1="" sep2="" sep3=""
+  while IFS="$tab" read -r lc inc; do
+    [ -n "$lc" ] && [ "$inc" = "1" ] || continue
+    order="$order$sep1\"$lc\""; sep1=","
+  done <<CCT_PX_ORDER
+$(_cct_fb_order_lines)
+CCT_PX_ORDER
+  for lc in $(_cct_fb_wallet_labels); do
+    _cct_label_is_valid "$lc" || continue
+    t="$(_cct_fb_tok "$lc")"
+    case "$t" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
+    toks="$toks$sep2\"$lc\":\"$t\""
+    fps="$fps$sep2\"$lc\":\"$(_cct_fb_fp "$lc")\""
+    sep2=","
+    line="$(_cct_fb_blocked_line "$lc")"
+    if [ -n "$line" ]; then
+      u="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $2 }')"
+      case "$u" in ''|*[!0-9]*) ;; *)
+        if [ "$u" = 0 ] || [ "$u" -gt "$now" ]; then blk="$blk$sep3\"$lc\":$u"; sep3=","; fi ;;
+      esac
+    fi
+  done
+  t=""
+  _cct_fb_unlock
+  builtin printf '{"epoch":"%s","version":%s,"label":"%s","label_since":%s,"updated":%s,"reason":"%s","order":[%s],"tokens":{%s},"fp":{%s},"blocked":{%s}}\n' \
+    "$_cct_px_epoch" "$_cct_px_ver" "$_cct_px_label" "$_cct_px_since" "$_cct_px_updated" "$_cct_px_reason" "$order" "$toks" "$fps" "$blk"
+  toks=""
+)
+
+# 프록시가 받은 429 보고. 늘 0(마스터 프로세스가 결과를 상태 파일로 본다).
+_cct_px_429() (  # $1 라벨 $2 429 시각 $3 지문 $4 보고한 쪽이 쓰던 version
+  label="$1" at="$2" fp="$3" v="$4"
+  _cct_label_is_valid "$label" || exit 0
+  case "$at" in ''|*[!0-9]*) exit 0 ;; esac
+  case "$v" in ''|*[!0-9]*) exit 0 ;; esac
+  case "$fp" in ????????????) ;; *) exit 0 ;; esac
+  case "$fp" in *[!0-9a-f]*) exit 0 ;; esac
+  _cct_wallet_require_safe 2>/dev/null || exit 0
+  _cct_fb_ensure_dir || exit 0
+  _cct_fb_lock || exit 0
+  probe=0 recid=""
+  # 토큰 교체 뒤 늦게 온 옛 토큰의 보고: 막힘·전환·프로브 모두 하지 않는다.
+  if [ "$(_cct_fb_fp "$label")" != "$fp" ]; then _cct_fb_debug "proxy-429 $label fp-mismatch skip"; _cct_fb_unlock; exit 0; fi
+  _cct_px_read || { _cct_fb_unlock; exit 0; }
+  # 보고 뒤 사용자가 그 라벨을 다시 골랐으면 무시한다. 429 전환(rate_limit)으로 온 라벨은 거르지 않는다 -
+  # 한 요청 안에서 A→B 로 넘긴 기기는 아직 옛 version 이라 B 의 429 가 v < since 로 버려진다.
+  if [ "$label" = "$_cct_px_label" ] && [ "$_cct_px_reason" != rate_limit ] && [ "$v" -lt "$_cct_px_since" ]; then
+    _cct_fb_debug "proxy-429 $label stale v=$v since=$_cct_px_since skip"; _cct_fb_unlock; exit 0
+  fi
+  now="$(_cct_fb_now)"
+  if _cct_fb_is_blocked "$label" "$now"; then
+    _cct_fb_debug "proxy-429 $label already-blocked"
+  else
+    recid="$now.proxy.$$.${RANDOM:-0}"
+    _cct_fb_blocked_put "$label" "$((now + 1800))" rate_limit "$now" "$fp" "$recid" && probe=1
+    _cct_fb_debug "proxy-429 $label blocked"
+  fi
+  if [ "$label" = "$_cct_px_label" ]; then
+    next="$(_cct_svc_pick_next "$label")" || next=""
+    if [ -n "$next" ]; then
+      _cct_px_set_label "$next" rate_limit
+      _cct_fb_debug "proxy-429 switch $label -> $next"
+    fi
+  fi
+  _cct_fb_unlock
+  [ "$probe" = 1 ] || exit 0
+  if [ "${CCT_FALLBACK_PROBE_SYNC:-0}" = "1" ]; then
+    _cct_fb_probe "$label" "$fp" "$recid"
+  else
+    ( trap '' HUP; _cct_fb_probe "$label" "$fp" "$recid" ) </dev/null >/dev/null 2>&1 &
+  fi
+  exit 0
+)
+
+# 마스터가 부른다: cct 밖에서 지갑을 고쳐 version 은 그대로인데 내용이 바뀐 경우 version+1.
+_cct_px_bump_cmd() (
+  _cct_fb_ensure_dir || exit 1
+  _cct_fb_lock || exit 1
+  _cct_px_bump external
+  _cct_fb_unlock
+)
+
+_cct_px_use() (  # $1 라벨
+  label="${1-}"
+  _cct_validate_label "$label" || exit 2
+  _cct_wallet_require_safe || exit 1
+  [ -n "$(_cct_fb_tok "$label")" ] || { echo "❌ '$label' 토큰 없음" >&2; exit 1; }
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더를 만들지 못함: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 잠금 실패" >&2; exit 1; }
+  if _cct_fb_is_blocked "$label"; then
+    _cct_fb_unlock
+    echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label 뒤 다시)" >&2
+    exit 1
+  fi
+  _cct_fb_order_init
+  if _cct_px_read && [ "$_cct_px_label" = "$label" ]; then
+    _cct_fb_unlock
+    echo "이미 전역 계정이 '$label'"
+    exit 0
+  fi
+  _cct_px_set_label "$label" use || { _cct_fb_unlock; echo "❌ 상태 파일 쓰기 실패: $(_cct_px_state_file)" >&2; exit 1; }
+  _cct_px_read
+  _cct_fb_unlock
+  echo "✓ 전역 계정 → $label (v$_cct_px_ver)"
+)
+
+_cct_px_status_json() {  # 로컬 프록시 /_cct/status 본문(없으면 빈 출력)
+  local tmp code
+  tmp="$(_cct_system mktemp "${TMPDIR:-/tmp}/cct-px.XXXXXX" 2>/dev/null)" || return 0
+  code="$(_cct_system curl -s -m 2 -o "$tmp" -w '%{http_code}' "$(_cct_px_url)/_cct/status" 2>/dev/null)"
+  [ "$code" != "200" ] || _cct_system head -c 65536 "$tmp" | _cct_system tr -d '\n'
+  _cct_system rm -f -- "$tmp" 2>/dev/null
+}
+
+_cct_px_state() {
+  local json=0 st installed=false up="down"
+  case "${1-}" in --json) json=1 ;; "") ;; *) echo "사용법: cct proxy state [--json]" >&2; return 2 ;; esac
+  [ ! -f "$(_cct_px_config)" ] || installed=true
+  _cct_px_read || true
+  st=""
+  [ "$installed" = false ] || st="$(_cct_px_status_json)"
+  [ -z "$st" ] || up="up"
+  if [ "$json" = 1 ]; then
+    builtin printf '{"installed":%s,"proxy":"%s","epoch":"%s","version":%s,"label":"%s","label_since":%s,"updated":%s,"reason":"%s","status":%s}\n' \
+      "$installed" "$up" "$_cct_px_epoch" "$_cct_px_ver" "$_cct_px_label" "$_cct_px_since" "$_cct_px_updated" "$_cct_px_reason" "${st:-null}"
+    return 0
+  fi
+  echo "설정: $(_cct_px_config) ($([ "$installed" = true ] && echo 있음 || echo 없음))"
+  echo "프록시: $up ($(_cct_px_url))"
+  if [ -n "$_cct_px_epoch" ]; then
+    echo "전역 계정: ${_cct_px_label:-(없음)}  v$_cct_px_ver  사유 ${_cct_px_reason:--}"
+  else
+    echo "전역 계정: 상태 없음 (cct proxy use <라벨>)"
+  fi
+}
+
+_cct_px_valid_device() {
+  case "${1-}" in ''|*[!a-z0-9-]*) return 1 ;; esac
+  [ "${#1}" -le 32 ]
+}
+
+_cct_px_pair() (
+  dev="" master="" out=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --master) [ "$#" -ge 2 ] || exit 2; master="$2"; shift 2 ;;
+      --out) [ "$#" -ge 2 ] || exit 2; out="$2"; shift 2 ;;
+      -*) echo "사용법: cct proxy pair <기기> --master <URL> --out <파일>" >&2; exit 2 ;;
+      *) [ -z "$dev" ] || exit 2; dev="$1"; shift ;;
+    esac
+  done
+  if ! _cct_px_valid_device "$dev" || [ -z "$master" ] || [ -z "$out" ]; then
+    echo "사용법: cct proxy pair <기기([a-z0-9-]{1,32})> --master <URL> --out <파일>" >&2; exit 2
+  fi
+  case "$master" in http://*|https://*) ;; *) echo "❌ --master 는 http(s)://… 이어야 함" >&2; exit 2 ;; esac
+  case "$master" in *[!A-Za-z0-9.:/_-]*) echo "❌ --master 형식 오류" >&2; exit 2 ;; esac
+  if [ -e "$out" ] || [ -L "$out" ]; then echo "❌ 이미 있음: $out" >&2; exit 1; fi
+  key="$(_cct_px_rand_hex 32)"; ck="$(_cct_px_rand_hex 20)"
+  [ "${#key}" -eq 64 ] && [ "${#ck}" -eq 40 ] || { echo "❌ 난수 생성 실패" >&2; exit 1; }
+  if [ -x /usr/bin/shasum ]; then h="$(builtin printf '%s' "$key" | /usr/bin/shasum -a 256 | _cct_system awk '{print $1}')"
+  else h="$(builtin printf '%s' "$key" | _cct_system sha256sum | _cct_system awk '{print $1}')"; fi
+  _cct_fb_ensure_dir || exit 1
+  _cct_fb_lock || { echo "❌ 폴백 잠금 실패" >&2; exit 1; }
+  df="$(_cct_px_devices_file)"
+  {
+    [ ! -f "$df" ] || _cct_system awk -F '\t' -v d="$dev" '$1 "" != d ""' "$df" 2>/dev/null
+    builtin printf '%s\t%s\t%s\n' "$dev" "$h" "$(_cct_fb_now)"
+  } | _cct_fb_write "$df" || { _cct_fb_unlock; echo "❌ 기기 목록 쓰기 실패: $df" >&2; exit 1; }
+  _cct_fb_unlock
+  ( umask 077
+    builtin printf '{\n  "port": 8781,\n  "master": "%s",\n  "device": "%s",\n  "device_key": "%s",\n  "client_key": "sk-ant-oat01-cctproxy-%s"\n}\n' \
+      "$master" "$dev" "$key" "$ck" > "$out" ) || { echo "❌ 설정 파일 쓰기 실패: $out" >&2; exit 1; }
+  key=""; ck=""
+  echo "✓ 기기 '$dev' 등록 - 원격 설정: $out (키는 이 파일에만 있음, 그 기기 ~/.claude/cct-proxy.json 으로 옮긴 뒤 지울 것)"
+)
+
+_cct_px_unpair() (
+  dev="${1-}"
+  _cct_px_valid_device "$dev" || { echo "사용법: cct proxy unpair <기기>" >&2; exit 2; }
+  df="$(_cct_px_devices_file)"
+  if [ ! -f "$df" ] || ! _cct_system awk -F '\t' -v d="$dev" '$1 "" == d "" { f = 1 } END { exit !f }' "$df"; then
+    echo "❌ 등록 안 된 기기: $dev" >&2; exit 1
+  fi
+  _cct_fb_lock || exit 1
+  _cct_system awk -F '\t' -v d="$dev" '$1 "" != d ""' "$df" | _cct_fb_write "$df" || { _cct_fb_unlock; exit 1; }
+  _cct_fb_unlock
+  echo "✓ 기기 '$dev' 키 폐기"
+)
+
+_cct_px_devices() {
+  local df json=0
+  [ "${1-}" != --json ] || json=1
+  df="$(_cct_px_devices_file)"
+  if [ "$json" = 1 ]; then
+    builtin printf '['
+    if [ -f "$df" ]; then
+      _cct_system awk -F '\t' 'NF >= 3 && $1 ~ /^[a-z0-9-]+$/ && $3 ~ /^[0-9]+$/ { printf "%s{\"device\":\"%s\",\"created\":%s}", s, $1, $3; s = "," }' "$df"
+    fi
+    builtin printf ']\n'
+    return 0
+  fi
+  [ -f "$df" ] || { echo "(등록된 기기 없음)"; return 0; }
+  _cct_system awk -F '\t' 'NF >= 3 { print "  " $1 }' "$df"
+}
+
+_cct_px_cfg_set_wallet() {  # $1 설정 파일 $2 지갑 절대 경로 - 설정이 이미 있으면 wallet 만 이번 셸의 지갑으로 맞춘다
+  local py
+  py="$(command -v python3 2>/dev/null)"
+  [ -n "$py" ] || { echo "❌ python3 없음 - $1 의 wallet 을 직접 $2 로 고친다" >&2; return 1; }
+  ( umask 077; "$py" -I -c '
+import json, os, sys
+p, w = sys.argv[1], sys.argv[2]
+with open(p, encoding="utf-8") as f:
+    c = json.load(f)
+if not isinstance(c, dict):
+    sys.exit("설정이 객체가 아님")
+if c.get("wallet") == w:
+    sys.exit(0)
+c["wallet"] = w
+t = p + ".tmp"
+with open(t, "w", encoding="utf-8") as f:
+    json.dump(c, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.chmod(t, 0o600)
+os.replace(t, p)
+print("✓ 설정 wallet 갱신:", w)
+' "$1" "$2" ) || { echo "❌ 설정 wallet 갱신 실패: $1" >&2; return 1; }
+}
+
+_cct_px_install() {
+  local uv cfg py dev plist unit lc sc os
+  py="$HOME/.claude/cct-proxy.py"
+  [ -f "$py" ] || { echo "❌ $py 없음 - 먼저 bash install.sh" >&2; return 1; }
+  uv="${CCT_PROXY_UV:-$(command -v uv 2>/dev/null)}"
+  case "$uv" in /*) ;; *) echo "❌ uv 를 찾지 못함 (절대 경로 필요)" >&2; return 1 ;; esac
+  cfg="$(_cct_px_config)"
+  if [ ! -f "$cfg" ]; then
+    dev="$(_cct_system hostname 2>/dev/null | _cct_system tr 'A-Z' 'a-z' | _cct_system sed 's/\..*//; s/[^a-z0-9-]/-/g' | _cct_system cut -c1-32)"
+    ( umask 077
+      builtin printf '{\n  "port": 8781,\n  "master": "local",\n  "master_port": 8782,\n  "device": "%s",\n  "wallet": "%s"\n}\n' \
+        "${dev:-mac}" "$(_cct_fb_abs "$CCT_ENV_FILE")" > "$cfg" ) || { echo "❌ 설정 파일 쓰기 실패: $cfg" >&2; return 1; }
+    echo "✓ 마스터 설정 생성: $cfg"
+  else
+    _cct_px_cfg_set_wallet "$cfg" "$(_cct_fb_abs "$CCT_ENV_FILE")" || return 1
+  fi
+  os="$(_cct_system uname -s 2>/dev/null)"
+  case "$os" in
+    Darwin)
+      plist="${CCT_PROXY_PLIST:-$HOME/Library/LaunchAgents/com.cct.proxy.plist}"
+      lc="${CCT_PROXY_LAUNCHCTL:-/bin/launchctl}"
+      _cct_system mkdir -p "${plist%/*}" "$HOME/Library/Logs" 2>/dev/null
+      builtin printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+        '<plist version="1.0"><dict>' \
+        '  <key>Label</key><string>com.cct.proxy</string>' \
+        '  <key>ProgramArguments</key><array>' \
+        "    <string>$uv</string><string>run</string><string>--script</string><string>$py</string><string>serve</string>" \
+        "    <string>--config</string><string>$cfg</string>" \
+        '  </array>' \
+        "  <key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string></dict>" \
+        '  <key>RunAtLoad</key><true/>' \
+        '  <key>KeepAlive</key><true/>' \
+        '  <key>ThrottleInterval</key><integer>1</integer>' \
+        "  <key>StandardOutPath</key><string>$HOME/Library/Logs/cct-proxy.log</string>" \
+        "  <key>StandardErrorPath</key><string>$HOME/Library/Logs/cct-proxy.log</string>" \
+        '</dict></plist>' > "$plist" || { echo "❌ plist 쓰기 실패: $plist" >&2; return 1; }
+      "$lc" bootout "gui/$(_cct_system id -u)/com.cct.proxy" >/dev/null 2>&1 || true
+      "$lc" bootstrap "gui/$(_cct_system id -u)" "$plist" || { echo "❌ launchctl bootstrap 실패" >&2; return 1; }
+      echo "✓ launchd 등록: $plist"
+      ;;
+    Linux)
+      unit="${CCT_PROXY_UNIT:-$HOME/.config/systemd/user/cct-proxy.service}"
+      sc="${CCT_PROXY_SYSTEMCTL:-systemctl}"
+      _cct_system mkdir -p "${unit%/*}" 2>/dev/null
+      builtin printf '%s\n' '[Unit]' 'Description=cct local proxy' '' '[Service]' \
+        "ExecStart=$uv run --script $py serve --config $cfg" 'Restart=always' 'RestartSec=1' '' \
+        '[Install]' 'WantedBy=default.target' > "$unit" || { echo "❌ unit 쓰기 실패: $unit" >&2; return 1; }
+      if ! "$sc" --user daemon-reload || ! "$sc" --user enable --now cct-proxy.service; then
+        echo "❌ systemctl 실패" >&2; return 1
+      fi
+      echo "✓ systemd user 등록: $unit"
+      ;;
+    *) echo "❌ 지원하지 않는 OS: $os (Windows 는 cct-proxy.py install-task)" >&2; return 1 ;;
+  esac
+  echo "다른 기기에서 쓰려면(맥 마스터): tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782  (되돌리기: tailscale serve --tcp=8782 off)"
+}
+
+_cct_px_uninstall() {
+  local cfg plist unit lc sc
+  case "$(_cct_system uname -s 2>/dev/null)" in
+    Darwin)
+      plist="${CCT_PROXY_PLIST:-$HOME/Library/LaunchAgents/com.cct.proxy.plist}"
+      lc="${CCT_PROXY_LAUNCHCTL:-/bin/launchctl}"
+      "$lc" bootout "gui/$(_cct_system id -u)/com.cct.proxy" >/dev/null 2>&1 || true
+      _cct_system rm -f -- "$plist"
+      ;;
+    Linux)
+      unit="${CCT_PROXY_UNIT:-$HOME/.config/systemd/user/cct-proxy.service}"
+      sc="${CCT_PROXY_SYSTEMCTL:-systemctl}"
+      "$sc" --user disable --now cct-proxy.service >/dev/null 2>&1 || true
+      _cct_system rm -f -- "$unit"
+      ;;
+  esac
+  cfg="$(_cct_px_config)"
+  if [ -f "$cfg" ]; then _cct_system mv -f -- "$cfg" "$cfg.bak" && echo "설정은 $cfg.bak 으로 남김"; fi
+  _cct_px_unset_env
+  echo "✓ 프록시 해제 - 새 셸부터 cct 는 직결(헬퍼 폴백)로 돈다. 테일넷 노출을 했다면: tailscale serve --tcp=8782 off"
+}
+
+_cct_proxy() {
+  local sub="${1-}"
+  [ "$#" -eq 0 ] || shift
+  case "$sub" in
+    use) [ "$#" -eq 1 ] || { echo "사용법: cct proxy use <라벨>" >&2; return 2; }; _cct_px_use "$1" ;;
+    state|"") _cct_px_state "$@" ;;
+    pair) _cct_px_pair "$@" ;;
+    unpair) [ "$#" -eq 1 ] || { echo "사용법: cct proxy unpair <기기>" >&2; return 2; }; _cct_px_unpair "$1" ;;
+    devices) _cct_px_devices "$@" ;;
+    install) [ "$#" -eq 0 ] || { echo "사용법: cct proxy install" >&2; return 2; }; _cct_px_install ;;
+    uninstall) [ "$#" -eq 0 ] || { echo "사용법: cct proxy uninstall" >&2; return 2; }; _cct_px_uninstall ;;
+    *) echo "사용법: cct proxy [state [--json] | use <라벨> | pair <기기> --master <URL> --out <파일> | unpair <기기> | devices [--json] | install | uninstall]" >&2; return 2 ;;
+  esac
+}
+
 _cct_launch_label() {
   local label="$1" key tok cb
   shift
@@ -3357,10 +3847,16 @@ _cct_launch_label() {
   # 폴백 준비: 헬퍼를 --settings 로만 붙이고(사용자 --settings 와 하나로 합침) 런 상태를 만든다.
   # 헬퍼가 없거나 준비가 실패하면 경고 한 줄 뒤 예전 방식(환경변수 토큰, 폴백 없음)으로 켠다.
   local fb=0 fbs fbw="" fbjson="" rc_set user_set="" has_set=0 skip=0 a prev="" resume_id="" rl alt rid="" ttl
-  local extra_kept=() extra_post=() args_kept=() run_env=() dd=0 restored=0
+  local extra_kept=() extra_post=() args_kept=() run_env=() dd=0 restored=0 px=0 pxurl="" pxlabel=""
   fbs="${CCT_FALLBACK_SCRIPT:-$HOME/.claude/cct-fallback.sh}"
+  # 로컬 프록시가 살아 있으면 계정은 프록시(마스터의 전역 계정)가 정한다: 헬퍼·런 파일을 붙이지 않는다.
+  # 응답이 없으면 아래 예전 경로(헬퍼 + 런별 폴백)가 비상구다.
+  if [ -x /usr/bin/env ] && _cct_px_ready; then
+    px=1
+    pxurl="$(_cct_px_url)"
+    pxlabel="$_cct_px_hlabel"
   # 헬퍼는 CCT_FALLBACK_CCT_SH(아래 run_env)로 지금 source 된 cct.sh 를 읽는다. 그 파일이 없으면 폴백을 켜지 않는다.
-  if [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && [ -f "${_CCT_SCRIPT_FILE:-}" ] &&
+  elif [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && [ -f "${_CCT_SCRIPT_FILE:-}" ] &&
     fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
     fb=1
   else
@@ -3459,8 +3955,29 @@ _cct_launch_label() {
   else
     command_args+=(${_extra[@]+"${_extra[@]}"})
   fi
+  if [ "$px" = 1 ]; then
+    case "$user_set" in *apiKeyHelper*) echo "⚠️  사용자 --settings 의 apiKeyHelper 를 그대로 넘김 - 그 키가 지갑 토큰이 아니면 프록시가 거부(401)" >&2 ;; esac
+    if [ -n "$user_set" ] && [ -f "$user_set" ] && _cct_system grep -q apiKeyHelper "$user_set" 2>/dev/null; then
+      echo "⚠️  사용자 --settings 의 apiKeyHelper 를 그대로 넘김 - 그 키가 지갑 토큰이 아니면 프록시가 거부(401)" >&2
+    fi
+    run_env=(/usr/bin/env "ANTHROPIC_BASE_URL=$pxurl" "CCT_PROXY_URL=$pxurl")
+  elif [ -n "${CCT_PROXY_URL:-}" ] && [ "${ANTHROPIC_BASE_URL:-}" = "$CCT_PROXY_URL" ]; then
+    # 비상구: 셸에 남은 cct 의 프록시 URL(죽은 프록시)로 가지 않게 claude 프로세스 env 에서 뺀다.
+    if [ "${#run_env[@]}" -gt 0 ]; then
+      run_env=(/usr/bin/env -u ANTHROPIC_BASE_URL -u CCT_PROXY_URL "${run_env[@]:1}")
+    else
+      run_env=(/usr/bin/env -u ANTHROPIC_BASE_URL -u CCT_PROXY_URL)
+    fi
+  fi
   _cct_ensure_onboarded
-  echo "▶ $label 로 실행"
+  if [ "$px" = 1 ]; then
+    echo "▶ 프록시 경유 실행 (전역 계정: ${pxlabel:-?})"
+    if [ "${_CCT_LABEL_EXPLICIT:-0}" = "1" ] && [ -n "$pxlabel" ] && [ "$pxlabel" != "$label" ]; then
+      echo "⚠️  계정은 전역 설정을 따름 - 바꾸려면 cct proxy use $label" >&2
+    fi
+  else
+    echo "▶ $label 로 실행"
+  fi
   # --resume 복원은 이 실행에만 적용한다: sticky 활성 파일과 셸 env 는 사용자가 정한 그대로 둔다.
   if [ "${CCT_STICKY:-1}" = "0" ] || [ "$restored" = 1 ]; then
     if [ "${CCT_DISABLE_WEB_FEATURES:-1}" = "0" ]; then
@@ -3514,6 +4031,7 @@ cct() {
     svc-429)  shift; _cct_svc_429 "$@"; return ;;
     use)      shift; _cct_use "$@"; return ;;
     fallback) shift; _cct_fallback "$@"; return ;;
+    proxy)    shift; _cct_proxy "$@"; return ;;
     off)      shift; [ "$#" -eq 0 ] || { echo "사용법: cct off" >&2; return 2; }; _cct_off; return ;;
     active)   shift; [ "$#" -eq 0 ] || { echo "사용법: cct active" >&2; return 2; }; _cct_active_show; return ;;
     refresh)  shift; [ "$#" -eq 0 ] || { echo "사용법: cct refresh" >&2; return 2; }; _cct_refresh; return ;;

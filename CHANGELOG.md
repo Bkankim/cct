@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased - local proxy
+
+- **Short device names in the dashboard.** An optional local table, `~/.claude/cct-device-names.json`
+  (`{"original name": "alias"}`, `--device-names`; example in `dashboard/device-names.example.json`),
+  shortens machine names in the "where" legend and the proxy menu. Names not in the table are shown as
+  before, and suffixes such as ` · 프록시` stay.
+- **Local proxy with a Mac master (optional).** New `cct-proxy.py` (standard library only,
+  `uv run --script`), installed next to `cct.sh` by `install.sh` but off until
+  `cct proxy install`. Each machine runs a proxy on `127.0.0.1:8781`; it swaps only the incoming
+  `Authorization` for the global account's token and streams responses unbuffered. The Mac proxy
+  doubles as the master (`127.0.0.1:8782`): the global account lives in `<wallet>.fallback/proxy`
+  (epoch, version, label), and remote proxies receive the label and tokens over a long-poll and
+  keep them in memory only. On a 429 the proxy retries the same request on the next account in the
+  fallback order before sending anything, and the master records the block (shared with cct
+  fallback, one probe) and moves every machine to the next account. Only a 429 whose unified
+  rate-limit status is `rejected` counts; a 429 without quota headers is passed back unchanged.
+- **`cct proxy` commands.** `state [--json]`, `use <label>`, `pair <machine> --master <URL> --out
+  <file>`, `unpair`, `devices [--json]`, `install`, `uninstall`. `proxy` is now a reserved word
+  (launch an existing `proxy` label with `cct run proxy`; the dashboard can no longer activate,
+  remove, or rename such a label).
+- **cct goes through the proxy when it is up.** When the proxy healthz answers, `cct` passes
+  `ANTHROPIC_BASE_URL` to claude without the fallback helper, and the shell paths that apply the
+  active account export it too (marked with `CCT_PROXY_URL`, removed only when it still matches).
+  Without an answer, cct starts the old way. New env vars `CCT_PROXY` and `CCT_PROXY_CONFIG`.
+- **Dashboard.** A "전역 · <label>" button with per-machine status (applied / waiting / offline)
+  switches the global account in edit mode (`GET /api/proxy`, `POST /api/proxy/use`). The proxy
+  request log is loaded into the dashboard database; messages are attributed to the account that
+  actually served them by request-id, requests without a local conversation log show as a
+  "<machine> · 프록시" share, and utilization comes from response headers instead of the
+  statusline cache while the proxy runs. New option `--proxy-config`.
+
 ## Unreleased - account fallback
 
 - **Service 429 fallback.** New `cct svc-fallback <service> on|off` (off by default; the service

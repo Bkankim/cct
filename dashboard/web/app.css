@@ -561,3 +561,11 @@ body.write .hidden-strip li .btn{display:inline-flex}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{transition:none!important;animation:none!important}
 }
+
+/* 로컬 프록시 기기 점: 색만으로 구분하지 않는다(메뉴 안에 글자 상태가 같이 있다) */
+.pxdot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:5px;background:var(--fg-dim);vertical-align:middle}
+.pxdot.ok{background:var(--ok)}
+.pxdot.wait{background:var(--warn)}
+.pxdot.off{background:transparent;box-shadow:inset 0 0 0 1px var(--fg-dim)}
+.pxrow{display:flex;align-items:center;gap:6px}
+.pxrow .pxdot{margin-left:0}

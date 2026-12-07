@@ -1,0 +1,1374 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""cct 로컬 프록시 - 기기마다 하나. 런타임은 ANTHROPIC_BASE_URL 로 이 프록시를 본다.
+
+들어온 요청의 자격 증명이 지갑 토큰(또는 이 기기의 client_key)이면 Authorization 만 "지금 전역 계정"의
+토큰으로 바꿔 upstream(api.anthropic.com)으로 넘기고, 응답은 받는 즉시 흘려보낸다(무버퍼).
+"지금 전역 계정"은 마스터(맥) 한 곳에서만 정한다. 원격 기기는 마스터로 나가는 long-poll 로 상태
+(라벨 + 토큰 집합)를 받아 메모리에만 든다. 마스터가 없으면 마지막 상태로 계속 돈다.
+
+명령:
+  serve       로컬 프록시. 설정의 master 가 "local" 이면 마스터 역할을 겸한다(맥).
+  supervise   serve 를 자식으로 띄우고 죽으면 다시 띄운다(Windows 작업 스케줄러용).
+  install-task / uninstall-task   Windows 작업 스케줄러 등록·해제.
+  status      로컬 프록시 healthz 를 읽기 좋게 출력(토큰 없음).
+
+토큰 값은 stdout·로그·파일 어디에도 쓰지 않는다. 설정 파일 기본 경로는 ~/.claude/cct-proxy.json.
+설계와 프로토콜: docs/proxy-plan.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+VERSION = "1"
+DEFAULT_PORT = 8781
+DEFAULT_MASTER_PORT = 8782
+DEFAULT_UPSTREAM = "https://api.anthropic.com"
+LABEL_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+DEVICE_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-.]{8,512}$")
+EPOCH_RE = re.compile(r"^[0-9a-f]{1,32}$")
+OAUTH_BETA = "oauth-2025-04-20"
+HOP = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade", "trailer",
+       "proxy-authorization", "proxy-authenticate", "proxy-connection", "host"}
+BLOCK_DEFAULT = 1800
+LOG_MAX = 5 * 1024 * 1024
+POLL_WAIT = 25
+SEEN_TTL = 86400
+PATH_RE = re.compile(r"^/[A-Za-z0-9/_.-]{0,120}$")
+RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+FP_RE = re.compile(r"^[0-9a-f]{12}$")
+LOG_KEYS = {"ts": int, "label": str, "fp": str, "device": str, "path": str, "rid": str, "model": str, "status": int,
+            "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "u5h": float, "u7d": float,
+            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str}
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def sha256_hex(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def fp12(tok: str) -> str:
+    return sha256_hex(tok)[:12]
+
+
+def eprint(*a: Any) -> None:
+    print(time.strftime("%Y-%m-%dT%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(p))
+
+
+def default_config_path() -> Path:
+    return expand(os.environ.get("CCT_PROXY_CONFIG") or "~/.claude/cct-proxy.json")
+
+
+def load_config(path: Path) -> dict:
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SystemExit(f"설정 파일 없음: {path}")
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"설정 파일을 읽지 못함: {path}: {e}")
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"설정 파일 형식 오류: {path}")
+    cfg.setdefault("port", DEFAULT_PORT)
+    cfg.setdefault("bind", ["127.0.0.1"])
+    cfg.setdefault("master", "local")
+    cfg.setdefault("master_port", DEFAULT_MASTER_PORT)
+    cfg.setdefault("upstream", DEFAULT_UPSTREAM)
+    cfg.setdefault("log", "~/.claude/cct-proxy-log.jsonl")
+    cfg.setdefault("device", socket.gethostname().split(".")[0].lower())
+    dev = re.sub(r"[^a-z0-9-]", "-", str(cfg["device"]).lower())[:32].strip("-") or "device"
+    cfg["device"] = dev
+    if isinstance(cfg["bind"], str):
+        cfg["bind"] = [cfg["bind"]]
+    return cfg
+
+
+# ── 요청 로그 ──────────────────────────────────────────────────────────
+class RequestLog:
+    """jsonl 한 줄씩(mode 600). 5MB 를 넘으면 .1 로 한 세대만 돌린다. 토큰·본문은 넣지 않는다."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def clean(obj: Any) -> dict | None:
+        if not isinstance(obj, dict):
+            return None
+        out: dict = {}
+        for k, typ in LOG_KEYS.items():
+            v = obj.get(k)
+            if v is None:
+                continue
+            if typ is float:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                v = float(v)
+            elif typ is int:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    continue
+            elif not isinstance(v, str) or len(v) > 200 or any(ord(c) < 32 for c in v):
+                continue
+            out[k] = v
+        if "ts" not in out or "label" not in out or not LABEL_RE.match(out["label"]):
+            return None
+        for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE)):
+            if k in out and not rx.match(out[k]):
+                del out[k]
+        return out
+
+    def write(self, obj: dict) -> None:
+        if self.path is None:
+            return
+        line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self.lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.is_symlink():
+                    return
+                if self.path.exists() and self.path.stat().st_size > LOG_MAX:
+                    os.replace(self.path, str(self.path) + ".1")
+                fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, line.encode())
+                finally:
+                    os.close(fd)
+                if os.name != "nt":
+                    os.chmod(self.path, 0o600)
+            except OSError as e:
+                eprint("로그 쓰기 실패:", e)
+
+
+# ── 상태 ───────────────────────────────────────────────────────────────
+class State:
+    """마스터가 정한 상태(epoch, version, label, order, tokens, blocked) + 이 기기의 로컬 판단.
+
+    tokens 는 메모리에만 있다. seen 은 이 프로세스가 본 적 있는 토큰의 sha256 - 토큰 교체 뒤에도
+    돌던 세션이 보내는 옛 토큰을 들어오는 자격 증명으로 계속 받기 위한 것이다(upstream 에는 안 씀).
+    """
+
+    def __init__(self, client_key: str | None = None):
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.epoch = ""
+        self.version = -1
+        self.label = ""
+        self.order: list[str] = []
+        self.tokens: dict[str, str] = {}
+        self.fps: dict[str, str] = {}
+        self.blocked: dict[str, int] = {}
+        self.updated = 0
+        self.reason = ""
+        self.seen: dict[str, int] = {}  # sha256 → 집합에서 마지막으로 본 시각
+        self.client_key_hash = sha256_hex(client_key) if client_key else None
+        self.local_blocked: dict[str, int] = {}
+        self.override: tuple[str, str, int] | None = None  # (label, epoch, version)
+        self.master_status = "offline"
+        self.since = now()
+
+    @staticmethod
+    def normalize(snap: dict) -> tuple[str, list[str], dict[str, str], dict[str, int]] | None:
+        """스냅샷 내용(label, order, tokens, blocked)을 형식 검사해 정규화한다. tokens 가 없으면 None."""
+        tokens = snap.get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        clean_tokens = {k: v for k, v in tokens.items()
+                        if isinstance(k, str) and LABEL_RE.match(k) and isinstance(v, str) and TOKEN_RE.match(v)}
+        label = snap.get("label")
+        if not isinstance(label, str) or not LABEL_RE.match(label):
+            label = ""
+        order = [x for x in (snap.get("order") or []) if isinstance(x, str) and x in clean_tokens]
+        blocked = {}
+        for k, v in (snap.get("blocked") or {}).items():
+            if isinstance(k, str) and LABEL_RE.match(k) and isinstance(v, int) and not isinstance(v, bool):
+                blocked[k] = v
+        return label, order, clean_tokens, blocked
+
+    def content(self) -> tuple:
+        with self.lock:
+            return self.label, list(self.order), dict(self.tokens), dict(self.blocked)
+
+    # 마스터 응답을 적용한다. 적용했으면 True. (epoch, version) 규칙: epoch 가 다르거나 version 이 크다.
+    def apply(self, snap: dict) -> bool:
+        try:
+            epoch = str(snap["epoch"])
+            version = int(snap["version"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not EPOCH_RE.match(epoch):
+            return False
+        norm = self.normalize(snap)
+        if norm is None:
+            return False
+        label, order, clean_tokens, blocked = norm
+        with self.lock:
+            if epoch == self.epoch and version <= self.version:
+                return False
+            self.epoch, self.version = epoch, version
+            self.label = label
+            self.order = order
+            self.tokens = clean_tokens
+            self.fps = {k: fp12(v) for k, v in clean_tokens.items()}
+            self.blocked = blocked
+            self.updated = int(snap.get("updated") or 0) if isinstance(snap.get("updated"), int) else 0
+            self.reason = snap.get("reason") if isinstance(snap.get("reason"), str) else ""
+            t = now()
+            for v in clean_tokens.values():
+                self.seen[sha256_hex(v)] = t
+            self.seen = {h: ts for h, ts in self.seen.items() if t - ts <= SEEN_TTL}
+            # 새 스냅샷을 받으면 로컬 override·로컬 막힘은 버린다(마스터가 막힘을 기록하고 전 기기를 맞췄다).
+            self.override = None
+            self.local_blocked = {}
+            self.cond.notify_all()
+            return True
+
+    def public(self) -> dict:
+        with self.lock:
+            return {"epoch": self.epoch, "version": self.version, "label": self.current_label_locked(),
+                    "master_label": self.label, "updated": self.updated, "reason": self.reason}
+
+    def snapshot_for_wire(self) -> dict:
+        with self.lock:
+            return {"epoch": self.epoch, "version": self.version, "label": self.label,
+                    "order": list(self.order), "tokens": dict(self.tokens), "fp": dict(self.fps),
+                    "blocked": dict(self.blocked), "updated": self.updated, "reason": self.reason}
+
+    def current_label_locked(self) -> str:
+        if self.override and self.override[1] == self.epoch and self.override[2] == self.version:
+            return self.override[0]
+        return self.label
+
+    def current(self) -> tuple[str, str | None]:
+        with self.lock:
+            lab = self.current_label_locked()
+            return lab, self.tokens.get(lab)
+
+    def current_v(self) -> tuple[str, str | None, int]:
+        """current() 와 같되, 고른 시점의 version 도 함께(늦은 429 보고를 마스터가 거르게)."""
+        with self.lock:
+            lab = self.current_label_locked()
+            return lab, self.tokens.get(lab), self.version
+
+    def ok(self) -> bool:
+        _, tok = self.current()
+        return bool(tok)
+
+    def accepts(self, cred: str) -> bool:
+        if not cred:
+            return False
+        h = sha256_hex(cred)
+        with self.lock:
+            if self.client_key_hash and hmac.compare_digest(h, self.client_key_hash):
+                return True
+        return self.is_wallet_token(cred)
+
+    def is_wallet_token(self, cred: str) -> bool:
+        """지금 토큰 집합이거나, 집합에서 사라진 지 24시간 안의 토큰인가(client_key 는 아님)."""
+        if not cred:
+            return False
+        h = sha256_hex(cred)
+        t = now()
+        with self.lock:
+            if any(hmac.compare_digest(h, sha256_hex(x)) for x in self.tokens.values()):
+                return True
+            ts = self.seen.get(h)
+            return ts is not None and t - ts <= SEEN_TTL
+
+    def label_of_token(self, cred: str) -> str | None:
+        with self.lock:
+            for k, v in self.tokens.items():
+                if hmac.compare_digest(v, cred):
+                    return k
+        return None
+
+    def mark_blocked(self, label: str, fp: str, until: int) -> None:
+        with self.lock:
+            prev = self.local_blocked.get(label)
+            if prev and prev[0] == fp:
+                until = max(until, prev[1])
+            self.local_blocked[label] = (fp, until)
+
+    def _blocked_locked(self, lab: str, t: int) -> bool:
+        b = self.blocked.get(lab)
+        if b is not None and (b == 0 or b > t):
+            return True
+        lb = self.local_blocked.get(lab)
+        return bool(lb and lb[1] > t and self.fps.get(lab) == lb[0])
+
+    def pick_next(self, failed: str, tried: set[str]) -> str | None:
+        """폴백 목록 맨 앞부터: 실패·시도한 계정이 아니고, 막히지 않았고, 토큰이 있고, 실패 계정과 토큰이 다른 첫 계정."""
+        t = now()
+        with self.lock:
+            bad_toks = {self.tokens[x] for x in self.tokens if x == failed or x in tried or self._blocked_locked(x, t)}
+            for lab in self.order:
+                if lab == failed or lab in tried or self._blocked_locked(lab, t):
+                    continue
+                tok = self.tokens.get(lab)
+                if not tok or tok in bad_toks:  # 막힌 라벨과 토큰이 같은 별칭도 건너뛴다(_cct_svc_pick_next 규칙)
+                    continue
+                return lab
+        return None
+
+    def set_override(self, label: str) -> None:
+        with self.lock:
+            self.override = (label, self.epoch, self.version)
+
+    def wait_change(self, epoch: str, after: int, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        with self.cond:
+            while self.epoch == epoch and self.version <= after:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                self.cond.wait(left)
+
+
+# ── 마스터 (맥) ────────────────────────────────────────────────────────
+class Master:
+    """상태 파일·지갑을 지켜보다가 바뀌면 cct-fallback.sh proxy-snapshot 으로 스냅샷을 받는다.
+
+    지갑 해석은 cct.sh 에만 있다(파이썬으로 다시 짜지 않는다). 이 클래스는 그 출력을 받아 나눠 줄 뿐이다.
+    """
+
+    def __init__(self, cfg: dict, state: State, log: RequestLog):
+        self.cfg = cfg
+        self.state = state
+        self.log = log
+        self.env_file = expand(cfg.get("wallet") or os.environ.get("CCT_ENV_FILE") or "~/.claude/tokens.env")
+        self.fb_script = expand(cfg.get("cct_fallback") or "~/.claude/cct-fallback.sh")
+        self.fb_dir = Path(str(self.env_file) + ".fallback")
+        self.devices_file = self.fb_dir / "proxy-devices"
+        self.peers: dict[str, dict] = {}
+        self.peers_lock = threading.Lock()
+        self.batches: collections.OrderedDict = collections.OrderedDict()
+        self._sig: tuple | None = None
+        self.refresh_lock = threading.Lock()
+
+    def env(self) -> dict:
+        home = os.environ.get("HOME") or str(Path.home())
+        e = {"HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+             "LC_ALL": "C", "CCT_STICKY": "0", "CCT_ENV_FILE": str(self.env_file)}
+        for k in ("CCT_FALLBACK_TEST_PATH_TOOLS", "CCT_FALLBACK_PROBE_SYNC", "CCT_FALLBACK_NOW",
+                  "CCT_FALLBACK_CCT_SH", "CCT_ACTIVE_FILE"):
+            if k in os.environ:
+                e[k] = os.environ[k]
+        if os.environ.get("CCT_FALLBACK_TEST_PATH_TOOLS") == "1":
+            e["PATH"] = os.environ.get("PATH", e["PATH"])
+        return e
+
+    def call(self, *args: str, timeout: int = 20) -> subprocess.CompletedProcess:
+        return subprocess.run([str(self.fb_script), *args], env=self.env(), capture_output=True,
+                              text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def _signature(self) -> tuple:
+        sig = []
+        for p in (self.env_file, self.fb_dir / "proxy", self.fb_dir / "order", self.fb_dir / "blocked",
+                  self.devices_file):
+            try:
+                st = p.stat()
+                sig.append((st.st_mtime_ns, st.st_size, st.st_ino))
+            except OSError:
+                sig.append(None)
+        return tuple(sig)
+
+    def _content_differs(self, snap: dict) -> bool:
+        with self.state.lock:
+            if str(snap.get("epoch")) != self.state.epoch or snap.get("version") != self.state.version:
+                return False
+        norm = State.normalize(snap)
+        return norm is not None and norm != self.state.content()
+
+    def refresh(self, force: bool = False, _retry: bool = False) -> bool:
+        with self.refresh_lock:
+            sig = self._signature()
+            if not force and sig == self._sig:
+                return False
+            try:
+                r = self.call("proxy-snapshot")
+            except (OSError, subprocess.SubprocessError) as e:
+                eprint("스냅샷 실패:", type(e).__name__)
+                return False
+            if r.returncode != 0:
+                eprint("스냅샷 실패: rc", r.returncode, (r.stderr or "").strip()[:200])
+                return False
+            try:
+                snap = json.loads(r.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                eprint("스냅샷 JSON 오류")
+                return False
+            self._sig = self._signature()
+            changed = self.state.apply(snap)
+            if not changed and not _retry and self._content_differs(snap):
+                # cct 밖에서 지갑을 고쳐 version 은 그대로인데 내용이 다르다 - version 을 올리고 다시 읽는다.
+                try:
+                    self.call("proxy-bump")
+                except (OSError, subprocess.SubprocessError):
+                    return False
+                self._sig = None
+                self.refresh_lock.release()
+                try:
+                    return self.refresh(force=True, _retry=True)
+                finally:
+                    self.refresh_lock.acquire()
+            if changed:
+                eprint(f"상태 v{self.state.version} label={self.state.label} ({self.state.reason})")
+            return changed
+
+    def watch(self) -> None:
+        while True:
+            try:
+                self.refresh()
+            except Exception as e:  # 감시 루프는 죽지 않는다
+                eprint("감시 오류:", type(e).__name__)
+            time.sleep(0.5)
+
+    def device_ok(self, device: str, key: str) -> bool:
+        if not DEVICE_RE.match(device or "") or not key:
+            return False
+        h = sha256_hex(key)
+        try:
+            lines = self.devices_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return False
+        ok = False
+        for line in lines:
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0] == device and hmac.compare_digest(parts[1], h):
+                ok = True
+        return ok
+
+    def seen_peer(self, device: str, ip: str, epoch: str | None = None, version: int | None = None) -> None:
+        with self.peers_lock:
+            p = self.peers.setdefault(device, {})
+            p["last_seen"] = now()
+            if epoch is not None and version is not None and version >= 0:
+                p["acked_epoch"] = epoch
+                p["acked"] = version
+
+    def peers_public(self) -> dict:
+        with self.peers_lock:
+            return {k: dict(v) for k, v in self.peers.items()}
+
+    def report_429(self, label: str, at: int, fp: str, v: int) -> None:
+        if not LABEL_RE.match(label) or not FP_RE.match(fp or ""):
+            return
+        try:
+            r = self.call("proxy-429", label, str(at), fp, str(max(v, 0)), timeout=30)
+            if r.returncode != 0:
+                eprint("proxy-429 rc", r.returncode)
+        except (OSError, subprocess.SubprocessError) as e:
+            eprint("proxy-429 실패:", type(e).__name__)
+        self.refresh(force=True)
+
+
+# ── 원격 (마스터 구독) ─────────────────────────────────────────────────
+class Remote:
+    def __init__(self, cfg: dict, state: State):
+        self.cfg = cfg
+        self.state = state
+        self.base = str(cfg["master"]).rstrip("/")
+        self.device = cfg["device"]
+        self.key = cfg.get("device_key") or ""
+        self.logbuf: collections.deque = collections.deque(maxlen=2000)
+        self.log_lock = threading.Lock()
+        self.log_dropped = 0                 # 버퍼가 차서 왼쪽에서 밀려난 줄 수(전송 중인 batch 를 깎는다)
+        self.reports: collections.deque = collections.deque(maxlen=200)
+        self.wake = threading.Event()
+
+    def _req(self, method: str, path: str, body: dict | None = None, timeout: float = 10) -> tuple[int, Any]:
+        u = urllib.parse.urlsplit(self.base)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout)
+        try:
+            data = json.dumps(body).encode() if body is not None else None
+            hdrs = {"X-CCT-Device": self.device, "X-CCT-Key": self.key, "Accept": "application/json"}
+            if data is not None:
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=data, headers=hdrs)
+            r = conn.getresponse()
+            raw = r.read()
+            try:
+                payload = json.loads(raw) if raw else None
+            except ValueError:
+                payload = None
+            return r.status, payload
+        finally:
+            conn.close()
+
+    def poll_loop(self) -> None:
+        backoff = 1.0
+        first = True
+        while True:
+            epoch, after = (self.state.epoch, self.state.version)
+            if first:
+                after = -1
+            q = urllib.parse.urlencode({"epoch": epoch or "-", "after": after, "wait": 0 if first else POLL_WAIT})
+            try:
+                status, payload = self._req("GET", "/_cct/master/state?" + q, timeout=POLL_WAIT + 15)
+            except (OSError, http.client.HTTPException) as e:
+                if self.state.master_status != "offline":
+                    eprint("마스터 연결 끊김:", type(e).__name__)
+                self.state.master_status = "offline"
+                first = True
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+                continue
+            if status == 401:
+                if self.state.master_status != "unauthorized":
+                    eprint("마스터가 기기 키를 거부함(401) - 마지막 상태로 계속")
+                self.state.master_status = "unauthorized"
+                first = True
+                time.sleep(60)
+                continue
+            if status != 200 or not isinstance(payload, dict):
+                self.state.master_status = "offline"
+                first = True
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+                continue
+            backoff = 1.0
+            if self.state.master_status != "connected":
+                eprint("마스터 연결됨")
+            self.state.master_status = "connected"
+            first = False
+            if not payload.get("unchanged"):
+                if self.state.apply(payload):
+                    eprint(f"상태 v{self.state.version} label={self.state.label} ({self.state.reason})")
+                elif not (str(payload.get("epoch")) == self.state.epoch and isinstance(payload.get("version"), int)
+                          and self.state.version >= 0 and payload["version"] <= self.state.version):
+                    # 적용할 수 없는 스냅샷(형식 오류 등) - 바로 다시 묻지 않고 쉰다(마스터 폭주 방지).
+                    # 이미 가진 version 의 재접속 응답은 정상이다 - 그대로 롱폴로 돌아가 적용 확인을 보낸다.
+                    first = True
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
+
+    def ship_loop(self) -> None:
+        while True:
+            self.wake.wait(5)
+            self.wake.clear()
+            if self.state.master_status != "connected":
+                continue
+            while self.reports:
+                rep = self.reports[0]
+                try:
+                    st, _ = self._req("POST", "/_cct/master/report", rep)
+                except (OSError, http.client.HTTPException):
+                    break
+                self.reports.popleft()
+                if st != 200:
+                    eprint("막힘 보고 거부:", st)
+            while self.logbuf:
+                with self.log_lock:
+                    batch = [self.logbuf[i] for i in range(min(200, len(self.logbuf)))]
+                    dropped0 = self.log_dropped
+                try:
+                    st, _ = self._req("POST", "/_cct/master/log", {"batch": self._batch_id(batch), "lines": batch})
+                except (OSError, http.client.HTTPException):
+                    break
+                if st != 200:
+                    break                    # 200 을 받기 전에는 버퍼에서 지우지 않는다(다음 주기에 다시)
+                with self.log_lock:
+                    # 전송 중 넘침으로 이미 밀려난 batch 줄만큼 덜 지운다(뒤에 들어온 안 보낸 줄을 지키기 위해).
+                    n = max(0, len(batch) - (self.log_dropped - dropped0))
+                    for _ in range(n):
+                        if self.logbuf:
+                            self.logbuf.popleft()
+
+    def report_429(self, label: str, at: int, fp: str, v: int) -> None:
+        self.reports.append({"label": label, "status": 429, "at": at, "fp": fp, "v": v})
+        self.wake.set()
+
+    @staticmethod
+    def _batch_id(batch: list) -> str:
+        return hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()[:24]
+
+    def ship_log(self, line: dict) -> None:
+        with self.log_lock:
+            if len(self.logbuf) == self.logbuf.maxlen:
+                self.log_dropped += 1
+            self.logbuf.append(line)
+
+
+# ── 응답 분석(usage·사용률) ───────────────────────────────────────────
+def ratelimit_fields(headers: http.client.HTTPMessage) -> dict:
+    out: dict = {}
+    for w in ("5h", "7d"):
+        u = headers.get(f"anthropic-ratelimit-unified-{w}-utilization")
+        s = headers.get(f"anthropic-ratelimit-unified-{w}-status")
+        r = headers.get(f"anthropic-ratelimit-unified-{w}-reset")
+        try:
+            if u is not None:
+                out[f"u{w}"] = float(u)
+        except ValueError:
+            pass
+        if s and re.match(r"^[a-z_]{1,20}$", s):
+            out[f"s{w}"] = s
+        if r and r.isdigit():
+            out[f"r{w}"] = int(r)
+    return out
+
+
+def quota_rejected(headers: http.client.HTTPMessage) -> bool:
+    """계정 쿼타 소진 429 인가. unified 상태가 rejected 인 창이 있을 때만 그렇다.
+
+    쿼타 헤더가 없는 429(예: Claude Code 신원 없는 OAuth 요청을 upstream 이 rate_limit_error 로 거부)는
+    계정 문제가 아니다 - 막고 넘기면 요청 하나가 모든 계정을 차례로 막고 전역 계정을 옮긴다(2026-12-07 실측)."""
+    for k, v in headers.items():
+        k = k.lower()
+        if k.startswith("anthropic-ratelimit-unified") and k.endswith("status") and v.strip() == "rejected":
+            return True
+    return False
+
+
+def block_until(headers: http.client.HTTPMessage) -> int:
+    """429 응답 헤더로 막힘 해제 시각: 거부(rejected) 창 reset 중 늦은 값 → 통합 reset → retry-after → 지금+30분."""
+    t = now()
+    best = 0
+    for w in ("5h", "7d", "7d_oi", "7d_opus", "7d_sonnet"):
+        if headers.get(f"anthropic-ratelimit-unified-{w}-status") == "rejected":
+            r = headers.get(f"anthropic-ratelimit-unified-{w}-reset") or ""
+            if r.isdigit():
+                best = max(best, int(r))
+    if not best:
+        r = headers.get("anthropic-ratelimit-unified-reset") or ""
+        if r.isdigit():
+            best = int(r)
+    if not best:
+        ra = headers.get("retry-after") or ""
+        if ra.isdigit():
+            best = t + int(ra)
+    return best if best > t else t + BLOCK_DEFAULT
+
+
+def accepts_gzip(value: str) -> bool:
+    """Accept-Encoding 에 q>0 인 gzip(또는 *)이 있는가."""
+    for part in value.split(","):
+        bits = [b.strip() for b in part.split(";")]
+        name = bits[0].lower()
+        if name not in ("gzip", "*"):
+            continue
+        q = 1.0
+        for b in bits[1:]:
+            if b.lower().startswith("q="):
+                try:
+                    q = float(b[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+class UsageScanner:
+    """응답 본문을 그대로 흘려보내면서 usage 만 뽑는다. gzip 이면 사본을 풀어 읽는다(본문은 저장하지 않음).
+
+    SSE: message_start 의 message.usage(입력·캐시), message_delta 의 usage(출력 누적값 - 마지막 값으로 덮어씀).
+    JSON: 끝에서 최상위 usage.
+    """
+
+    def __init__(self, ctype: str, encoding: str):
+        self.kind = "sse" if "text/event-stream" in ctype else ("json" if "json" in ctype else "")
+        self.dec = None
+        if encoding == "gzip":
+            self.dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            self.dec = zlib.decompressobj()
+        elif encoding:
+            self.kind = ""  # br·zstd 등은 읽지 않는다(upstream 에 gzip 만 요청하므로 오지 않아야 한다)
+        self.buf = b""
+        self.json_parts: list[bytes] = []
+        self.json_size = 0
+        self.usage: dict = {}
+        self.broken = False
+
+    def _take(self, u: Any) -> None:
+        if not isinstance(u, dict):
+            return
+        for src, dst in (("input_tokens", "in"), ("output_tokens", "out"),
+                         ("cache_read_input_tokens", "cr"), ("cache_creation_input_tokens", "cw")):
+            v = u.get(src)
+            if isinstance(v, int) and not isinstance(v, bool):
+                self.usage[dst] = v
+
+    def _plain(self, chunk: bytes) -> bytes:
+        if self.dec is None or self.broken:
+            return b"" if self.broken else chunk
+        try:
+            return self.dec.decompress(chunk, 8 << 20)
+        except zlib.error:
+            self.broken = True
+            return b""
+
+    def feed(self, chunk: bytes) -> None:
+        if not self.kind:
+            return
+        data = self._plain(chunk)
+        if self.kind == "sse":
+            self.buf += data
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if line.startswith(b"data:") and b'"usage"' in line:
+                    try:
+                        obj = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "message_start":
+                        self._take((obj.get("message") or {}).get("usage"))
+                    elif obj.get("type") == "message_delta":
+                        self._take(obj.get("usage"))
+            if len(self.buf) > 1 << 20:
+                self.buf = b""
+        elif self.json_size < 4 << 20:
+            self.json_parts.append(data)
+            self.json_size += len(data)
+
+    def finish(self) -> dict:
+        if self.kind == "json" and self.json_parts and self.json_size < 4 << 20:
+            try:
+                obj = json.loads(b"".join(self.json_parts))
+                if isinstance(obj, dict):
+                    self._take(obj.get("usage"))
+            except ValueError:
+                pass
+        return self.usage
+
+
+# ── 로컬 프록시 핸들러 ────────────────────────────────────────────────
+class Proxy:
+    def __init__(self, cfg: dict, state: State, log: RequestLog, master: Master | None, remote: Remote | None):
+        self.cfg = cfg
+        self.state = state
+        self.log = log
+        self.master = master
+        self.remote = remote
+        u = urllib.parse.urlsplit(cfg["upstream"])
+        self.up_scheme = u.scheme or "https"
+        self.up_host = u.hostname or "api.anthropic.com"
+        self.up_port = u.port or (443 if self.up_scheme == "https" else 80)
+        self.up_hostheader = self.up_host if u.port is None else f"{self.up_host}:{u.port}"
+        self.ssl_ctx = ssl.create_default_context()
+
+    def connect(self) -> http.client.HTTPConnection:
+        if self.up_scheme == "https":
+            return http.client.HTTPSConnection(self.up_host, self.up_port, timeout=600, context=self.ssl_ctx)
+        return http.client.HTTPConnection(self.up_host, self.up_port, timeout=600)
+
+    def report_429(self, label: str, fp: str, v: int) -> None:
+        if self.master is not None:
+            threading.Thread(target=self.master.report_429, args=(label, now(), fp, v), daemon=True).start()
+        elif self.remote is not None:
+            self.remote.report_429(label, now(), fp, v)
+
+    def record(self, line: dict) -> None:
+        self.log.write(line)
+        if self.remote is not None:
+            self.remote.ship_log(line)
+
+    def health(self) -> dict:
+        pub = self.state.public()
+        return {"ok": self.state.ok(), "label": pub["label"], "master_label": pub["master_label"],
+                "epoch": pub["epoch"], "version": pub["version"], "device": self.cfg["device"],
+                "master": "local" if self.master is not None else self.state.master_status,
+                "since": self.state.since, "reason": pub["reason"], "pid": os.getpid(), "v": VERSION}
+
+
+def make_handler(px: Proxy):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "cct-proxy"
+        sys_version = ""
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # 기본 접근 로그 끔(경로에 비밀 없음이지만 소음)
+            pass
+
+        def _json(self, code: int, obj: Any, extra: dict | None = None) -> None:
+            data = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _err(self, code: int, etype: str, msg: str) -> None:
+            self._json(code, {"type": "error", "error": {"type": etype, "message": "cct-proxy: " + msg}})
+
+        def _read_body(self) -> bytes | None:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                parts = []
+                while True:
+                    line = self.rfile.readline(65537)
+                    if not line:
+                        return None
+                    try:
+                        n = int(line.split(b";", 1)[0].strip(), 16)
+                    except ValueError:
+                        return None
+                    if n == 0:
+                        while True:
+                            t = self.rfile.readline(65537)
+                            if t in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    parts.append(self.rfile.read(n))
+                    self.rfile.readline(3)
+                return b"".join(parts)
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n > 0 else b""
+
+        def _cred(self) -> str | None:
+            """자격 증명 하나. Bearer 와 x-api-key 가 둘 다 있고 값이 다르면 None(모호함)."""
+            a = self.headers.get("Authorization") or ""
+            bearer = a[7:].strip() if a[:7].lower() == "bearer " else ""
+            xkey = (self.headers.get("x-api-key") or "").strip()
+            if bearer and xkey and not hmac.compare_digest(bearer, xkey):
+                return None
+            return bearer or xkey
+
+        def _loopback(self) -> bool:
+            return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def do_GET(self) -> None:
+            self._any()
+
+        def do_POST(self) -> None:
+            self._any()
+
+        def do_PUT(self) -> None:
+            self._any()
+
+        def do_DELETE(self) -> None:
+            self._any()
+
+        def do_PATCH(self) -> None:
+            self._any()
+
+        def do_HEAD(self) -> None:
+            self._any()
+
+        def _any(self) -> None:
+            path = self.path
+            if path.startswith("/_cct/") and not path.startswith("/_cct/pass/"):
+                return self._internal(path)
+            body = self._read_body()
+            if body is None:
+                return self._err(400, "invalid_request_error", "요청 본문을 읽지 못함")
+            mode = "swap"
+            up_path = path
+            if path.startswith("/_cct/pass/"):
+                mode = "pass"
+                up_path = path[len("/_cct/pass"):]
+            cred = self._cred()
+            if cred is None:
+                return self._err(400, "invalid_request_error", "Authorization 과 x-api-key 가 서로 다름")
+            if cred.startswith("sk-ant-api"):
+                mode = "passthrough"  # API 키는 그 키 주인의 과금이다 - 바꾸지 않고 넘긴다
+            elif mode == "pass":
+                if not px.state.is_wallet_token(cred):
+                    return self._err(401, "authentication_error", "지갑에 없는 자격 증명")
+            elif not px.state.accepts(cred):
+                return self._err(401, "authentication_error", "지갑에 없는 자격 증명")
+            self._forward(mode, up_path, body, cred)
+
+        def _internal(self, path: str) -> None:
+            u = urllib.parse.urlsplit(path)
+            if u.path == "/_cct/healthz" and self.command in ("GET", "HEAD"):
+                return self._json(200, px.health())
+            if u.path == "/_cct/status" and self.command == "GET":
+                if not self._loopback():
+                    return self._err(403, "permission_error", "루프백만")
+                h = px.health()
+                if px.master is not None:
+                    h["peers"] = px.master.peers_public()
+                    with px.state.lock:
+                        h["order"] = list(px.state.order)
+                        h["blocked"] = dict(px.state.blocked)
+                with px.state.lock:
+                    h["local_blocked"] = dict(px.state.local_blocked)
+                return self._json(200, h)
+            return self._err(404, "not_found_error", "없는 경로")
+
+        def _upstream_headers(self, mode: str, tok: str | None, body: bytes) -> dict:
+            conn_named = {x.strip().lower() for x in (self.headers.get("Connection") or "").split(",") if x.strip()}
+            hdrs: dict[str, str] = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in HOP or lk in conn_named or lk in ("content-length", "accept-encoding"):
+                    continue
+                if mode == "swap" and lk in ("authorization", "x-api-key"):
+                    continue
+                hdrs[k] = v
+            hdrs["Host"] = px.up_hostheader
+            # usage 를 읽을 수 있게 gzip 만 받는다(Claude Code 는 br·zstd 도 보낸다 - 2026-12-07 실측).
+            # 클라이언트가 gzip 을 허용하지 않았으면 압축 없이 받는다.
+            hdrs["Accept-Encoding"] = "gzip" if accepts_gzip(self.headers.get("Accept-Encoding") or "") else "identity"
+            if body or self.command in ("POST", "PUT", "PATCH"):
+                hdrs["Content-Length"] = str(len(body))
+            if mode == "swap" and tok:
+                hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                hdrs["Authorization"] = "Bearer " + tok
+                beta_key = next((k for k in hdrs if k.lower() == "anthropic-beta"), None)
+                if beta_key is None:
+                    hdrs["anthropic-beta"] = OAUTH_BETA
+                elif OAUTH_BETA not in [x.strip() for x in hdrs[beta_key].split(",")]:
+                    hdrs[beta_key] = hdrs[beta_key] + "," + OAUTH_BETA
+            return hdrs
+
+        def _forward(self, mode: str, up_path: str, body: bytes, cred: str) -> None:
+            t0 = time.monotonic()
+            model = ""
+            if body[:1] == b"{":
+                try:
+                    m = json.loads(body).get("model")
+                    if isinstance(m, str) and MODEL_RE.match(m):
+                        model = m
+                except (ValueError, AttributeError):
+                    pass
+            tried: set[str] = set()
+            retry_from = ""
+            if mode == "swap":
+                label, tok, pick_v = px.state.current_v()
+                if not tok:
+                    return self._err(503, "api_error", "쓸 계정 토큰이 없음(마스터 상태를 아직 못 받음)")
+            else:
+                label = px.state.label_of_token(cred) or ""
+                tok, pick_v = None, -1
+            while True:
+                conn = px.connect()
+                try:
+                    conn.putrequest(self.command, up_path, skip_host=True, skip_accept_encoding=True)
+                    for hk, hv in self._upstream_headers(mode, tok, body).items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders(body if body else None)
+                    resp = conn.getresponse()
+                except (OSError, http.client.HTTPException) as e:
+                    conn.close()
+                    eprint("upstream 연결 실패:", type(e).__name__)
+                    return self._err(502, "api_error", "upstream 연결 실패")
+                if resp.status == 429 and mode == "swap" and tok and quota_rejected(resp.headers):
+                    raw429 = resp.read()
+                    conn.close()
+                    until = block_until(resp.headers)
+                    fp = fp12(tok)
+                    px.state.mark_blocked(label, fp, until)
+                    px.report_429(label, fp, pick_v)
+                    tried.add(label)
+                    eprint(f"429 label={label} until={until}")
+                    nxt = px.state.pick_next(label, tried)
+                    if nxt:
+                        with px.state.lock:
+                            ntok = px.state.tokens.get(nxt)
+                        if ntok:
+                            px.state.set_override(nxt)
+                            retry_from = retry_from or label
+                            label, tok = nxt, ntok
+                            pick_v = px.state.version
+                            continue
+                    # 쓸 계정이 없다 - 마지막 429 를 그대로 돌려준다.
+                    self._relay_buffered(resp, raw429)
+                    self._log(label, tok, up_path, model, resp, t0, {}, retry_from, mode)
+                    return
+                try:
+                    usage = self._relay_stream(resp)
+                finally:
+                    conn.close()
+                if resp.status == 401 and mode == "swap":
+                    eprint(f"upstream 401 label={label} - 자동 전환하지 않음")
+                self._log(label, tok or (cred if mode == "pass" else None), up_path, model, resp, t0, usage, retry_from, mode)
+                return
+
+        def _resp_headers(self, resp: http.client.HTTPResponse, length: int | None) -> None:
+            self.send_response_only(resp.status, resp.reason)
+            named = {x.strip().lower() for x in (resp.getheader("Connection") or "").split(",") if x.strip()}
+            for k, v in resp.getheaders():
+                if k.lower() in HOP or k.lower() in named or k.lower() == "content-length":
+                    continue
+                self.send_header(k, v)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+        def _relay_buffered(self, resp: http.client.HTTPResponse, raw: bytes) -> None:
+            self._resp_headers(resp, len(raw))
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+            self.wfile.flush()
+
+        def _relay_stream(self, resp: http.client.HTTPResponse) -> dict:
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            enc = (resp.getheader("Content-Encoding") or "").lower().strip()
+            scan = UsageScanner(ctype, enc)
+            clen = resp.getheader("Content-Length")
+            chunked = (resp.getheader("Transfer-Encoding") or "").lower().find("chunked") >= 0
+            length = int(clen) if (clen and clen.isdigit() and not chunked) else None
+            if self.command == "HEAD" or resp.status in (204, 304):
+                self._resp_headers(resp, length if length is not None else 0)
+                self.wfile.flush()
+                return {}
+            self._resp_headers(resp, length)
+            try:
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    scan.feed(chunk)
+                    if length is not None:
+                        self.wfile.write(chunk)
+                    else:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                if length is None:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            except (OSError, http.client.HTTPException):
+                self.close_connection = True
+            return scan.finish()
+
+        def _log(self, label: str, tok: str | None, path: str, model: str, resp: http.client.HTTPResponse,
+                 t0: float, usage: dict, retry_from: str, mode: str) -> None:
+            if not label or mode == "passthrough":
+                return
+            line: dict = {"ts": now(), "label": label, "device": px.cfg["device"], "status": resp.status,
+                          "dur_ms": int((time.monotonic() - t0) * 1000), "mode": mode}
+            p = urllib.parse.urlsplit(path).path
+            if PATH_RE.match(p):
+                line["path"] = p
+            rid = resp.getheader("request-id") or ""
+            if RID_RE.match(rid):
+                line["rid"] = rid
+            if tok:
+                line["fp"] = fp12(tok)
+            if model:
+                line["model"] = model
+            line.update(usage)
+            line.update(ratelimit_fields(resp.headers))
+            if retry_from:
+                line["retry_from"] = retry_from
+            px.record(line)
+
+    return H
+
+
+def make_master_handler(master: Master, state: State, log: RequestLog):
+    class M(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "cct-proxy-master"
+        sys_version = ""
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _json(self, code: int, obj: Any) -> None:
+            data = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _auth(self) -> str | None:
+            dev = self.headers.get("X-CCT-Device") or ""
+            key = self.headers.get("X-CCT-Key") or ""
+            if not DEVICE_RE.match(dev):
+                self._json(400, {"error": "bad device"})
+                return None
+            if not master.device_ok(dev, key):
+                self._json(401, {"error": "unauthorized"})
+                return None
+            return dev
+
+        def do_GET(self) -> None:
+            u = urllib.parse.urlsplit(self.path)
+            if u.path != "/_cct/master/state":
+                return self._json(404, {"error": "not found"})
+            dev = self._auth()
+            if dev is None:
+                return
+            q = urllib.parse.parse_qs(u.query)
+            epoch = (q.get("epoch") or ["-"])[0]
+            try:
+                after = int((q.get("after") or ["-1"])[0])
+                wait = max(0, min(POLL_WAIT, int((q.get("wait") or ["0"])[0])))
+            except ValueError:
+                return self._json(400, {"error": "bad query"})
+            with state.lock:
+                ready = bool(state.epoch) and state.version >= 0
+            if not ready:
+                # 마스터가 아직 유효한 상태를 못 읽었다 - 적용할 수 없는 스냅샷을 주지 않는다(원격은 백오프).
+                return self._json(503, {"error": "master state not ready"})
+            if after >= 0:
+                # 이 요청의 after 는 기기가 이미 적용한 version 이다 - 긴 대기 전에 적용 확인을 남긴다.
+                master.seen_peer(dev, self.client_address[0], epoch, after)
+            if wait:
+                state.wait_change(epoch, after, wait)
+            with state.lock:
+                same = state.epoch == epoch and state.version <= after
+            if same:
+                master.seen_peer(dev, self.client_address[0], epoch, after)
+                return self._json(200, {"epoch": state.epoch, "version": state.version, "unchanged": True})
+            snap = state.snapshot_for_wire()
+            # 적용 확인은 다음 요청의 after 로 받는다(after=-1 재접속 응답을 적용됨으로 치지 않는다)
+            master.seen_peer(dev, self.client_address[0], epoch, after if after >= 0 else None)
+            return self._json(200, snap)
+
+        def _body(self) -> Any:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 2 << 20:
+                return None
+            try:
+                return json.loads(self.rfile.read(n))
+            except ValueError:
+                return None
+
+        def do_POST(self) -> None:
+            u = urllib.parse.urlsplit(self.path)
+            if u.path not in ("/_cct/master/report", "/_cct/master/log"):
+                return self._json(404, {"error": "not found"})
+            dev = self._auth()
+            if dev is None:
+                return
+            body = self._body()
+            if not isinstance(body, dict):
+                return self._json(400, {"error": "bad body"})
+            master.seen_peer(dev, "")
+            if u.path == "/_cct/master/report":
+                label, at, fp, v = body.get("label"), body.get("at"), body.get("fp"), body.get("v")
+                if (body.get("status") != 429 or not isinstance(label, str) or not isinstance(at, int)
+                        or not isinstance(fp, str) or not isinstance(v, int) or isinstance(v, bool)):
+                    return self._json(400, {"error": "bad report"})
+                eprint(f"막힘 보고 device={dev} label={label}")
+                threading.Thread(target=master.report_429, args=(label, at, fp, v), daemon=True).start()
+                return self._json(200, {"ok": True})
+            lines = body.get("lines")
+            batch = body.get("batch")
+            if not isinstance(lines, list) or len(lines) > 200 or not isinstance(batch, str) or not RID_RE.match(batch):
+                return self._json(400, {"error": "bad lines"})
+            key = dev + ":" + batch
+            with master.peers_lock:
+                if key in master.batches:
+                    return self._json(200, {"ok": True, "written": 0, "duplicate": True})
+                master.batches[key] = 1
+                while len(master.batches) > 1000:
+                    master.batches.popitem(last=False)
+            n = 0
+            for raw in lines:
+                c = RequestLog.clean(raw)
+                if c is None:
+                    continue
+                c["device"] = dev
+                log.write(c)
+                n += 1
+            return self._json(200, {"ok": True, "written": n})
+
+    return M
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind 는 socket.getfqdn() 으로 역방향 DNS 를 조회한다 - DNS 가 느린 기기(CI macOS 러너 실측)에서
+        # 수십 초 멈춰 healthz 가 늦게 뜬다. 루프백 주소만 쓰므로 이름 조회 없이 묶는다.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name, self.server_port = str(host), int(port)
+
+
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+
+def serve(cfg: dict) -> int:
+    log_path = cfg.get("log")
+    log = RequestLog(expand(log_path) if log_path else None)
+    is_master = cfg["master"] == "local"
+    state = State(None if is_master else cfg.get("client_key"))
+    master = remote = None
+    if is_master:
+        master = Master(cfg, state, log)
+        master.refresh(force=True)
+        threading.Thread(target=master.watch, daemon=True, name="watch").start()
+    else:
+        remote = Remote(cfg, state)
+        threading.Thread(target=remote.poll_loop, daemon=True, name="poll").start()
+        threading.Thread(target=remote.ship_loop, daemon=True, name="ship").start()
+    px = Proxy(cfg, state, log, master, remote)
+    servers = []
+    for addr in cfg["bind"]:
+        cls = Server6 if ":" in addr else Server
+        servers.append(cls((addr, int(cfg["port"])), make_handler(px)))
+    if master is not None:
+        servers.append(Server(("127.0.0.1", int(cfg["master_port"])), make_master_handler(master, state, log)))
+    for s in servers[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    eprint(f"cct-proxy serve device={cfg['device']} port={cfg['port']} master={'local' if is_master else cfg['master']}")
+    try:
+        servers[0].serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def supervise(args: argparse.Namespace) -> int:
+    backoff = 1.0
+    cmd = [sys.executable, os.path.abspath(__file__), "serve"]
+    if args.config:
+        cmd += ["--config", args.config]
+    while True:
+        t0 = time.monotonic()
+        rc = subprocess.call(cmd)
+        eprint(f"serve 종료 rc={rc} - 다시 띄움")
+        if time.monotonic() - t0 > 60:
+            backoff = 1.0
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 30)
+
+
+def task_cmd(args: argparse.Namespace) -> list[str]:
+    import shutil
+    uvw = args.uv or shutil.which("uvw") or ""
+    if not uvw or not os.path.isabs(uvw):
+        raise SystemExit("uvw 절대 경로를 찾지 못함 - --uv <uvw.exe 경로>로 준다")
+    script = os.path.abspath(__file__)
+    tr = f'"{uvw}" run --script "{script}" supervise'
+    if args.config:
+        tr += f' --config "{os.path.abspath(os.path.expanduser(args.config))}"'
+    return ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", "cct-proxy", "/TR", tr]
+
+
+def install_task(args: argparse.Namespace) -> int:
+    if os.name != "nt":
+        print("install-task 는 Windows 전용 (맥은 cct proxy install)", file=sys.stderr)
+        return 2
+    rc = subprocess.call(task_cmd(args))
+    if rc == 0:
+        # schtasks 기본값은 실행 시간 72시간 제한과 배터리 시 시작 안 함·중지다 - supervise 가 3일 뒤 끊기지 않게 푼다.
+        if subprocess.call(task_settings_cmd()) != 0:
+            print("⚠ 작업 설정(시간 제한·배터리) 변경 실패 - 72시간 뒤 멈출 수 있음", file=sys.stderr)
+        subprocess.call(["schtasks", "/Run", "/TN", "cct-proxy"])
+    return rc
+
+
+def supervise_kill_cmd() -> list[str]:
+    script = os.path.basename(os.path.abspath(__file__))
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + script + "*supervise*' } | "
+          "ForEach-Object { & taskkill.exe /F /T /PID $_.ProcessId | Out-Null }")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+
+
+def task_settings_cmd() -> list[str]:
+    ps = ("$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries "
+          "-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; "
+          "Set-ScheduledTask -TaskName cct-proxy -Settings $s | Out-Null")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+
+
+def uninstall_task(args: argparse.Namespace) -> int:
+    if os.name != "nt":
+        print("uninstall-task 는 Windows 전용", file=sys.stderr)
+        return 2
+    subprocess.call(["schtasks", "/End", "/TN", "cct-proxy"])
+    rc = subprocess.call(["schtasks", "/Delete", "/F", "/TN", "cct-proxy"])
+    # /End 는 작업의 첫 프로세스(uvw)만 끝낸다 - python supervise 가 남아 serve 를 다시 띄운다(실측). 트리째 끝낸다.
+    subprocess.call(supervise_kill_cmd())
+    # supervise 를 끝내도 serve 자식이 남을 수 있다 - healthz 의 pid 로 찾아 끝낸다.
+    try:
+        cfg = load_config(expand(args.config) if args.config else default_config_path())
+        conn = http.client.HTTPConnection("127.0.0.1", int(cfg["port"]), timeout=2)
+        conn.request("GET", "/_cct/healthz")
+        h = json.loads(conn.getresponse().read())
+        pid = h.get("pid")
+        if isinstance(pid, int) and pid > 0 and h.get("device") == cfg["device"]:
+            subprocess.call(["taskkill", "/F", "/PID", str(pid)])
+    except (OSError, ValueError, SystemExit, http.client.HTTPException):
+        pass
+    return rc
+
+
+def status(args: argparse.Namespace) -> int:
+    cfg = load_config(expand(args.config) if args.config else default_config_path())
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(cfg["port"]), timeout=2)
+        conn.request("GET", "/_cct/healthz")
+        r = conn.getresponse()
+        h = json.loads(r.read())
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        if args.json:
+            print(json.dumps({"ok": False, "error": type(e).__name__}))
+        else:
+            print(f"프록시 응답 없음 (127.0.0.1:{cfg['port']}): {type(e).__name__}")
+        return 1
+    if args.json:
+        print(json.dumps(h, ensure_ascii=False))
+    else:
+        print(f"계정 {h.get('label') or '-'}  v{h.get('version')}  마스터 {h.get('master')}  기기 {h.get('device')}  ok={h.get('ok')}")
+    return 0 if h.get("ok") else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cct-proxy")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("serve", "supervise", "status", "install-task", "uninstall-task"):
+        p = sub.add_parser(name)
+        p.add_argument("--config")
+        if name == "status":
+            p.add_argument("--json", action="store_true")
+        if name == "install-task":
+            p.add_argument("--uv", help="uvw.exe 경로(기본 PATH 의 uvw)")
+    a = ap.parse_args(argv)
+    if a.cmd == "serve":
+        return serve(load_config(expand(a.config) if a.config else default_config_path()))
+    if a.cmd == "supervise":
+        return supervise(a)
+    if a.cmd == "status":
+        return status(a)
+    if a.cmd == "install-task":
+        return install_task(a)
+    if a.cmd == "uninstall-task":
+        return uninstall_task(a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

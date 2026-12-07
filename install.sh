@@ -233,6 +233,68 @@ BRIDGE_TMP=""
 trap - EXIT HUP INT TERM
 echo "$bridge_message"
 
+# 로컬 프록시 확보(선택 기능): 설치만 하고 켜지 않는다. 켜기는 `cct proxy install`(docs/proxy-plan.md).
+# 브릿지와 같은 안전 절차.
+PROXY="$DEST/cct-proxy.py"
+PROXY_TMP=""
+PROXY_TMP_OWNED=0
+if [ -e "$PROXY" ] || [ -L "$PROXY" ]; then
+  if [ ! -f "$PROXY" ] || [ -L "$PROXY" ]; then
+    echo "❌ 프록시 경로가 일반 파일이 아닙니다: $PROXY" >&2
+    exit 1
+  fi
+fi
+cleanup_proxy_tmp() {
+  if [ "$PROXY_TMP_OWNED" -eq 1 ] && [ -n "$PROXY_TMP" ] &&
+    [ -f "$PROXY_TMP" ] && [ ! -L "$PROXY_TMP" ]; then
+    rm -f "$PROXY_TMP"
+  fi
+}
+abort_proxy_install() {
+  cleanup_proxy_tmp
+  trap - EXIT HUP INT TERM
+  exit 1
+}
+trap cleanup_proxy_tmp EXIT
+trap abort_proxy_install HUP INT TERM
+PROXY_TMP="$(umask 077; mktemp "$DEST/.cct-proxy.py.install.XXXXXX")"
+case "$PROXY_TMP" in
+  "$DEST"/.cct-proxy.py.install.??????) ;;
+  *)
+    echo "❌ 안전한 프록시 임시 파일을 만들지 못했습니다." >&2
+    exit 1
+    ;;
+esac
+if [ ! -f "$PROXY_TMP" ] || [ -L "$PROXY_TMP" ]; then
+  echo "❌ 프록시 임시 경로가 일반 파일이 아닙니다." >&2
+  exit 1
+fi
+PROXY_TMP_OWNED=1
+if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-proxy.py" ]; then
+  if ! cp "$SRC_DIR/cct-proxy.py" "$PROXY_TMP"; then
+    echo "❌ 프록시 복사에 실패했습니다." >&2
+    exit 1
+  fi
+  proxy_message="✓ 로컬 프록시(로컬 복사, 꺼진 상태 - 켜기: cct proxy install): $PROXY"
+else
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  if ! curl -fsSL "$REPO_RAW/cct-proxy.py" -o "$PROXY_TMP"; then
+    echo "❌ 프록시 다운로드에 실패했습니다." >&2
+    exit 1
+  fi
+  proxy_message="✓ 로컬 프록시(원격 다운로드, 꺼진 상태 - 켜기: cct proxy install): $PROXY"
+fi
+if [ ! -f "$PROXY_TMP" ] || [ -L "$PROXY_TMP" ]; then
+  echo "❌ 프록시 임시 경로가 안전하지 않습니다." >&2
+  exit 1
+fi
+chmod 700 "$PROXY_TMP"
+mv "$PROXY_TMP" "$PROXY"
+PROXY_TMP_OWNED=0
+PROXY_TMP=""
+trap - EXIT HUP INT TERM
+echo "$proxy_message"
+
 # 세션 훅 확보: claude 세션이 열릴 때 어느 cct 라벨로 열렸는지 cct-sessions.jsonl 에 남긴다.
 # 대시보드 계정별 상세가 이 기록으로 사용량을 계정에 귀속한다. 브릿지와 같은 안전 절차.
 HOOK="$DEST/cct-session-hook.sh"

@@ -73,12 +73,16 @@ A `setup-token` is the current mechanism for long-lived use, but its lifetime an
 | `cct fallback order <label>... \| --reset` | Include only the given labels, in that order, and exclude the rest / include everything in name order |
 | `cct fallback switch <label> <run-id>... \| --all` | Force running sessions onto that account (breaks their prompt cache) |
 | `cct fallback unblock <label>` | Clear a block |
+| `cct proxy [state [--json]]` | Local proxy and global account state (optional feature, offline) |
+| `cct proxy use <label>` | Switch the global account on every machine. Refuses a blocked account |
+| `cct proxy pair <machine> --master <URL> --out <file>` / `unpair <machine>` / `devices [--json]` | Issue, revoke, and list remote machine keys |
+| `cct proxy install` / `uninstall` | Register or remove this machine's proxy service (macOS launchd, Linux systemd user) |
 | `cct help` | Built-in help |
 
 Labels use lowercase ASCII letters, digits, and underscores only: `[a-z0-9_][a-z0-9_]*`.<br>
-Subcommand names (including `fallback`) cannot be registered as new labels. Launch a `fallback` label registered earlier with `cct run fallback`.
+Subcommand names (including `fallback` and `proxy`) cannot be registered as new labels. Launch a `fallback` or `proxy` label registered earlier with `cct run <label>`.
 
-**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token, `fallback switch` to a blocked account, a run skipped because it is not running), and `2` usage or label-format error (including unknown or duplicate labels in `fallback order`). Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Four exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`. `cct label-of` returns `0` on a match, `1` on no match (also when the wallet is missing or empty), `2` on a usage error, and `3` when the wallet cannot be read (a symlink or not a regular file). `cct svc-use` returns `0` on success, `1` on failure (no token for the label, the service has no `auth/` or it is a symlink, a write failed, the fallback lock is busy), and `2` on a usage or format error. `cct svc-fallback` is the same (`1` when the target is not a regular file). `cct svc-429` returns `0` when handled (switched, stayed, off, ignored), `1` on failure (unreadable wallet, lock, blocked record, token or assignment write failed), and `2` on a usage or format error.
+**Exit codes** are `0` success, `1` runtime failure (missing account or token, cancellation, storage failure, invalid token, `fallback switch` to a blocked account, a run skipped because it is not running), and `2` usage or label-format error (including unknown or duplicate labels in `fallback order`). Launch commands (`cct`, `cct <label>`, `cct run`) return claude's own exit code. Four exceptions: `cct doctor` returns `1` on any FAIL; `cct check` returns `2` when the token is missing, and all-label mode returns `1` if any label fails; `cct fp`, `cct who`, and `cct usage` report a missing token or failed probe in their output only and return `0`. `cct label-of` returns `0` on a match, `1` on no match (also when the wallet is missing or empty), `2` on a usage error, and `3` when the wallet cannot be read (a symlink or not a regular file). `cct svc-use` returns `0` on success, `1` on failure (no token for the label, the service has no `auth/` or it is a symlink, a write failed, the fallback lock is busy), and `2` on a usage or format error. `cct svc-fallback` is the same (`1` when the target is not a regular file). `cct svc-429` returns `0` when handled (switched, stayed, off, ignored), `1` on failure (unreadable wallet, lock, blocked record, token or assignment write failed), and `2` on a usage or format error. `cct proxy use` returns `0` on success or when that account is already global, `1` on failure (no token, blocked, lock or write failed), and `2` on a format error. `cct proxy pair` returns `1` when `--out` already exists, `unpair` returns `1` for an unknown machine, and `install` returns `1` when uv is not found or the service registration fails.
 
 ### Defaults and environment variables
 
@@ -98,6 +102,8 @@ Subcommand names (including `fallback`) cannot be registered as new labels. Laun
 | `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` | `0` (for claude launched by cct only) | How often Claude Code calls the helper again. `0` re-calls it in the background on every request. Above 0 the retry after a 429 can still go to the old account, so the launch warns |
 | `CCT_FALLBACK_DEBUG` | `0` | `1` writes labels, times, and reasons only (no tokens) to `<wallet>.fallback/debug.log` |
 | `CCT_TOKEN_LOG` | `cct-token-log.jsonl` next to the wallet | Path of the `cct-token.sh` ledger. `off` disables it. Past 5MB it rotates once to `.1` |
+| `CCT_PROXY` | `1` | `0` ignores the local proxy even when it is there (direct + helper) |
+| `CCT_PROXY_CONFIG` | `~/.claude/cct-proxy.json` | Local proxy config path. Without the file, every proxy behavior is off |
 
 - An already-open terminal does not follow a switch made elsewhere; run `cct refresh` in that shell.
 - When applying or clearing an account, cct exports and unsets `ANTHROPIC_OAUTH_TOKEN` alongside `CLAUDE_CODE_OAUTH_TOKEN`, so env-inheriting tools (gjc, aside, ...) follow the active account.
@@ -133,6 +139,33 @@ Known limits:
 - In helper mode the start screen shows "API Usage Billing". Requests still follow the subscription limits (429).
 - The helper re-call behavior is undocumented in Claude Code (measured on 2.1.332, [docs/fallback-spike.md](docs/fallback-spike.md)). A new version can change how well the 3-second delay works.
 
+## Local proxy (optional)
+
+An optional feature that makes runtimes on several machines use one global account. Switching from the dashboard or with `cct proxy use <label>` makes every runtime that goes through the proxy (on the Mac and on other machines) use that account from its next request, without restarting sessions. Without it installed, everything below is off and cct runs the "Account fallback" way above (direct + helper).
+
+```sh
+cct proxy install                  # register the master + local proxy on this Mac (launchd, KeepAlive)
+cct proxy use work                 # switch the global account on every machine
+cct proxy state                    # global account, version, and per-machine applied state
+```
+
+- **Layout.** Each machine runs `cct-proxy.py` (standard library only, `uv run --script`) on `127.0.0.1:8781`. Runtimes point `ANTHROPIC_BASE_URL` at their own machine's proxy. The proxy replaces only the incoming `Authorization` with the global account's token, forwards to `api.anthropic.com`, and streams the response through as it arrives.
+- **Master.** The Mac's proxy doubles as the master (`127.0.0.1:8782`). "Which account now" lives in one place, `<wallet>.fallback/proxy` (epoch, version, label). Remote proxies hold a long-poll out to the master, receive the label and the token set, and keep them in memory only. With no master (the Mac asleep) they keep running on the last account; only switching stops.
+- **429.** When the proxy gets a 429 before sending anything to the client, it resends the same request on the next account in the fallback order (the turn does not fail). It reports to the master, which records the block (same record and probe as the fallback above) and moves every machine's global account to the next one. Only a 429 whose `anthropic-ratelimit-unified-*-status` is `rejected` counts as the account's quota running out. A 429 with no quota headers (for example, upstream rejecting an OAuth request that lacks the Claude Code identity with `rate_limit_error`) is passed back unchanged, with no block and no switch.
+- **Incoming auth.** Only a wallet token (old tokens for 24 hours after a replacement) or the machine's `client_key` is accepted. An `sk-ant-api…` API key is forwarded unchanged (billed to its owner). Anything else gets 401.
+- **Pinned pass-through.** With `http://127.0.0.1:8781/_cct/pass` as the base URL, the incoming wallet token is forwarded unchanged. Services whose account is chosen with `cct svc-use` use this path to keep that account (they do not follow global switches).
+- **Running cct.** When the proxy healthz answers, `cct` and `cct <label>` pass `ANTHROPIC_BASE_URL` to claude and attach no helper (the account is the global one). Otherwise they start the old way. The paths that apply the active account to the shell (shell start, `cct use`, `cct refresh`) also export `ANTHROPIC_BASE_URL` while the proxy is up, so claude, gjc and `claude -p` started from that shell go through it too. Only the value cct set (the one equal to the `CCT_PROXY_URL` marker) is ever removed.
+- **Remote machines.** On the Mac, `cct proxy pair <machine> --master http://<mac tailnet name>:8782 --out <file>` writes a config holding a machine key and a `client_key`; move it to that machine's `~/.claude/cct-proxy.json`. The Mac opens the master to the tailnet with `tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782`. On Windows, `uv run --script cct-proxy.py install-task` (starts at logon, restarted if it dies). Remote runtimes use the `client_key` as the API key and `http://127.0.0.1:8781` as the base URL.
+- **Request log.** `~/.claude/cct-proxy-log.jsonl` (mode `600`) records time, label, token fingerprint, machine, path (no query), request-id, model, usage and the response's utilization headers. No token values or bodies. Remote lines are collected on the master. The dashboard matches this log to conversation logs by request-id, so each message counts for the account that actually served it; requests without a local conversation log (other machines, aside, and so on) show as a "<machine> · 프록시" share. While the proxy runs, utilization comes from the response headers instead of the statusline cache.
+- **Turning it off.** `cct proxy uninstall` (removes the service, keeps the config as `.bak`); for one shell, `export CCT_PROXY=0` then `cct refresh`.
+
+Known limits:
+
+- A remote proxy that restarts while the master is away has no tokens and cannot serve (503). It recovers as soon as the Mac is back.
+- After a proxy restart, a session started with a token that was replaced earlier gets 401. Reopen the session.
+- If the proxy is removed for good after a shell started, plain `claude` in that shell fails to connect. Run `cct refresh` or open a new shell.
+- The Linux systemd service has not been measured on a real machine.
+
 ## Dashboard (optional)
 
 `dashboard/` holds a local web dashboard that shows wallet state on one screen: per-account 5h/7d/7f utilization and reset times, a switch suggestion, `cct doctor` diagnostics, local token and cost totals, and GPT/Grok subscription usage. It is vanilla HTML/CSS/JS plus a standard-library Python server, with no build step and no external resources.
@@ -142,7 +175,7 @@ uv run --script dashboard/server.py --port 8790          # real wallet
 uv run --script dashboard/server.py --fake --port 8799   # fixture mode (zero real probes)
 ```
 
-Clicking an account card opens its detail view: per-window utilization, limit-hit times, per-session and per-request tokens with API-equivalent cost, model and project breakdowns, and where the usage came from. The "where" bar on cards and the detail view splits a window's utilization into the share used before tracking started, per-machine shares (sessions reached over SSH are named by their tailnet machine), sources estimated from the `cct-token.sh` ledger, and the rest (web, app, anything outside cct). Plans without a 5h limit (accounts whose latest probe has no 5h window) are split by the 7-day window and get a plan badge on their card. Accounts are told apart by `~/.claude/cct-session-hook.sh`, which the installer registers under SessionStart in `~/.claude/settings.json`. For every session launched through `cct` it appends `{time, session id, label, origin}` to `~/.claude/cct-sessions.jsonl` (mode `600`); it never writes tokens or conversation content. To skip registration, run `CCT_NO_SESSION_HOOK=1 bash install.sh`. Entering an account's monthly subscription price on the detail page shows this month's API-equivalent cost as a multiple of it. For accounts with a running session, utilization is taken from the statusline cache Claude Code updates on every response (`~/.claude/orca-usage-cache.json`), so no probe calls are made. Only sessions launched with `cct` on this machine are attributed; web, app, and other-machine usage shows up only as utilization.
+Clicking an account card opens its detail view: per-window utilization, limit-hit times, per-session and per-request tokens with API-equivalent cost, model and project breakdowns, and where the usage came from. The "where" bar on cards and the detail view splits a window's utilization into the share used before tracking started, per-machine shares (sessions reached over SSH are named by their tailnet machine, or by its alias when the local table `~/.claude/cct-device-names.json` has one), sources estimated from the `cct-token.sh` ledger, and the rest (web, app, anything outside cct). Plans without a 5h limit (accounts whose latest probe has no 5h window) are split by the 7-day window and get a plan badge on their card. Accounts are told apart by `~/.claude/cct-session-hook.sh`, which the installer registers under SessionStart in `~/.claude/settings.json`. For every session launched through `cct` it appends `{time, session id, label, origin}` to `~/.claude/cct-sessions.jsonl` (mode `600`); it never writes tokens or conversation content. To skip registration, run `CCT_NO_SESSION_HOOK=1 bash install.sh`. Entering an account's monthly subscription price on the detail page shows this month's API-equivalent cost as a multiple of it. For accounts with a running session, utilization is taken from the statusline cache Claude Code updates on every response (`~/.claude/orca-usage-cache.json`), so no probe calls are made. Only sessions launched with `cct` on this machine are attributed; web, app, and other-machine usage shows up only as utilization.
 
 **Outside services.** A service that uses a cct account token (for example the claude CLI a memory server launches) can have its usage attributed to that account with real token counts. The service writes two things under `~/.claude/cct-services/<name>/` (`<name>` is `[a-z0-9_-]{1,32}`, directories `700`, files `600`); the dashboard (path changed with `--services-dir`) reads them and shows the share as `<name> · 서비스` in the "where" bar.
 
@@ -211,13 +244,14 @@ Removing or renaming the active account treats wallet and active-state changes a
 - Portability uses a plaintext wallet. Mode `600` limits ordinary access by other local users, but it does not stop administrators, malware, a compromised user account, or disk theft. Pair it with at-rest encryption such as macOS FileVault, Linux full-disk encryption, or Windows BitLocker.
 - `tokens.env.bak` is as sensitive as the primary wallet. Protect it in backups, snapshots, and diagnostic bundles.
 - For a service chosen with `cct svc-use`, `~/.claude/cct-services/<name>/auth/token` is a second plaintext copy of a wallet token, read by that service (a container, for example). Protect it like the wallet, and remove it with `cct svc-use <name> --clear` when it is not needed.
+- With the local proxy, remote proxies hold account tokens in memory (never on disk). The `device_key` in a machine's config is the key to receive the token set from the master, so protect it like the wallet. If it leaks, revoke it with `cct proxy unpair <machine>` and reissue the account tokens that machine received. The master binds only to `127.0.0.1`; tailnet exposure is only through `tailscale serve --tcp` (never Funnel).
 - On WSL2, keep the wallet under the Linux home directory at `~/.claude`. Avoid `/mnt/c`, where Linux `chmod 600` semantics may be weakened.
 - Do not expose tokens on shared computers, public CI, shell traces (`set -x`), process arguments, or logs. `status` and `doctor` neither print tokens nor validate them over the network.
 - Expiry and server-side revocation are normal operational events. cct does not store OAuth refresh state or reauthenticate automatically, so issue a new setup-token for the affected account.
 
 ## Intentional non-goals
 
-cct is not an OAuth refresh service, proxy, orchestrator, load balancer, GUI, or daemon. It does not pick accounts by utilization. It follows the fallback order the user set, and only on a 429. It also requires neither macOS Keychain nor a separate runtime.
+cct is not an OAuth refresh service, orchestrator, load balancer, or GUI. The local proxy is optional and only hands out the global account the user chose. It does not pick accounts by utilization. It follows the fallback order the user set, and only on a 429. It also requires neither macOS Keychain nor a separate runtime.
 
 ## Tests
 
@@ -229,9 +263,10 @@ shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh 
 zsh -n cct.sh
 bash tests/cct_test.sh all                     # all shell behavior
 uv run --with pytest pytest dashboard/tests -q # dashboard server and screen
+uv run --with pytest pytest tests/proxy_test.py -q   # local proxy (fake upstream, loopback only)
 ```
 
-On 2026-11-27 on macOS, 1,047 of 1,048 shell checks and all 114 dashboard tests passed (the one failure is an existing `runtime` check in an environment whose login shell config changes PATH).<br>
+On 2026-12-07 on macOS, 1,391 of 1,392 shell checks, all 171 dashboard tests, and all 19 proxy tests passed (the one failure is an existing `runtime` check in an environment whose login shell config changes PATH). Windows Task Scheduler registration is checked on real machines only, not in CI.<br>
 GitHub Actions (`.github/workflows/test.yml`) runs the static checks and shell tests on macOS and Ubuntu for every push and PR.<br>
 Pass a suite name, such as `bash tests/cct_test.sh install` or `bash tests/cct_test.sh fallback`, to run only that suite.
 
@@ -242,6 +277,7 @@ Pass a suite name, such as `bash tests/cct_test.sh install` or `bash tests/cct_t
 - **The fallback helper is attached only through `--settings` (2026-11-27).** Putting it in `~/.claude/settings.json` would make the helper override claude started outside cct. Claude Code uses only the last `--settings`, so cct merges yours into one.
 - **Automatic switching only on a 429 (2026-11-27).** A switch breaks the prompt cache, so resets, order changes, and utilization never move a running session. A 401 does not run the StopFailure hook (step 0 measurement), so it is handled by a forced switch.
 - **The helper waits 3 seconds after its first call, with a TTL of 0 (2026-11-27).** On a 429 Claude Code does not call the helper again, and a value from a background re-call is used from the next request. With TTL 0 the helper is re-called in the background on every request; the call made on the request that got the 429 reads, 3 seconds later, the new account the hook wrote, so the first retry already uses it. The first choice, a 1000 ms TTL, skipped the helper when the 429 request came within 1 second of the previous call, and the first retry went to the old account (measured). Accepted cost: a forced switch applies from the second request, and every request starts one helper process that waits 3 seconds (it runs in the background and does not block responses).
+- **A local proxy per machine, the account decided only on the Mac master (2026-12-07).** Quota is shared across machines, so picking the account per machine splits the UI from the quota actually spent (seen with another proxy that runs separately on each machine). The global account is decided in one place and remote machines only receive it. Remote proxies keep tokens in memory only, so a remote machine that restarts without the master cannot serve (the current ssh `cct-token.sh` route also fails without the Mac).<br>The conversation log `requestId` equals the upstream `request-id` (measured), so the dashboard attributes per message.
 - **Not shipped as a Claude Code plugin (2026-09-25).** cct must change shell startup files and environment variables before claude starts, which does not fit the plugin model.
 
 ## Related projects
