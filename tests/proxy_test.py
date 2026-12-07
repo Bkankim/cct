@@ -231,8 +231,15 @@ class Env:
         cfg.update(kw)
         path = self.write_cfg("master.json", cfg)
         proc = self.start(path)
-        wait_until(lambda: health(port)["ok"])
+        self.wait_healthy(port, path)
         return {"port": port, "mport": mport, "proc": proc, "cfg": path}
+
+    def wait_healthy(self, port: int, cfg_path: Path, timeout: float = 30.0) -> None:
+        try:
+            wait_until(lambda: health(port)["ok"], timeout=timeout)
+        except AssertionError:
+            err = Path(str(cfg_path) + ".stderr")
+            raise AssertionError("프록시가 준비되지 않음. stderr:\n" + (err.read_text()[-3000:] if err.exists() else "(없음)"))
 
     def remote(self, up: Upstream, mport: int, dev: str) -> dict:
         out = self.tmp / f"{dev}-pair.json"
@@ -242,7 +249,7 @@ class Env:
         cfg.update({"port": port, "upstream": f"http://127.0.0.1:{up.port}", "log": str(self.tmp / f"{dev}-log.jsonl")})
         path = self.write_cfg(f"{dev}.json", cfg)
         proc = self.start(path)
-        wait_until(lambda: health(port)["ok"])
+        self.wait_healthy(port, path)
         return {"port": port, "proc": proc, "cfg": cfg, "path": path}
 
     def close(self):
