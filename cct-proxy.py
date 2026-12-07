@@ -579,11 +579,11 @@ class Remote:
                     st, _ = self._req("POST", "/_cct/master/log", {"batch": self._batch_id(batch), "lines": batch})
                 except (OSError, http.client.HTTPException):
                     break
+                if st != 200:
+                    break                    # 200 을 받기 전에는 버퍼에서 지우지 않는다(다음 주기에 다시)
                 for _ in batch:
                     if self.logbuf:
                         self.logbuf.popleft()
-                if st != 200:
-                    break
 
     def report_429(self, label: str, at: int, fp: str, v: int) -> None:
         self.reports.append({"label": label, "status": 429, "at": at, "fp": fp, "v": v})
@@ -1101,7 +1101,8 @@ def make_master_handler(master: Master, state: State, log: RequestLog):
                 master.seen_peer(dev, self.client_address[0], epoch, after)
                 return self._json(200, {"epoch": state.epoch, "version": state.version, "unchanged": True})
             snap = state.snapshot_for_wire()
-            master.seen_peer(dev, self.client_address[0], snap["epoch"], snap["version"])
+            # 적용 확인은 다음 요청의 after 로 받는다(after=-1 재접속 응답을 적용됨으로 치지 않는다)
+            master.seen_peer(dev, self.client_address[0], epoch, after if after >= 0 else None)
             return self._json(200, snap)
 
         def _body(self) -> Any:
@@ -1213,7 +1214,10 @@ def supervise(args: argparse.Namespace) -> int:
 
 
 def task_cmd(args: argparse.Namespace) -> list[str]:
-    uvw = args.uv or "uvw"
+    import shutil
+    uvw = args.uv or shutil.which("uvw") or ""
+    if not uvw or not os.path.isabs(uvw):
+        raise SystemExit("uvw 절대 경로를 찾지 못함 - --uv <uvw.exe 경로>로 준다")
     script = os.path.abspath(__file__)
     tr = f'"{uvw}" run --script "{script}" supervise'
     if args.config:

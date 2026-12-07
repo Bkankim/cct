@@ -393,6 +393,8 @@ function cardMenu(a){
     + '<button class="mi" type="button" data-act="check" data-l="'+esc(a.label)+'"'+dis+'>토큰 점검 <span class="mono">cct check</span></button>'
     + '<button class="mi" type="button" data-act="copy" data-l="'+esc(a.label)+'">명령 복사 <span class="mono">cct '+esc(a.label)+'</span></button>'
     + '<div class="sep write-only"></div>'
+    + (PX && PX.installed && PX.epoch && PX.proxy === 'up' && a.token && PX.label !== a.label
+       ? '<button class="mi write-only" type="button" data-act="proxy-use" data-l="'+esc(a.label)+'">전 기기 이 계정으로 <span class="mono">cct proxy use</span></button>' : '')
     + '<button class="mi write-only" type="button" data-act="rename" data-l="'+esc(a.label)+'">이름 변경</button>'
     + (a.isActive ? '' : '<button class="mi write-only" type="button" data-act="hide" data-l="'+esc(a.label)+'">카드 숨기기 <span class="mono">지갑 유지</span></button>')
     + '<button class="mi danger write-only" type="button" data-act="rm" data-l="'+esc(a.label)+'">계정 삭제</button>'
@@ -1260,7 +1262,7 @@ document.addEventListener('click', function(e){
     var pl = b.getAttribute('data-l');
     if(!confirm('모든 기기의 프록시 경유 런타임이 다음 요청부터 '+pl+' 계정을 쓰게 할까요?\n(서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작)')) return;
     return act(null, '전역 계정 → '+pl, function(){
-      return api('/api/proxy/use', {label:pl}).then(function(r){ PX = r.proxy || PX; renderProxy(); return null; });
+      return api('/api/proxy/use', {label:pl}).then(function(r){ PX = r.proxy || PX; renderProxy(); if(S && !menuOpen()) renderCards(); return null; });
     });
   }
   if(a==='svc-use'){
@@ -1465,9 +1467,12 @@ function servicesHtml(svc, accs, write){
 var PX = null;
 function loadProxy(){
   return api('/api/proxy').then(function(r){
+    var was = PX && PX.proxy === 'up' && PX.label;
     PX = r;
     var host = el('proxy-host');
     if(!(host && host.querySelector('details[open]'))) renderProxy();
+    // 카드 메뉴의 "전 기기 이 계정으로" 항목은 전역 계정에 따라 달라진다
+    if(was !== (PX && PX.proxy === 'up' && PX.label) && S && !menuOpen()) renderCards();
   }).catch(function(){ PX = null; renderProxy(); });
 }
 function renderProxy(){
@@ -1482,9 +1487,10 @@ function proxyPeerState(p, px, now){
 }
 var PX_STATE_TEXT = {ok:'적용됨', wait:'대기', off:'끊김'};
 function proxyHtml(px, accs, write, now){
-  if(!px || !px.installed || !px.epoch) return '';
+  // 설치 안 됨·상태 파일 없음·프록시 응답 없음이면 숨긴다(스펙 3절)
+  if(!px || !px.installed || !px.epoch || px.proxy !== 'up') return '';
   var dis = write ? '' : ' disabled';
-  var down = px.proxy !== 'up';
+  var down = false;
   var peers = (px.status && px.status.peers) || {};
   var names = Object.keys(peers).sort();
   var dots = names.map(function(n){

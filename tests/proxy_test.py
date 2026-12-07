@@ -603,3 +603,48 @@ def test_identity_when_client_refuses_gzip(env, up):
         call(m["port"], headers={"Accept-Encoding": acc})
         hl = {k.lower(): v for k, v in up.requests[-1]["headers"].items()}
         assert hl["accept-encoding"] == "identity", acc
+
+
+def test_master_acked_only_from_after(env, up):
+    m = env.master(up)
+    out = env.tmp / "p.json"
+    env.cct("proxy", "pair", "pc8", "--master", "http://x:1", "--out", str(out))
+    key = json.loads(out.read_text())["device_key"]
+    hdr = {"X-CCT-Device": "pc8", "X-CCT-Key": key}
+
+    def get(q):
+        c = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=5)
+        c.request("GET", "/_cct/master/state?" + q, headers=hdr)
+        return json.loads(c.getresponse().read())
+
+    def peer():
+        c = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=3)
+        c.request("GET", "/_cct/status")
+        return json.loads(c.getresponse().read())["peers"]["pc8"]
+
+    snap = get("after=-1&wait=0")
+    assert "tokens" in snap and "acked" not in peer()   # 재접속 응답만으로는 적용됨이 아니다
+    get("epoch=%s&after=%d&wait=0" % (snap["epoch"], snap["version"]))
+    p = peer()
+    assert p["acked"] == snap["version"] and p["acked_epoch"] == snap["epoch"]
+
+
+def test_remote_log_kept_until_master_accepts(env, up):
+    st = cp.State()
+    r = cp.Remote({"master": "http://127.0.0.1:1", "device": "pc9", "device_key": "k"}, st)
+    calls = []
+
+    def fake_req(method, path, body=None, timeout=10):
+        calls.append(path)
+        return (503, None) if len(calls) == 1 else (200, {"ok": True})
+    r._req = fake_req
+    st.master_status = "connected"
+    r.ship_log({"ts": 1, "label": "a"})
+    import threading as _t
+    _t.Thread(target=r.ship_loop, daemon=True).start()
+    r.wake.set()
+    wait_until(lambda: len(calls) >= 1)
+    time.sleep(0.2)
+    assert len(r.logbuf) == 1                            # 503 이면 버퍼에 남는다
+    r.wake.set()
+    wait_until(lambda: len(r.logbuf) == 0, timeout=8)    # 다음 주기에 200 → 비움
