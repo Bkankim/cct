@@ -4573,16 +4573,24 @@ test_proxy(){
     local port pid
     for case in '200|{"ok": true, "label": "beta"}|0' '200|{"ok": false}|1' '500|{"ok": true}|1' '200|nonsense "ok": true|1'; do
       port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
-      python3 - "$port" "${case%%|*}" "$(printf '%s' "$case" | cut -d'|' -f2)" <<'PY' &
-import http.server, sys
-port, code, body = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode()
+      rm -f "$sb/hz.ready"
+      python3 - "$port" "${case%%|*}" "$(printf '%s' "$case" | cut -d'|' -f2)" "$sb/hz.ready" <<'PY' &
+import http.server, socketserver, sys
+port, code, body, ready = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode(), sys.argv[4]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", port), H).handle_request()
+class S(http.server.HTTPServer):
+    def server_bind(self):                      # 역방향 DNS(getfqdn) 없이 - 느린 DNS 러너에서 listen 이 늦어진다
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", port
+srv = S(("127.0.0.1", port), H)
+open(ready, "w").close()
+srv.handle_request()
 PY
-      pid=$!; sleep 0.4
+      pid=$!
+      n=0; while [ ! -e "$sb/hz.ready" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
       printf '{"port": %s}\n' "$port" > "$sb/px.json"
       out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_PROXY_CONFIG="$sb/px.json" CCT_ENV_FILE="$sb/tokens.env" bash --norc -c ". '$REPO/cct.sh'; _cct_px_healthz; echo \"rc=\$? l=\$_cct_px_hlabel\"")"
       chk "healthz [$case]" "rc=${case##*|}" "${out%% *}"
