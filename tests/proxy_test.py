@@ -765,3 +765,11 @@ def test_server_bind_skips_reverse_dns(monkeypatch):
         assert s.server_name == "127.0.0.1" and s.server_port > 0
     finally:
         s.server_close()
+
+
+def test_task_settings_lift_time_limit_and_battery():
+    cmd = cp.task_settings_cmd()
+    ps = cmd[-1]
+    assert cmd[0] == "powershell" and "Set-ScheduledTask -TaskName cct-proxy" in ps
+    assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in ps                 # 기본 72시간 제한 해제
+    assert "-AllowStartIfOnBatteries" in ps and "-DontStopIfGoingOnBatteries" in ps

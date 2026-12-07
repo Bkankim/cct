@@ -1283,8 +1283,18 @@ def install_task(args: argparse.Namespace) -> int:
         return 2
     rc = subprocess.call(task_cmd(args))
     if rc == 0:
+        # schtasks 기본값은 실행 시간 72시간 제한과 배터리 시 시작 안 함·중지다 - supervise 가 3일 뒤 끊기지 않게 푼다.
+        if subprocess.call(task_settings_cmd()) != 0:
+            print("⚠ 작업 설정(시간 제한·배터리) 변경 실패 - 72시간 뒤 멈출 수 있음", file=sys.stderr)
         subprocess.call(["schtasks", "/Run", "/TN", "cct-proxy"])
     return rc
+
+
+def task_settings_cmd() -> list[str]:
+    ps = ("$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries "
+          "-DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; "
+          "Set-ScheduledTask -TaskName cct-proxy -Settings $s | Out-Null")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
 
 
 def uninstall_task(args: argparse.Namespace) -> int:
