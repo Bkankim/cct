@@ -69,6 +69,12 @@ jobs:
           zsh -n cct.sh
           git diff --check
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Run proxy tests
+        run: uv run --with pytest pytest tests/proxy_test.py -q
+
       - name: Run full suite with a clean disable environment
         run: |
           env \

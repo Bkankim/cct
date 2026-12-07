@@ -524,7 +524,11 @@ SHIM
     chk "stdin install launcher is regular" "yes" \
       "$([ -f "$H/.claude/cct.sh" ] && [ ! -L "$H/.claude/cct.sh" ] && echo yes || echo no)"
     chk "stdin install launcher mode 600" "600" "$(wallet_mode "$H/.claude/cct.sh")"
-    chk "stdin install invokes remote fetch path" "4" "$(count_exact "$H/curl.log" called)"   # 폴백 헬퍼·런처·브릿지·세션 훅
+    chk "stdin install invokes remote fetch path" "5" "$(count_exact "$H/curl.log" called)"   # 폴백 헬퍼·런처·브릿지·프록시·세션 훅
+    chk "stdin install proxy is regular" "yes" \
+      "$([ -f "$H/.claude/cct-proxy.py" ] && [ ! -L "$H/.claude/cct-proxy.py" ] && echo yes || echo no)"
+    chk "stdin install proxy mode 700" "700" "$(wallet_mode "$H/.claude/cct-proxy.py")"
+    chk_has "stdin install reports remote proxy" "로컬 프록시(원격 다운로드" "$cap"
     chk "stdin install fallback helper is regular" "yes" \
       "$([ -f "$H/.claude/cct-fallback.sh" ] && [ ! -L "$H/.claude/cct-fallback.sh" ] && echo yes || echo no)"
     chk "stdin install fallback helper mode 700" "700" "$(wallet_mode "$H/.claude/cct-fallback.sh")"
@@ -4404,6 +4408,237 @@ SHIM
   }
 }
 
+# ── 로컬 프록시 (cct proxy, docs/proxy-plan.md) ────────────────────────
+px_mk_claude(){ # $1 bin dir - 받은 인자와 프록시 관련 env 만 남긴다(토큰은 따로)
+  mkdir -p "$1"
+  cat > "$1/claude" <<'SHIM'
+#!/bin/sh
+: > "$FBC_LOG"
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> "$FBC_LOG"; done
+{
+  printf 'BASE=%s\n' "${ANTHROPIC_BASE_URL-<unset>}"
+  printf 'MARK=%s\n' "${CCT_PROXY_URL-<unset>}"
+  printf 'RUN=%s\n' "${CCT_RUN_ID-<unset>}"
+} > "$FBC_LOG.env"
+printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-}" > "$FBC_LOG.tok"
+exit 0
+SHIM
+  chmod 700 "$1/claude"
+}
+
+px_env(){ # $1 sandbox, 나머지 명령
+  local sb="$1"; shift
+  env -i HOME="$sb" PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" CCT_ACTIVE_FILE="$sb/active" \
+    CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh" CCT_PROXY_CONFIG="$sb/px.json" FBC_LOG="$sb/claude.log" \
+    CCT_GJC_WARN=0 CCT_FIX_ONBOARDING=0 CCT_FALLBACK_HELPER_DELAY=0 CCT_FALLBACK_TEST_PATH_TOOLS=1 \
+    CCT_FALLBACK_PROBE_SYNC=1 CCT_SESSIONS_FILE="$sb/s.jsonl" "$@"
+}
+
+px_state(){ cat "$1/tokens.env.fallback/proxy" 2>/dev/null; }
+px_field(){ px_state "$1" | awk -F '\t' -v n="$2" '{ print $n }'; }
+
+test_proxy(){
+  echo "== 로컬 프록시 =="
+  set +u
+  local sb out rc v v2 ep tok n sh d
+  sb="$(mktemp -d)"; fb_setup "$sb"; rm -rf "$sb/tokens.env.fallback"; d="$sb/tokens.env.fallback"
+  px_mk_claude "$sb/bin"; fb_mk_curl "$sb/bin"
+  pxc(){ px_env "$sb" bash --norc -c ". '$REPO/cct.sh'; $1" 2>&1; }
+
+  echo "-- 1: 예약어, 상태 없음"
+  out="$(pxc 'cct proxy')"; rc=$?
+  chk "cct proxy (상태) rc=0" "0" "$rc"
+  chk_has "설정 없음 표시" "없음" "$out"
+  out="$(pxc 'printf "x\n" | cct add proxy')"; rc=$?
+  chk "proxy 는 예약어(add 거부)" "2" "$rc"
+  chk "상태 파일 안 만듦(조회만)" "no" "$([ -e "$d/proxy" ] && echo yes || echo no)"
+
+  echo "-- 2: proxy use - epoch·version·label_since"
+  out="$(pxc 'cct proxy use beta')"; rc=$?
+  chk "use beta rc=0" "0" "$rc"
+  chk "전역 라벨 beta" "beta" "$(px_field "$sb" 3)"
+  ep="$(px_field "$sb" 1)"; v="$(px_field "$sb" 2)"
+  chk "epoch 16자 hex" "yes" "$(printf '%s' "$ep" | grep -Eq '^[0-9a-f]{16}$' && echo yes || echo no)"
+  chk "label_since = version" "$v" "$(px_field "$sb" 4)"
+  chk "사유 use" "use" "$(px_field "$sb" 6)"
+  out="$(pxc 'cct proxy use beta')"
+  chk_has "같은 라벨이면 그대로" "이미" "$out"
+  chk "같은 라벨이면 version 안 바뀜" "$v" "$(px_field "$sb" 2)"
+  out="$(pxc 'cct proxy use nosuch')"; rc=$?
+  chk "토큰 없는 라벨 rc=1" "1" "$rc"
+  out="$(pxc 'cct proxy use BAD')"; rc=$?
+  chk "형식 오류 rc=2" "2" "$rc"
+  printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
+  out="$(pxc 'cct proxy use gamma')"; rc=$?
+  chk "막힌 계정 rc=1" "1" "$rc"
+  chk_has "막힘 안내" "막혀 있음" "$out"
+  rm -f "$d/blocked"
+
+  echo "-- 3: version 을 올리는 길목 - 막힘·order·지갑"
+  v="$(px_field "$sb" 2)"
+  pxc 'cct fallback unblock alpha' >/dev/null  # 막힘 줄 없음 → 쓰기 없음
+  chk "막힘 없을 때 unblock 은 version 그대로" "$v" "$(px_field "$sb" 2)"
+  pxc 'cct fallback order beta alpha' >/dev/null
+  v2="$(px_field "$sb" 2)"
+  chk "order 저장 → version+1" "$((v + 1))" "$v2"
+  chk "order 저장은 라벨 그대로" "beta" "$(px_field "$sb" 3)"
+  pxc 'cct rename beta bravo' >/dev/null
+  chk "전역 라벨 rename 을 따라감" "bravo" "$(px_field "$sb" 3)"
+  chk "rename 사유 wallet" "wallet" "$(px_field "$sb" 6)"
+  pxc 'cct rm bravo --force' >/dev/null
+  chk "전역 라벨 rm → 다음 계정" "alpha" "$(px_field "$sb" 3)"
+  v="$(px_field "$sb" 2)"
+  pxc 'printf "fb-tok-delta\n" | cct add delta' >/dev/null
+  chk "add → version+1(새 토큰 배포)" "$((v + 1))" "$(px_field "$sb" 2)"
+  chk "epoch 는 그대로" "$ep" "$(px_field "$sb" 1)"
+
+  echo "-- 4: proxy-snapshot (설치된 입구로)"
+  out="$(px_env "$sb" "$REPO/cct-fallback.sh" proxy-snapshot)"; rc=$?
+  chk "snapshot rc=0" "0" "$rc"
+  chk_has "snapshot 라벨" '"label":"alpha"' "$out"
+  chk_has "snapshot 토큰(파이프 전용)" '"delta":"fb-tok-delta"' "$out"
+  chk_has "snapshot order 는 포함만(gamma 는 order 저장 때 빠짐)" '"order":["alpha","delta"]' "$out"
+  chk_has "snapshot 토큰은 제외 라벨도(수동 전환용)" '"gamma":"fb-tok-gamma"' "$out"
+  rm -f "$d/proxy"
+  out="$(px_env "$sb" "$REPO/cct-fallback.sh" proxy-snapshot)"
+  chk_has "상태 파일이 없으면 init 으로 만듦" '"reason":"init"' "$out"
+  chk "새 epoch" "yes" "$([ "$(px_field "$sb" 1)" != "$ep" ] && echo yes || echo no)"
+
+  echo "-- 5: proxy-429 네 갈래"
+  pxc 'cct proxy use alpha' >/dev/null
+  fpa="$(pxc '_cct_fb_fp alpha')"
+  v="$(px_field "$sb" 2)"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" 000000000000 "$v"
+  chk "지문 불일치 → 무시(막힘 없음)" "" "$(cat "$d/blocked" 2>/dev/null)"
+  chk "지문 불일치 → 전역 그대로" "alpha" "$(px_field "$sb" 3)"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" "$fpa" "$((v - 1))"
+  chk "보고 version < label_since → 무시" "alpha" "$(px_field "$sb" 3)"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" "$fpa" "$v"; rc=$?
+  chk "proxy-429 rc=0" "0" "$rc"
+  chk "전환: alpha → 다음 계정" "delta" "$(px_field "$sb" 3)"
+  chk "사유 rate_limit" "rate_limit" "$(px_field "$sb" 6)"
+  chk "alpha 막힘 기록" "alpha" "$(awk -F '\t' 'NR==1{print $1}' "$d/blocked")"
+  n="$(wc -l < "$d/blocked" | tr -d ' ')"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" "$fpa" "$(px_field "$sb" 2)"
+  chk "중복 보고: 전역 아님 → 그대로" "delta" "$(px_field "$sb" 3)"
+  chk "중복 보고: 막힘 줄 수 그대로" "$n" "$(wc -l < "$d/blocked" | tr -d ' ')"
+  rm -f "$d/blocked"
+
+  echo "-- 6: 런처 - 비상구와 프록시 분기"
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
+  out="$(pxc '_cct_px_healthz(){ return 1; }; cct alpha --model m')"
+  chk_has "healthz 실패 → 예전 방식 실행" "▶ alpha 로 실행" "$out"
+  chk_has "비상구는 헬퍼 --settings" "ARG=--settings" "$(cat "$sb/claude.log")"
+  chk "비상구는 BASE_URL 없음" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
+  out="$(pxc '_cct_px_healthz(){ _cct_px_hlabel=gamma; return 0; }; cct alpha --model m')"
+  chk_has "healthz 성공 → 프록시 경유" "▶ 프록시 경유 실행 (전역 계정: gamma)" "$out"
+  chk_has "직접 준 라벨이 다르면 안내" "cct proxy use alpha" "$out"
+  chk "프록시 분기는 BASE_URL" "BASE=http://127.0.0.1:18781" "$(sed -n 1p "$sb/claude.log.env")"
+  chk "프록시 분기는 표식" "MARK=http://127.0.0.1:18781" "$(sed -n 2p "$sb/claude.log.env")"
+  chk "프록시 분기는 런 없음" "RUN=<unset>" "$(sed -n 3p "$sb/claude.log.env")"
+  chk_not_has "프록시 분기는 헬퍼 --settings 없음" "ARG=--settings" "$(cat "$sb/claude.log")"
+  chk "프록시 분기도 지갑 토큰을 넘김" "fb-tok-alpha" "$(cat "$sb/claude.log.tok")"
+  out="$(pxc '_cct_px_healthz(){ _cct_px_hlabel=gamma; return 0; }; cct --resume abc')"
+  chk_not_has "프록시 분기는 resume 복원 없음" "마지막 계정" "$out"
+  # 셸에 남은 우리 URL(죽은 프록시)은 비상구에서 claude env 에서 뺀다
+  out="$(pxc 'export ANTHROPIC_BASE_URL=http://127.0.0.1:18781 CCT_PROXY_URL=http://127.0.0.1:18781; _cct_px_healthz(){ return 1; }; CCT_STICKY=0 cct alpha')"
+  chk "비상구는 남은 우리 URL 을 뺌" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
+  out="$(pxc 'export ANTHROPIC_BASE_URL=http://user.example CCT_PROXY_URL=http://127.0.0.1:18781; _cct_px_healthz(){ return 1; }; CCT_STICKY=0 cct alpha')"
+  chk "사용자가 넣은 다른 URL 은 그대로" "BASE=http://user.example" "$(sed -n 1p "$sb/claude.log.env")"
+
+  echo "-- 7: 셸 export/unset 표식 규칙"
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; _cct_px_healthz(){ return 0; }; cct use alpha >/dev/null; echo \"A=\$ANTHROPIC_BASE_URL\"; _cct_px_healthz(){ return 1; }; cct refresh >/dev/null; echo \"B=\${ANTHROPIC_BASE_URL-unset}\"; export ANTHROPIC_BASE_URL=http://mine; cct off >/dev/null; echo \"C=\$ANTHROPIC_BASE_URL\"" 2>&1)"
+    chk_has "[$sh] 살아 있으면 export" "A=http://127.0.0.1:18781" "$out"
+    chk_has "[$sh] 죽으면 unset" "B=unset" "$out"
+    chk_has "[$sh] cct off 는 사용자 URL 보존" "C=http://mine" "$out"
+  done
+  CCT_PROXY_CONFIG="$sb/none.json"
+  out="$(px_env "$sb" env CCT_PROXY_CONFIG="$sb/none.json" bash --norc -c ". '$REPO/cct.sh'; _cct_px_ready && echo READY || echo NOTREADY")"
+  chk "설정 파일 없으면 꺼짐" "NOTREADY" "$out"
+  out="$(px_env "$sb" env CCT_PROXY=0 bash --norc -c ". '$REPO/cct.sh'; _cct_px_healthz(){ return 0; }; _cct_px_ready && echo READY || echo NOTREADY")"
+  chk "CCT_PROXY=0 이면 꺼짐" "NOTREADY" "$out"
+
+  echo "-- 8: healthz 계약 (루프백 가짜 서버)"
+  if command -v python3 >/dev/null 2>&1; then
+    local port pid
+    for case in '200|{"ok": true, "label": "beta"}|0' '200|{"ok": false}|1' '500|{"ok": true}|1' '200|nonsense "ok": true|1'; do
+      port="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+      python3 - "$port" "${case%%|*}" "$(printf '%s' "$case" | cut -d'|' -f2)" <<'PY' &
+import http.server, sys
+port, code, body = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).handle_request()
+PY
+      pid=$!; sleep 0.4
+      printf '{"port": %s}\n' "$port" > "$sb/px.json"
+      out="$(env -i HOME="$sb" PATH=/usr/bin:/bin CCT_PROXY_CONFIG="$sb/px.json" CCT_ENV_FILE="$sb/tokens.env" bash --norc -c ". '$REPO/cct.sh'; _cct_px_healthz; echo \"rc=\$? l=\$_cct_px_hlabel\"")"
+      chk "healthz [$case]" "rc=${case##*|}" "${out%% *}"
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    done
+  fi
+  printf '{"port": 18781}\n' > "$sb/px.json"
+
+  echo "-- 9: pair / unpair / devices"
+  out="$(pxc "cct proxy pair pc-1 --master http://mac:8782 --out '$sb/pc1.json'")"; rc=$?
+  chk "pair rc=0" "0" "$rc"
+  chk "원격 설정 mode 600" "600" "$(wallet_mode "$sb/pc1.json")"
+  key="$(sed -n 's/.*"device_key": "\([0-9a-f]*\)".*/\1/p' "$sb/pc1.json")"
+  chk "기기 키 64 hex" "64" "${#key}"
+  chk_not_has "pair 출력에 키 없음" "$key" "$out"
+  chk_has "client_key 형식" '"client_key": "sk-ant-oat01-cctproxy-' "$(cat "$sb/pc1.json")"
+  chk_not_has "기기 목록에 키 원문 없음" "$key" "$(cat "$d/proxy-devices")"
+  out="$(pxc "cct proxy pair pc-1 --master http://mac:8782 --out '$sb/pc1.json'")"; rc=$?
+  chk "이미 있는 --out 거부" "1" "$rc"
+  chk_has "pair 중복 기기는 교체(한 줄)" "1" "$(grep -c '^pc-1	' "$d/proxy-devices")"
+  out="$(pxc "cct proxy pair 'Bad Name' --master http://mac:8782 --out '$sb/x.json'")"; rc=$?
+  chk "기기 이름 형식 오류 rc=2" "2" "$rc"
+  chk "devices --json" '[{"device":"pc-1","created":' "$(pxc 'cct proxy devices --json' | cut -c1-28)"
+  pxc 'cct proxy unpair pc-1' >/dev/null
+  chk "unpair 뒤 목록 비움" "[]" "$(pxc 'cct proxy devices --json')"
+  out="$(pxc 'cct proxy unpair pc-1')"; rc=$?
+  chk "없는 기기 unpair rc=1" "1" "$rc"
+
+  echo "-- 10: install / uninstall (가짜 launchctl·systemctl)"
+  rm -f "$sb/px.json"
+  mkdir -p "$sb/.claude"; printf '# proxy\n' > "$sb/.claude/cct-proxy.py"
+  printf '#!/bin/sh\necho "$@" >> "%s/svc.log"\n' "$sb" > "$sb/bin/fakesvc"; chmod 700 "$sb/bin/fakesvc"
+  out="$(px_env "$sb" env CCT_PROXY_UV=/usr/bin/true CCT_PROXY_LAUNCHCTL="$sb/bin/fakesvc" CCT_PROXY_SYSTEMCTL="$sb/bin/fakesvc" \
+    CCT_PROXY_PLIST="$sb/la/com.cct.proxy.plist" CCT_PROXY_UNIT="$sb/su/cct-proxy.service" \
+    bash --norc -c ". '$REPO/cct.sh'; cct proxy install" 2>&1)"; rc=$?
+  chk "install rc=0" "0" "$rc"
+  chk "마스터 설정 생성" "yes" "$(grep -q '"master": "local"' "$sb/px.json" && echo yes || echo no)"
+  chk "설정 mode 600" "600" "$(wallet_mode "$sb/px.json")"
+  chk_has "설정에 지갑 절대 경로" "\"wallet\": \"$sb/tokens.env\"" "$(cat "$sb/px.json")"
+  case "$(uname -s)" in
+    Darwin) chk_has "plist 에 uv 절대 경로·KeepAlive" "<string>/usr/bin/true</string>" "$(cat "$sb/la/com.cct.proxy.plist")"
+            chk_has "launchctl bootstrap 호출" "bootstrap" "$(cat "$sb/svc.log")" ;;
+    Linux)  chk_has "unit ExecStart" "ExecStart=/usr/bin/true run --script $sb/.claude/cct-proxy.py serve" "$(cat "$sb/su/cct-proxy.service")"
+            chk_has "systemctl enable" "enable --now" "$(cat "$sb/svc.log")" ;;
+  esac
+  out="$(px_env "$sb" env CCT_PROXY_UV=relative bash --norc -c ". '$REPO/cct.sh'; cct proxy install" 2>&1)"; rc=$?
+  chk "uv 절대 경로가 아니면 rc=1" "1" "$rc"
+  out="$(px_env "$sb" env CCT_PROXY_LAUNCHCTL="$sb/bin/fakesvc" CCT_PROXY_SYSTEMCTL="$sb/bin/fakesvc" \
+    CCT_PROXY_PLIST="$sb/la/com.cct.proxy.plist" CCT_PROXY_UNIT="$sb/su/cct-proxy.service" \
+    bash --norc -c ". '$REPO/cct.sh'; cct proxy uninstall" 2>&1)"; rc=$?
+  chk "uninstall rc=0" "0" "$rc"
+  chk "uninstall 은 설정을 .bak 으로" "yes" "$([ -f "$sb/px.json.bak" ] && [ ! -e "$sb/px.json" ] && echo yes || echo no)"
+  chk "uninstall 은 plist·unit 삭제" "no" "$([ -e "$sb/la/com.cct.proxy.plist" ] || [ -e "$sb/su/cct-proxy.service" ] && echo yes || echo no)"
+
+  echo "-- 11: 토큰 누출 0건(스냅샷 stdout 제외)"
+  n=0
+  for tok in fb-tok-alpha fb-tok-gamma fb-tok-delta; do
+    n=$((n + $(cat "$d/proxy" "$d/proxy-devices" "$d/blocked" "$sb/claude.log" "$sb/claude.log.env" "$sb/px.json.bak" 2>/dev/null | grep -c -- "$tok")))
+  done
+  chk "상태·기기 목록·인자·설정에 토큰 0건" "0" "$n"
+  unset -f pxc
+  rm -rf "$sb"
+}
+
 case "${1:-all}" in
   install) test_install ;;
   cct)     test_cct ;;
@@ -4429,9 +4664,10 @@ case "${1:-all}" in
   hook)   test_session_hook ;;
   install-hook) test_install_hook ;;
   fallback) test_fallback ;;
+  proxy)   test_proxy ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback; test_proxy ;;
+  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|proxy|fixture|all]"; exit 2 ;;
 esac
 
 echo

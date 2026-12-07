@@ -90,8 +90,10 @@ RUN_RE = re.compile(r"^[0-9a-f]{16}$")      # cct 폴백 런 ID
 # cct 예약어(라벨로 쓸 수 없다). use 는 WP1 에서 추가되는 서브커맨드다.
 RESERVED = {
     "help", "ls", "list", "add", "run", "rm", "rename", "status", "doctor",
-    "check", "fp", "who", "usage", "off", "active", "refresh", "use", "fallback",
+    "check", "fp", "who", "usage", "off", "active", "refresh", "use", "fallback", "proxy",
 }
+PROXY_DEVICE_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+PROXY_SUFFIX = " · 프록시"
 
 # statusline 캐시에서 읽어도 되는 최상위 필드만(경로·세션 식별자 노출 금지, PLAN 2.3)
 LIVE_KEYS = ("rate_limits", "model", "context_window", "cost", "version")
@@ -454,6 +456,24 @@ class DashDB:
                 " resets_at INTEGER)")
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            # 로컬 프록시 요청 로그(cct-proxy-log.jsonl) 적재본. rid = upstream request-id = 대화 기록 requestId.
+            # rid 가 없는 줄은 합성 키(uniq)로 넣고 기기 몫에만 센다. 토큰 값·본문은 원래 없다.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS proxy_requests ("
+                " uniq TEXT PRIMARY KEY, rid TEXT, at INTEGER NOT NULL, label TEXT NOT NULL,"
+                " device TEXT, model TEXT, mode TEXT, status INTEGER, input INTEGER, output INTEGER,"
+                " cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER, r7 INTEGER,"
+                " s5 TEXT, s7 TEXT)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_label_at ON proxy_requests(label, at)")
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
+            if "rid" not in cols:
+                # requestId 는 uniq(message.id:requestId)의 뒤쪽 - 한 번 채우고 이후는 add_entries 가 채운다
+                self.conn.execute("ALTER TABLE tokens_entries ADD COLUMN rid TEXT")
+                self.conn.execute(
+                    "UPDATE tokens_entries SET rid = substr(uniq, instr(uniq, ':') + 1)"
+                    " WHERE uniq NOT LIKE 'f:%' AND instr(uniq, ':') > 0")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_rid ON tokens_entries(rid)")
             # 세션 1개의 표시 정보. title 은 Claude Code 가 붙인 세션 제목(ai-title) -
             # 대화 본문은 아니지만 내용을 요약하므로 화면에는 설정(show_titles)이 켜졌을 때만 낸다.
             self.conn.execute(
@@ -568,8 +588,10 @@ class DashDB:
             self.conn.executemany(
                 "INSERT INTO tokens_entries"
                 " (uniq, date, model, input, output, cache_5m, cache_1h,"
-                "  cache_read, cost, at, session, project)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "  cache_read, cost, at, session, project, rid)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                "  CASE WHEN ?1 NOT LIKE 'f:%' AND instr(?1, ':') > 0"
+                "       THEN substr(?1, instr(?1, ':') + 1) END)"
                 " ON CONFLICT(uniq) DO UPDATE SET"
                 # 포크된 서브에이전트 로그는 부모의 마지막 응답을 출력 도중 상태(출력 토큰이 적은 값)로
                 # 같은 키에 담는다 - 출력 토큰이 더 큰 쪽이 완성본이라 그쪽 값으로 바꾼다(2026-11-29 실측).
@@ -667,6 +689,80 @@ class DashDB:
                 " cache_read, cost FROM tokens_entries"
                 " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
                 (*sessions, since)).fetchall()
+
+    def session_entries_rid(self, sessions: list[str], since: int) -> list[tuple]:
+        """session_entries 와 같되 끝에 rid(requestId) 칸을 붙인다."""
+        if not sessions:
+            return []
+        marks = ",".join("?" * len(sessions))
+        with self._lock:
+            return self.conn.execute(
+                "SELECT at, session, project, model, input, output, cache_5m, cache_1h,"
+                " cache_read, cost, rid FROM tokens_entries"
+                " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
+                (*sessions, since)).fetchall()
+
+    # -- 로컬 프록시 요청 로그
+    def proxy_add(self, rows: list[tuple]) -> int:
+        """(uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,
+        u5, u7, r5, r7, s5, s7) 벌크 삽입. 같은 uniq 는 무시한다(다시 읽어도 무해)."""
+        if not rows:
+            return 0
+        with self._lock, self.conn:
+            before = self.conn.total_changes
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO proxy_requests VALUES"
+                " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            return self.conn.total_changes - before
+
+    def proxy_prune(self, before: int) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM proxy_requests WHERE at < ?", (before,))
+
+    def proxy_rid_labels(self, rids: list[str]) -> dict[str, tuple[str, str]]:
+        """rid -> (라벨, 기기). 대화 기록 메시지의 계정을 실제로 보낸 계정으로 맞출 때 쓴다."""
+        out: dict[str, tuple[str, str]] = {}
+        rids = [r for r in rids if r]
+        with self._lock:
+            for i in range(0, len(rids), 500):
+                part = rids[i:i + 500]
+                for rid, label, device in self.conn.execute(
+                        "SELECT rid, label, device FROM proxy_requests WHERE rid IN (%s)"
+                        % ",".join("?" * len(part)), part):
+                    out[rid] = (label, device or "")
+        return out
+
+    def proxy_sessions(self, label: str, since: int) -> list[str]:
+        """프록시가 이 라벨로 보낸 요청이 들어 있는 대화 세션(훅 기록과 다른 계정으로 간 요청 포함)."""
+        with self._lock:
+            return [r[0] for r in self.conn.execute(
+                "SELECT DISTINCT t.session FROM proxy_requests p JOIN tokens_entries t ON t.rid = p.rid"
+                " WHERE p.label = ? AND p.at >= ? AND t.session IS NOT NULL", (label, since))]
+
+    def proxy_unmatched(self, label: str, since: int) -> list[tuple]:
+        """이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청). pass 모드는 서비스 기록이 센다."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write"
+                " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
+                " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
+                " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
+                "      + COALESCE(p.cache_write, 0)) > 0 ORDER BY p.at", (label, since)).fetchall()
+
+    def proxy_latest(self, since: int) -> dict[str, tuple]:
+        """라벨별 마지막 사용률 줄: label -> (at, u5, u7, r5, r7, s5, s7)."""
+        out: dict[str, tuple] = {}
+        with self._lock:
+            for row in self.conn.execute(
+                    "SELECT label, at, u5, u7, r5, r7, s5, s7 FROM proxy_requests"
+                    " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY at", (since,)):
+                out[row[0]] = row[1:]
+        return out
+
+    def proxy_last_at(self) -> int | None:
+        with self._lock:
+            row = self.conn.execute("SELECT MAX(at) FROM proxy_requests").fetchone()
+        return row[0] if row and row[0] else None
 
     def tokens_report(self, days: int) -> list[tuple]:
         """날짜 x 모델 집계 행. cost 합계와 '비용 미상' 엔트리 수를 함께 돌려준다."""
@@ -1014,6 +1110,100 @@ def load_token_ledger(path: str | Path) -> list[dict]:
 ORIGIN_LOCAL = "Mac 직접"
 ORIGIN_UNKNOWN = "Mac (출처 기록 전)"
 TAILSCALE_BINS = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+
+
+def _proxy_int(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _proxy_float(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10 else None
+
+
+def proxy_row(obj: Any) -> tuple | None:
+    """프록시 로그 한 줄 -> proxy_requests 행. 형식이 어긋나면 None(그 줄만 버림)."""
+    if not isinstance(obj, dict):
+        return None
+    at, label = obj.get("ts"), obj.get("label")
+    if not isinstance(at, int) or isinstance(at, bool) or not isinstance(label, str) or not LABEL_RE.match(label):
+        return None
+    rid = obj.get("rid") if isinstance(obj.get("rid"), str) and re.match(r"^[A-Za-z0-9_-]{1,80}$", obj["rid"]) else None
+    device = obj.get("device") if isinstance(obj.get("device"), str) and PROXY_DEVICE_RE.match(obj["device"]) else ""
+    model = obj.get("model") if isinstance(obj.get("model"), str) and re.match(r"^[A-Za-z0-9._:-]{1,80}$", obj["model"]) else None
+    mode = obj.get("mode") if obj.get("mode") in ("swap", "pass") else "swap"
+    s5 = obj.get("s5h") if isinstance(obj.get("s5h"), str) and re.match(r"^[a-z_]{1,20}$", obj["s5h"]) else None
+    s7 = obj.get("s7d") if isinstance(obj.get("s7d"), str) and re.match(r"^[a-z_]{1,20}$", obj["s7d"]) else None
+    uniq = "r:" + rid if rid else "n:" + hashlib.sha1(
+        json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()
+    return (uniq, rid, at, label, device, model, mode, _proxy_int(obj.get("status")),
+            _proxy_int(obj.get("in")), _proxy_int(obj.get("out")), _proxy_int(obj.get("cr")),
+            _proxy_int(obj.get("cw")), _proxy_float(obj.get("u5h")), _proxy_float(obj.get("u7d")),
+            _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7)
+
+
+def proxy_ingest(db: "DashDB", path: str | Path) -> int:
+    """프록시 로그를 증분 적재한다. meta 에 (inode, offset)을 남기고, 회전(inode 바뀜)이면
+    .1 의 inode 가 저장한 것과 같을 때만 그 offset 부터, 아니면 .1 전체를 먼저 읽는다. 다시 읽어도 uniq 로 무해."""
+    p = Path(path).expanduser()
+    key = "proxy_log_pos:" + str(p)
+    try:
+        ino, off = (int(x) for x in (db.meta_get(key) or "0:0").split(":"))
+    except ValueError:
+        ino, off = 0, 0
+    try:
+        st = p.stat()
+    except OSError:
+        return 0
+    if p.is_symlink():
+        return 0
+    added = 0
+
+    def read_from(fp: Path, start: int) -> tuple[int, int]:
+        rows, pos = [], start
+        try:
+            with open(fp, "rb") as fh:
+                fh.seek(start)
+                for raw in fh:
+                    if not raw.endswith(b"\n"):
+                        break               # 쓰는 중인 마지막 줄은 다음에
+                    pos += len(raw)
+                    try:
+                        row = proxy_row(json.loads(raw))
+                    except ValueError:
+                        row = None
+                    if row:
+                        rows.append(row)
+        except OSError:
+            return 0, start
+        return db.proxy_add(rows), pos
+
+    if ino and ino != st.st_ino:
+        old = Path(str(p) + ".1")
+        try:
+            ost = old.stat()
+            start = off if ost.st_ino == ino and off <= ost.st_size else 0
+            n, _ = read_from(old, start)
+            added += n
+        except OSError:
+            pass
+        off = 0
+    if off > st.st_size:
+        off = 0                              # 그 자리에서 잘렸다
+    n, off = read_from(p, off)
+    added += n
+    db.meta_set(key, "%d:%d" % (st.st_ino, off))
+    return added
+
+
+def proxy_config(path: str | Path | None) -> dict:
+    """cct-proxy.json 에서 대시보드가 쓰는 값만(log, wallet). 없거나 깨졌으면 빈 dict."""
+    if not path:
+        return {}
+    try:
+        cfg = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def tailnet_names(data: dict) -> dict[str, str]:
@@ -1425,10 +1615,12 @@ class Cct:
     """
 
     def __init__(self, cct_path: str | Path, home: str | Path | None = None,
-                 services_dir: str | Path | None = None):
+                 services_dir: str | Path | None = None, proxy_config: str | Path | None = None):
         self.cct_path = str(cct_path)
         self.home = str(home or Path.home())
         self.fake = False
+        # 로컬 프록시 설정. wallet 이 적혀 있으면 cct 호출도 그 지갑을 본다(마스터가 보는 상태에 쓰이게).
+        self.proxy_config = str(Path(proxy_config).expanduser()) if proxy_config else None
         # cct svc-use/svc-ls 가 볼 서비스 폴더. 대시보드 --services-dir 과 같은 값을 펼쳐서 넘긴다.
         self.services_dir = str(Path(services_dir).expanduser()) if services_dir else None
 
@@ -1442,7 +1634,17 @@ class Cct:
             "TERM": "dumb",
             "CCT_STICKY": "0",
             **({"CCT_SERVICES_DIR": self.services_dir} if self.services_dir else {}),
+            **self._proxy_env(),
         }
+
+    def _proxy_env(self) -> dict:
+        if not self.proxy_config:
+            return {}
+        env = {"CCT_PROXY_CONFIG": self.proxy_config}
+        wallet = proxy_config(self.proxy_config).get("wallet")
+        if isinstance(wallet, str) and wallet.startswith("/"):
+            env["CCT_ENV_FILE"] = wallet
+        return env
 
     def build_env(self, env_extra: dict | None = None) -> dict:
         """clean env 에 호출별 덮어쓰기를 적용한다. 값이 None 이면 그 키를 뺀다."""
@@ -1569,6 +1771,14 @@ class Cct:
     def svc_fallback(self, name: str, on: bool) -> CctResult:
         return self.run(["svc-fallback", name, "on" if on else "off"])
 
+    # -- 로컬 프록시 전역 계정(오프라인). 응답에 토큰은 없다.
+    def proxy_state(self) -> tuple[dict | None, CctResult]:
+        r = self.run(["proxy", "state", "--json"])
+        return parse_json_tail(r.out), r
+
+    def proxy_use(self, label: str) -> CctResult:
+        return self.run(["proxy", "use", label])
+
 
 class FakeCct(Cct):
     """픽스처 기반 가짜 cct. run() 만 갈아끼워 파서·상위 로직은 실경로와 같은 길을 탄다.
@@ -1624,6 +1834,12 @@ class FakeCct(Cct):
         }
         self.fb_runs: list[dict] = []
         self.svc: dict[str, str | None] = {"memsvc": self.order[0] if self.order else None}
+        # 로컬 프록시 픽스처: 전역 계정 + 기기 2개(하나는 적용됨, 하나는 끊김). 중립 기기 이름.
+        self.proxy_installed = True
+        self.proxy = {"epoch": "0f1e2d3c4b5a6978", "version": 7, "label": self.order[0] if self.order else "",
+                      "label_since": 5, "updated": now - 600, "reason": "use"}
+        self.proxy_peers = {"pc-one": {"last_seen": now - 3, "acked_epoch": "0f1e2d3c4b5a6978", "acked": 7},
+                            "pc-two": {"last_seen": now - 7200, "acked_epoch": "0f1e2d3c4b5a6978", "acked": 4}}
         self.svc_fb: set[str] = set()
         for r in fb.get("runs", []):
             self.fb_runs.append({
@@ -1744,7 +1960,37 @@ class FakeCct(Cct):
             return self._svc_use(rest)
         if cmd == "svc-fallback":
             return self._svc_fallback(rest)
+        if cmd == "proxy":
+            return self._proxy(rest)
         return 2, "", "알 수 없는 명령"
+
+    def _proxy(self, rest: list[str]) -> tuple[int, str, str]:
+        if rest == ["state", "--json"]:
+            if not self.proxy_installed:
+                return 0, json.dumps({"installed": False, "proxy": "down", "epoch": "", "version": 0,
+                                      "label": "", "label_since": 0, "updated": 0, "reason": "",
+                                      "status": None}) + "\n", ""
+            p = dict(self.proxy)
+            status = {"ok": True, "label": p["label"], "master_label": p["label"], "epoch": p["epoch"],
+                      "version": p["version"], "device": "mac", "master": "local",
+                      "peers": json.loads(json.dumps(self.proxy_peers))}
+            return 0, json.dumps(dict(p, installed=True, proxy="up", status=status)) + "\n", ""
+        if len(rest) == 2 and rest[0] == "use":
+            label = rest[1]
+            if not valid_label(label):
+                return 2, "", "❌ 라벨 형식 오류"
+            if label not in self.accounts or not self.accounts[label]["has_token"]:
+                return 1, "", "❌ '%s' 토큰 없음" % label
+            b = self.fb_blocked.get(label)
+            if b and (b["until"] == 0 or b["until"] > now_i()):
+                return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
+            if self.proxy["label"] == label:
+                return 0, "이미 전역 계정이 '%s'\n" % label, ""
+            v = self.proxy["version"] + 1
+            self.proxy.update({"version": v, "label": label, "label_since": v, "updated": now_i(), "reason": "use"})
+            self.proxy_peers["pc-one"].update({"acked": v, "last_seen": now_i()})
+            return 0, "✓ 전역 계정 → %s (v%d)\n" % (label, v), ""
+        return 2, "", "사용법: cct proxy ..."
 
     # 픽스처 서비스 하나(중립 이름). 지정 상태만 메모리에 둔다.
     def _svc_ls(self, rest: list[str]) -> tuple[int, str, str]:
@@ -2249,8 +2495,12 @@ class App:
                  scanner: TokenScanner | None = None, notifier=None,
                  providers=None, sessions_file: str | Path | None = None,
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
-                 tokens_enabled: bool = True, services_dir: str | Path | None = None):
+                 tokens_enabled: bool = True, services_dir: str | Path | None = None,
+                 proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None):
         self.cct = cct
+        # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
+        self.proxy_log = Path(proxy_log).expanduser() if proxy_log else None
+        self.proxy_config_path = Path(proxy_config_path).expanduser() if proxy_config_path else None
         self.sessions_file = sessions_file     # cct-session-hook.sh 기록 (계정별 귀속)
         self.services_dir = services_dir       # 외부 서비스 기록 폴더 (sessions.jsonl 로 귀속)
         self.peers = peers or PeerNames()      # 접속 출처 IP -> 테일넷 기기 이름
@@ -2307,6 +2557,10 @@ class App:
         # wait 가 먼저 오므로 기동 직후에는 어떤 프로브도 실행되지 않는다.
         while not self._stop.wait(self._auto_tick):
             try:
+                self._proxy_tick()
+            except Exception as exc:                      # 스케줄러는 죽지 않는다
+                log.warning("프록시 로그 반영 실패: %s", type(exc).__name__)
+            try:
                 self._passive_tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("statusline 반영 실패: %s", type(exc).__name__)
@@ -2329,6 +2583,9 @@ class App:
         statusline 엔 5h·7d 만 있으므로 7d_oi 등 다른 창은 마지막 프로브 값을 유지한다.
         """
         if not self.sessions_file:
+            return
+        if self._proxy_active():
+            # 프록시가 돌면 statusline 의 라벨 추정(세션 시작 라벨)이 전환 뒤 틀린다 - 프록시 로그만 쓴다
             return
         try:
             st = self.live_file.stat()
@@ -2372,6 +2629,45 @@ class App:
         self.db.record_usage(label, usage, at=at)
         self._update_alerts(label, usage)
         self.state.save()
+
+    def _proxy_active(self) -> bool:
+        if self.proxy_log is None or self.proxy_config_path is None or not self.proxy_config_path.exists():
+            return False
+        last = self.db.proxy_last_at()
+        return bool(last and now_i() - last <= LIVE_STALE_SEC)
+
+    def _proxy_tick(self) -> None:
+        """프록시 요청 로그를 DB 에 적재하고, 라벨별 마지막 응답 사용률을 그 라벨에 반영한다(실호출 없음)."""
+        if self.proxy_log is None:
+            return
+        added = proxy_ingest(self.db, self.proxy_log)
+        if not added:
+            return
+        self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
+        known = {e["label"] for e in self.snapshot()[2] if e["has_token"]}
+        changed = False
+        for label, (at, u5, u7, r5, r7, s5, s7) in self.db.proxy_latest(now_i() - LIVE_STALE_SEC).items():
+            if label not in known:
+                continue
+            acc = self.state.account(label)
+            if isinstance(acc.get("usage_at"), int) and acc["usage_at"] >= at:
+                continue
+            prev = acc.get("usage")
+            usage = dict(prev) if isinstance(prev, dict) else {}
+            windows = dict(usage.get("windows") or {})
+            for key, u, r, st in (("5h", u5, r5, s5), ("7d", u7, r7, s7)):
+                if u is not None and r is not None:
+                    windows[key] = {"utilization": u, "reset": r,
+                                    "status": st or ("rejected" if u >= 1 else "allowed")}
+            if not any(k in windows for k in ("5h", "7d")):
+                continue
+            usage.update({"label": label, "state": "ok", "windows": windows, "source": "proxy"})
+            self.state.set_usage(label, usage, at=at)
+            self.db.record_usage(label, usage, at=at)
+            self._update_alerts(label, usage)
+            changed = True
+        if changed:
+            self.state.save()
 
     # -- 읽기 스냅샷(status/doctor/ls, 5초 캐시)
     def snapshot(self, force: bool = False) -> tuple[dict, dict, list]:
@@ -2790,6 +3086,24 @@ class App:
             return self._cct_err(r)
         return 200, {"ok": True, "fallback": data}
 
+    def api_proxy(self) -> tuple[int, dict]:
+        data, r = self.cct.proxy_state()
+        if r.rc != 0 or data is None:
+            return self._cct_err(r)
+        return 200, data
+
+    def api_proxy_use(self, body: dict) -> tuple[int, dict]:
+        label, err = self._require_label(body, existing=True)
+        if err:
+            return err
+        r = self.cct.proxy_use(label)
+        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.save()
+        if r.rc != 0:
+            return self._cct_err(r)
+        data, _ = self.cct.proxy_state()
+        return 200, {"ok": True, "message": r.message, "proxy": data}
+
     def api_services(self) -> tuple[int, dict]:
         rows, r = self.cct.svc_ls()
         if rows is None:
@@ -2930,10 +3244,14 @@ class App:
     def _session_requests(self, label: str, session: str, days: int) -> dict:
         """세션 1개에서 이 계정에 귀속된 요청 목록(대화 내용 없이 토큰·비용만)."""
         marks, _origins, _host = self.session_marks()
+        rows = self.db.session_entries_rid([session], now_i() - days * 86400)
+        prox = self.db.proxy_rid_labels([r[10] for r in rows])
         reqs = []
         for (at, _sid, _project, model, i, o, c5m, c1h, cr,
-             cost) in self.db.session_entries([session], now_i() - days * 86400):
-            if session not in marks or label_at(marks[session], at) != label:
+             cost, rid) in rows:
+            # 프록시가 실제로 보낸 계정이 있으면 그것, 없으면 세션 훅 기록(시작 라벨)
+            got = prox[rid][0] if rid in prox else (label_at(marks[session], at) if session in marks else None)
+            if got != label:
                 continue
             reqs.append({"at": at, "model": model, "input": int(i or 0),
                          "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
@@ -2958,11 +3276,17 @@ class App:
         svc_floor = min(win_floor, month0) - 86400
         mine = [sid for sid, m in marks.items() if any(lbl == label for _, lbl in m)
                 and (sid in host_ids or m[-1][0] >= svc_floor)]
+        # 프록시가 이 계정으로 보낸 요청이 든 세션(다른 계정으로 시작했어도)
+        mine = sorted(set(mine) | set(self.db.proxy_sessions(label, min(win_floor, month0))))
+        rows = self.db.session_entries_rid(mine, min(win_floor, month0))
+        prox = self.db.proxy_rid_labels([r[10] for r in rows])
         msgs, win_msgs = [], []
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
-             cost) in self.db.session_entries(mine, min(win_floor, month0)):
-            if label_at(marks[sid], at) != label:
+             cost, rid) in rows:
+            # 메시지 계정: 프록시 로그(실제로 보낸 계정)가 있으면 그것, 없으면 세션 훅 기록
+            got = prox[rid][0] if rid in prox else (label_at(marks[sid], at) if sid in marks else None)
+            if got != label:
                 continue
             if at >= month0:
                 month_cost += float(cost or 0.0)
@@ -2979,6 +3303,25 @@ class App:
             win_msgs.append(m)
             if at >= since:
                 msgs.append(m)
+        # 이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청)은 "<기기> · 프록시" 몫으로
+        for (at, device, model, i, o, cr, cw) in self.db.proxy_unmatched(label, min(win_floor, month0)):
+            tokens = {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0),
+                      "cache_1h": 0, "cache_read": int(cr or 0)}
+            cost = entry_cost(model or "", tokens, None) or 0.0
+            if at >= month0:
+                month_cost += cost
+            if at < win_floor:
+                continue
+            dev = device or "?"
+            m = {"at": at, "session": "proxy:" + dev, "project": "-", "pre_tracking": False,
+                 "origin": dev + PROXY_SUFFIX, "model": model or "?", "input": tokens["input"],
+                 "output": tokens["output"], "cache_create": tokens["cache_5m"],
+                 "cache_read": tokens["cache_read"], "cost": cost}
+            win_msgs.append(m)
+            if at >= since:
+                msgs.append(m)
+        win_msgs.sort(key=lambda m: m["at"])
+        msgs.sort(key=lambda m: m["at"])
 
         def blank(**keys) -> dict:
             return dict(keys, requests=0, input=0, output=0, cache_create=0,
@@ -3008,7 +3351,7 @@ class App:
         summary["sessions"] = len(sessions)
         limits, win_limits = [], []
         for at, sid, kind, resets in self.db.session_limit_events(mine, win_floor):
-            if label_at(marks[sid], at) != label:
+            if sid not in marks or label_at(marks[sid], at) != label:
                 continue
             ev = {"at": at, "session": sid, "kind": kind, "resets_at": resets}
             win_limits.append(ev)
@@ -3295,7 +3638,7 @@ class App:
 
 WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename", "/api/hide", "/api/card-order",  # X-CCT-Write: 1 필요
                "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock",
-               "/api/svc-use", "/api/svc-fallback"}
+               "/api/svc-use", "/api/svc-fallback", "/api/proxy/use"}
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -3438,6 +3781,10 @@ class Handler(BaseHTTPRequestHandler):
             code, payload = self.app.api_fallback()
             self._send(code, payload)
             return
+        if path == "/api/proxy":
+            code, payload = self.app.api_proxy()
+            self._send(code, payload)
+            return
         if path == "/api/services":
             code, payload = self.app.api_services()
             self._send(code, payload)
@@ -3494,6 +3841,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = app.api_svc_use(body)
             elif path == "/api/svc-fallback":
                 code, payload = app.api_svc_fallback(body)
+            elif path == "/api/proxy/use":
+                code, payload = app.api_proxy_use(body)
             elif path == "/api/settings":
                 code, payload = app.api_settings(body)
             elif path == "/api/tokens/scan":
@@ -3708,6 +4057,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="cct-session-hook.sh 가 남기는 세션->라벨 기록 (계정별 상세)")
     p.add_argument("--services-dir", default="~/.claude/cct-services",
                    help="외부 서비스 기록 폴더 (기본 ~/.claude/cct-services, README '대시보드')")
+    p.add_argument("--proxy-config", default="~/.claude/cct-proxy.json",
+                   help="로컬 프록시 설정 (기본 ~/.claude/cct-proxy.json, 요청 로그 경로·지갑을 여기서 읽음)")
     p.add_argument("--no-tokens", action="store_true",
                    help="JSONL 토큰 스캔 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
@@ -3750,7 +4101,7 @@ def main(argv: list[str] | None = None) -> int:
         default_live = fixtures / "orca-usage-cache.json"
         default_db = Path("~/.claude/cct-dash-data.fake.sqlite3").expanduser()
     else:
-        cct = Cct(args.cct, services_dir=args.services_dir)
+        cct = Cct(args.cct, services_dir=args.services_dir, proxy_config=args.proxy_config)
         default_state = Path("~/.claude/cct-dash-state.json").expanduser()
         default_live = Path("~/.claude/orca-usage-cache.json").expanduser()
         default_db = Path("~/.claude/cct-dash-data.sqlite3").expanduser()
@@ -3790,6 +4141,9 @@ def main(argv: list[str] | None = None) -> int:
         tokens_enabled=args.fake or not args.no_tokens,
         peers=PeerNames(FAKE_PEERS) if args.fake else None,
         services_dir=None if args.fake else args.services_dir,
+        proxy_log=None if args.fake else (proxy_config(args.proxy_config).get("log")
+                                          or "~/.claude/cct-proxy-log.jsonl"),
+        proxy_config_path=None if args.fake else args.proxy_config,
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,

@@ -5,7 +5,7 @@
 // 2026-10-23 Bento 그리드: 히어로 타일(비용·알림·추천·리셋 임박·진단 요약)을 더하고, 모션은 값이 바뀐 요소에만 건다.
 (function(){
 var M = 60e3, H = 3600e3, D = 86400e3;
-var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use','fallback'];
+var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use','fallback','proxy'];
 var WARN_AT = 65, CRIT_AT = 90;   // 사용률 임계 기본값 - 서버 settings 가 단일 출처(색·배지·알림 공용)
 var S = null;          // 뷰모델
 var RAW = null;        // 마지막 /api/state 원본
@@ -1182,7 +1182,7 @@ function showErr(m){
 
 // ── 상태 로드 ─────────────────────────────────────────────────────
 function load(quiet){
-  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); loadServices(); return st; })
+  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); loadServices(); loadProxy(); return st; })
     .catch(function(e){ showErr(e.message); throw e; });
 }
 function act(btn, label, fn){
@@ -1254,6 +1254,13 @@ document.addEventListener('click', function(e){
     return act(null, fsvc+' 429 폴백 '+(fon ? '켬' : '끔'), function(){
       return api('/api/svc-fallback', {service:fsvc, on:fon})
         .then(function(r){ SVC = r.services || SVC; renderServices(); return null; });
+    });
+  }
+  if(a==='proxy-use'){
+    var pl = b.getAttribute('data-l');
+    if(!confirm('모든 기기의 프록시 경유 런타임이 다음 요청부터 '+pl+' 계정을 쓰게 할까요?\n(서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작)')) return;
+    return act(null, '전역 계정 → '+pl, function(){
+      return api('/api/proxy/use', {label:pl}).then(function(r){ PX = r.proxy || PX; renderProxy(); return null; });
     });
   }
   if(a==='svc-use'){
@@ -1452,6 +1459,54 @@ function servicesHtml(svc, accs, write){
       + '<p class="note">고르면 그 서비스의 다음 호출부터 그 계정을 씁니다.'+(fb ? ' 429를 받으면 폴백 순서의 다음 계정으로 넘어갑니다.' : '')+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
       + '</div></details>';
   }).join('');
+}
+
+// 로컬 프록시 전역 계정(cct proxy state, 오프라인). 설치 안 됐으면 버튼을 숨긴다. 토큰은 오지 않는다.
+var PX = null;
+function loadProxy(){
+  return api('/api/proxy').then(function(r){
+    PX = r;
+    var host = el('proxy-host');
+    if(!(host && host.querySelector('details[open]'))) renderProxy();
+  }).catch(function(){ PX = null; renderProxy(); });
+}
+function renderProxy(){
+  var host = el('proxy-host'); if(!host) return;
+  var accs = (S && S.accounts || []).filter(function(a){ return a.token && !a.hidden; });
+  host.innerHTML = proxyHtml(PX, accs, writeOn(), Math.floor(Date.now()/1000));
+}
+// 기기 상태: 적용 (epoch, version)이 마스터와 같으면 적용됨, 다르면 대기, 마지막 접속 40초 넘으면 끊김.
+function proxyPeerState(p, px, now){
+  if(!p || !p.last_seen || now - p.last_seen > 40) return 'off';
+  return (p.acked_epoch === px.epoch && p.acked === px.version) ? 'ok' : 'wait';
+}
+var PX_STATE_TEXT = {ok:'적용됨', wait:'대기', off:'끊김'};
+function proxyHtml(px, accs, write, now){
+  if(!px || !px.installed || !px.epoch) return '';
+  var dis = write ? '' : ' disabled';
+  var down = px.proxy !== 'up';
+  var peers = (px.status && px.status.peers) || {};
+  var names = Object.keys(peers).sort();
+  var dots = names.map(function(n){
+    var st = proxyPeerState(peers[n], px, now);
+    return '<span class="pxdot '+st+'" aria-hidden="true"></span>';
+  }).join('');
+  var items = (accs || []).map(function(a){
+    var cur = px.label === a.label;
+    return '<button class="mi" type="button" data-act="proxy-use" data-l="'+esc(a.label)+'"'+(cur ? ' disabled aria-current="true"' : ' data-needs-write'+dis)+'>'
+      + esc(a.label)+(cur ? ' <span class="mono">지금</span>' : '')+'</button>';
+  }).join('');
+  var dev = names.map(function(n){
+    var st = proxyPeerState(peers[n], px, now);
+    return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(n)+' · '+PX_STATE_TEXT[st]+'</p>';
+  }).join('');
+  return '<details class="menu svc"><summary class="btn'+(down ? ' warn' : '')+'" role="button" title="'
+    + esc('전 기기 전역 계정 - cct proxy use (프로브 0회) · v'+px.version+(px.reason ? ' · '+px.reason : ''))+'">'
+    + '전역 · '+esc(px.label || '-')+(down ? ' (프록시 응답 없음)' : '')+dots+'</summary><div class="pop">'
+    + (items || '<p class="note">고를 계정이 없습니다.</p>')
+    + (dev ? '<div class="sep"></div>'+dev : '')
+    + '<p class="note">고르면 프록시를 거치는 모든 기기의 런타임이 다음 요청부터 그 계정을 씁니다. 서비스 지정 계정은 바뀌지 않습니다.'+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+    + '</div></details>';
 }
 
 var SPLIT = {};
@@ -1912,6 +1967,7 @@ if(window.__cctTest){
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
   window.__cctTest.syncWrite = syncWrite;
   window.__cctTest.servicesHtml = servicesHtml;
+  window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
@@ -1929,6 +1985,7 @@ loadHist(); loadTok();
 setInterval(function(){ if(!busy) load(true).catch(function(){}); }, 30e3);
 setInterval(provAutoRefresh, 600e3);                                 // 프로바이더 10분 주기 - 소비 0
 setInterval(function(){ if(S){ renderTop(); renderHero(); renderAlerts(); renderTokMeta(); if(!menuOpen()) renderCards(); renderTimeline(); motion(); } }, 60e3);
+setInterval(function(){ if(PX && PX.installed) loadProxy(); }, 10e3);    // 전역 계정·기기 상태 10초 - 로컬 읽기만
 setInterval(loadHist, 300e3);                                        // 히스토리 5분 주기 - 로컬 sqlite 읽기만
 setInterval(function(){ if(!(TOK && TOK.scanning)) loadTok(); }, 600e3);   // 토큰 10분 주기
 })();

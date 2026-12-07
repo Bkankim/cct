@@ -2093,3 +2093,121 @@ def test_svc_ls_keeps_only_boolean_fallback():
     cct.run = lambda *a, **k: r
     rows, _ = cct.svc_ls()
     assert [x["fallback"] for x in rows] == [True, False, False]
+
+
+# ---------------------------------------------------------------- 로컬 프록시 (docs/proxy-plan.md 3절)
+# 프록시 요청 로그(cct-proxy-log.jsonl)의 rid 는 upstream request-id = 대화 기록 requestId 다.
+
+def write_proxy_log(path: Path, rows: list, mode: str = "w") -> None:
+    with open(path, mode, encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+
+def test_proxy_api_state_and_use(client, app):
+    code, body = client.get("/api/proxy")
+    assert code == 200 and body["installed"] is True and body["label"] == "main"
+    assert set(body["status"]["peers"]) == {"pc-one", "pc-two"}
+    code, _ = client.post("/api/proxy/use", {"label": "alt4"})
+    assert code == 403                                            # 편집 모드 게이트
+    code, body = client.post("/api/proxy/use", {"label": "alt4"}, WRITE)
+    assert code == 200 and body["ok"] is True and body["proxy"]["label"] == "alt4"
+    assert body["proxy"]["version"] == 8
+    code, body = client.post("/api/proxy/use", {"label": "alt5"}, WRITE)
+    assert code != 200                                            # 막힌 계정(픽스처 alt5)
+    code, body = client.post("/api/proxy/use", {"label": "BAD"}, WRITE)
+    assert code == 400
+    app.fake_cct.proxy_installed = False
+    code, body = client.get("/api/proxy")
+    assert code == 200 and body["installed"] is False
+
+
+def test_proxy_reserved_label():
+    assert "proxy" in srv.RESERVED
+    assert "'proxy'" in (HERE.parent / "web" / "app.js").read_text(encoding="utf-8")
+
+
+def test_proxy_reattributes_messages_by_request_id(client, app, tmp_path, pricing):
+    t0 = srv.now_i() - 3600
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "s.jsonl", [
+        entry(iso(t0 + 60), "claude-known-1", i=100, o=10, mid="a", rid="req_1", sessionId="s", cwd="/w/a"),
+        entry(iso(t0 + 120), "claude-known-1", i=200, o=20, mid="b", rid="req_2", sessionId="s", cwd="/w/a"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": t0, "session_id": "s", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    scan_into(app, root)
+    log = tmp_path / "proxy.jsonl"
+    write_proxy_log(log, [
+        {"ts": t0 + 60, "label": "main", "rid": "req_1", "device": "mac", "status": 200, "in": 100, "out": 10},
+        {"ts": t0 + 120, "label": "alt4", "rid": "req_2", "device": "mac", "status": 200, "in": 200, "out": 20,
+         "retry_from": "main"},
+    ])
+    assert srv.proxy_ingest(app.db, log) == 2
+    code, body = client.get("/api/account?label=main&days=7")
+    assert body["summary"]["requests"] == 1 and body["summary"]["input"] == 100
+    code, body = client.get("/api/account?label=alt4&days=7")
+    assert body["summary"]["requests"] == 1 and body["summary"]["input"] == 200
+    assert [s["session"] for s in body["sessions"]] == ["s"]     # main 으로 시작한 세션도 alt4 화면에
+    code, body = client.get("/api/account?label=alt4&session=s")
+    assert [r["input"] for r in body["requests"]] == [200]
+
+
+def test_proxy_unmatched_lines_count_as_device_share(client, app, tmp_path, pricing):
+    t0 = srv.now_i() - 600
+    log = tmp_path / "proxy.jsonl"
+    write_proxy_log(log, [
+        {"ts": t0, "label": "main", "rid": "req_far", "device": "pc-one", "model": "claude-known-1",
+         "status": 200, "in": 1000, "out": 100},
+        {"ts": t0 + 1, "label": "main", "device": "pc-one", "status": 200, "in": 5, "out": 5},  # rid 없음
+        {"ts": t0 + 2, "label": "main", "rid": "req_pass", "device": "mac", "mode": "pass",
+         "status": 200, "in": 9999, "out": 9999},                                             # 서비스가 셈
+        {"ts": t0 + 3, "label": "BAD LABEL", "rid": "x"},                                      # 버림
+    ])
+    assert srv.proxy_ingest(app.db, log) == 3
+    code, body = client.get("/api/account?label=main&days=7")
+    origins = {o["origin"]: o for o in body["origins"]}
+    assert origins["pc-one" + srv.PROXY_SUFFIX]["requests"] == 2
+    assert origins["pc-one" + srv.PROXY_SUFFIX]["input"] == 1005
+    assert body["summary"]["input"] == 1005
+
+
+def test_proxy_log_rotation_keeps_everything_once(app, tmp_path):
+    log = tmp_path / "proxy.jsonl"
+    t = srv.now_i()
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "r%d" % i, "in": 1} for i in range(3)])
+    assert srv.proxy_ingest(app.db, log) == 3
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "r3", "in": 1}], mode="a")
+    os.replace(log, str(log) + ".1")                               # 회전: 끝에 한 줄 더 쓰인 뒤
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "r4", "in": 1}])
+    assert srv.proxy_ingest(app.db, log) == 2                     # .1 의 남은 줄 + 새 파일
+    assert srv.proxy_ingest(app.db, log) == 0
+    log.write_text("")                                            # 그 자리에서 잘림(크기 < offset → 처음부터)
+    assert srv.proxy_ingest(app.db, log) == 0
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "r5", "in": 1}])
+    assert srv.proxy_ingest(app.db, log) == 1
+    n = app.db.conn.execute("SELECT COUNT(*) FROM proxy_requests").fetchone()[0]
+    assert n == 6
+
+
+def test_proxy_tick_sets_live_usage_and_suppresses_statusline(app, tmp_path):
+    now = _passive_setup(app, tmp_path, five=99, seven=99)        # statusline 은 main 에 99% 라고 함
+    cfg = tmp_path / "cct-proxy.json"
+    cfg.write_text("{}")
+    log = tmp_path / "proxy.jsonl"
+    write_proxy_log(log, [{"ts": now, "label": "alt4", "rid": "q1", "device": "mac", "status": 200,
+                           "u7d": 0.31, "r7d": now + 86400, "s7d": "allowed"}])
+    app.proxy_log, app.proxy_config_path = log, cfg
+    app.start_scheduler()
+    deadline, usage = time.time() + 2, None
+    while time.time() < deadline:
+        usage = app.state.account("alt4").get("usage")
+        if usage and usage.get("source") == "proxy":
+            break
+        time.sleep(0.05)
+    assert usage is not None and usage["source"] == "proxy"
+    assert usage["windows"]["7d"]["utilization"] == pytest.approx(0.31)
+    time.sleep(0.2)
+    main = app.state.account("main").get("usage") or {}
+    assert main.get("source") != "statusline"                    # 프록시가 돌면 statusline 은 쓰지 않는다
+    assert calls_of(app, "usage") == []

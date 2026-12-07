@@ -1,0 +1,605 @@
+"""cct-proxy.py 시험 - 외부 네트워크 없음(루프백만). 가짜 upstream·가짜 지갑·임시 HOME.
+
+uv run --with pytest pytest tests/proxy_test.py -q
+"""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+PROXY = REPO / "cct-proxy.py"
+TOK = {"a": "sk-ant-oat01-test-aaaa", "b": "sk-ant-oat01-test-bbbb", "c": "sk-ant-oat01-test-cccc"}
+
+spec = importlib.util.spec_from_file_location("cctproxy", PROXY)
+cp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cp)
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def wait_until(fn, timeout=10.0, step=0.05):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            v = fn()
+            if v:
+                return v
+        except Exception:
+            pass
+        time.sleep(step)
+    raise AssertionError("시간 초과")
+
+
+# ── 가짜 upstream ────────────────────────────────────────────────────
+class Upstream:
+    """요청을 기록하고, 토큰별 동작(rate_limit 집합)과 경로별 응답 방식을 흉내 낸다."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.limited: set[str] = set()
+        self.gate = threading.Event()
+        self.lock = threading.Lock()
+        up = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _body(self):
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                assert "chunked" not in te, "프록시는 upstream 에 길이로 보내야 한다"
+                n = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(n) if n else b""
+
+            def handle_any(self):
+                body = self._body()
+                auth = self.headers.get("Authorization") or ""
+                rec = {"method": self.command, "path": self.path, "headers": dict(self.headers.items()),
+                       "auth": auth, "body": body}
+                with up.lock:
+                    up.requests.append(rec)
+                tok = auth[7:] if auth.startswith("Bearer ") else ""
+                util = {TOK["a"]: "0.11", TOK["b"]: "0.22", TOK["c"]: "0.33"}.get(tok, "0.5")
+                common = [("anthropic-ratelimit-unified-7d-utilization", util),
+                          ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                          ("request-id", "req_" + str(len(up.requests)))]
+                if tok in up.limited:
+                    data = b'{"type":"error","error":{"type":"rate_limit_error"}}'
+                    self.send_response(429)
+                    self.send_header("anthropic-ratelimit-unified-7d-status", "rejected")
+                    self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 3600))
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                p = self.path.split("?")[0]
+                if p == "/sse-gated":
+                    self.send_response(200)
+                    for k, v in common:
+                        self.send_header(k, v)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    ev1 = b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":3}}}\n\n'
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(ev1), ev1))
+                    self.wfile.flush()
+                    if not up.gate.wait(5):
+                        return  # 클라이언트가 첫 이벤트를 못 받음(버퍼링) - 끊는다
+                    ev2 = b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+                    # 이벤트를 두 조각으로 나눠 보내 usage 파싱이 분할을 견디는지 본다
+                    for part in (ev2[:20], ev2[20:]):
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if p == "/gzip-json":
+                    data = gzip.compress(b'{"id":"m","usage":{"input_tokens":4,"output_tokens":9}}')
+                    self.send_response(200)
+                    for k, v in common:
+                        self.send_header(k, v)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if p == "/gzip-sse":
+                    data = gzip.compress(b'data: {"type":"message_start","message":{"usage":{"input_tokens":2}}}\n\ndata: {"type":"message_delta","usage":{"output_tokens":6}}\n\n')
+                    self.send_response(200)
+                    for k, v in common:
+                        self.send_header(k, v)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for i in range(0, len(data), 7):
+                        part = data[i:i + 7]
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if p == "/empty":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                data = json.dumps({"ok": True, "echo": body.decode(errors="replace"),
+                                   "usage": {"input_tokens": 1, "output_tokens": 2}}).encode()
+                self.send_response(200)
+                for k, v in common:
+                    self.send_header(k, v)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            do_GET = do_POST = do_HEAD = do_PUT = handle_any
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tokens_seen(self) -> list[str]:
+        with self.lock:
+            return [r["auth"][7:] for r in self.requests]
+
+    def close(self):
+        self.server.shutdown()
+
+
+# ── 환경 ─────────────────────────────────────────────────────────────
+class Env:
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.home = tmp / "home"
+        (self.home / ".claude").mkdir(parents=True)
+        self.wallet = self.home / ".claude" / "tokens.env"
+        self.wallet.write_text("".join(f"CCT_TOKEN_{k.upper()}={v}\n" for k, v in TOK.items()))
+        os.chmod(self.wallet, 0o600)
+        # 프로브(cct usage)가 밖으로 나가지 않게 가짜 curl 을 PATH 앞에 둔다.
+        self.bin = tmp / "bin"
+        self.bin.mkdir()
+        (self.bin / "curl").write_text("#!/bin/sh\nexit 7\n")
+        os.chmod(self.bin / "curl", 0o755)
+        self.procs: list[subprocess.Popen] = []
+
+    def env(self, **extra) -> dict:
+        e = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C",
+             "CCT_ENV_FILE": str(self.wallet), "CCT_STICKY": "0",
+             "CCT_FALLBACK_CCT_SH": str(REPO / "cct.sh"), "CCT_FALLBACK_TEST_PATH_TOOLS": "1",
+             "CCT_FALLBACK_PROBE_SYNC": "1"}
+        e.update(extra)
+        return e
+
+    def cct(self, *args: str, check=True) -> subprocess.CompletedProcess:
+        r = subprocess.run(["bash", "-c", 'source "$1"; shift; cct "$@"', "t", str(REPO / "cct.sh"), *args],
+                           env=self.env(), capture_output=True, text=True, timeout=30)
+        if check:
+            assert r.returncode == 0, (r.stdout, r.stderr)
+        return r
+
+    def write_cfg(self, name: str, cfg: dict) -> Path:
+        p = self.tmp / name
+        p.write_text(json.dumps(cfg))
+        os.chmod(p, 0o600)
+        return p
+
+    def start(self, cfg_path: Path) -> subprocess.Popen:
+        logf = open(str(cfg_path) + ".stderr", "w")
+        p = subprocess.Popen([sys.executable, str(PROXY), "serve", "--config", str(cfg_path)],
+                             env=self.env(), stdout=logf, stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        return p
+
+    def master(self, up: Upstream, **kw) -> dict:
+        port, mport = free_port(), free_port()
+        cfg = {"port": port, "master": "local", "master_port": mport, "device": "mac",
+               "upstream": f"http://127.0.0.1:{up.port}", "log": str(self.tmp / "mac-log.jsonl"),
+               "wallet": str(self.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")}
+        cfg.update(kw)
+        path = self.write_cfg("master.json", cfg)
+        proc = self.start(path)
+        wait_until(lambda: health(port)["ok"])
+        return {"port": port, "mport": mport, "proc": proc, "cfg": path}
+
+    def remote(self, up: Upstream, mport: int, dev: str) -> dict:
+        out = self.tmp / f"{dev}-pair.json"
+        self.cct("proxy", "pair", dev, "--master", f"http://127.0.0.1:{mport}", "--out", str(out))
+        cfg = json.loads(out.read_text())
+        port = free_port()
+        cfg.update({"port": port, "upstream": f"http://127.0.0.1:{up.port}", "log": str(self.tmp / f"{dev}-log.jsonl")})
+        path = self.write_cfg(f"{dev}.json", cfg)
+        proc = self.start(path)
+        wait_until(lambda: health(port)["ok"])
+        return {"port": port, "proc": proc, "cfg": cfg, "path": path}
+
+    def close(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+def health(port: int) -> dict:
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    c.request("GET", "/_cct/healthz")
+    return json.loads(c.getresponse().read())
+
+
+def call(port: int, path="/v1/messages?beta=true", body=b'{"model":"claude-haiku-5-5","x":1}',
+         tok=TOK["a"], method="POST", headers=None, conn=None):
+    c = conn or http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json", "anthropic-beta": "claude-code-20250219", "X-Keep": "yes"}
+    if tok is not None:
+        h["Authorization"] = "Bearer " + tok
+    h.update(headers or {})
+    c.request(method, path, body=body if method != "GET" else None, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    return r, data
+
+
+@pytest.fixture
+def env(tmp_path):
+    if not Path("/bin/zsh").exists() and not Path("/bin/bash").exists():
+        pytest.skip("셸 없음")
+    e = Env(tmp_path)
+    yield e
+    e.close()
+
+
+@pytest.fixture
+def up():
+    u = Upstream()
+    yield u
+    u.close()
+
+
+def read_log(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+
+
+# ── 1. 헤더 교체 ─────────────────────────────────────────────────────
+def test_header_swap(env, up):
+    env.cct("proxy", "use", "b")
+    m = env.master(up)
+    r, data = call(m["port"], headers={"x-api-key": TOK["a"], "Accept-Encoding": "gzip, br, zstd"})
+    assert r.status == 200
+    req = up.requests[-1]
+    hl = {k.lower(): v for k, v in req["headers"].items()}
+    assert req["auth"] == "Bearer " + TOK["b"]
+    assert "x-api-key" not in hl
+    assert hl["anthropic-beta"] == "claude-code-20250219,oauth-2025-04-20"
+    assert hl["x-keep"] == "yes"
+    assert hl["accept-encoding"] == "gzip"
+    assert req["path"] == "/v1/messages?beta=true"
+    assert req["body"] == b'{"model":"claude-haiku-5-5","x":1}'
+
+
+# ── 2. 스트리밍 무버퍼 ───────────────────────────────────────────────
+def test_streaming_unbuffered(env, up):
+    m = env.master(up)
+    c = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=10)
+    c.request("POST", "/sse-gated", body=b"{}", headers={"Authorization": "Bearer " + TOK["a"]})
+    r = c.getresponse()
+    assert r.status == 200
+    first = r.read1(65536)
+    assert b"message_start" in first  # 다음 이벤트는 우리가 신호를 줄 때까지 오지 않는다
+    up.gate.set()
+    rest = r.read()
+    assert b"message_delta" in rest
+    log = wait_until(lambda: [x for x in read_log(env.tmp / "mac-log.jsonl") if x.get("path") == "/sse-gated"])
+    assert log[-1]["in"] == 7 and log[-1]["cr"] == 3 and log[-1]["out"] == 5
+
+
+# ── 3. 응답·요청 재구성 ──────────────────────────────────────────────
+def test_framing(env, up):
+    m = env.master(up)
+    c = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=10)
+    # chunked 요청 본문 → upstream 에는 길이로
+    c.putrequest("POST", "/v1/messages")
+    c.putheader("Authorization", "Bearer " + TOK["a"])
+    c.putheader("Transfer-Encoding", "chunked")
+    c.endheaders()
+    for part in (b'{"model":', b'"m"}'):
+        c.send(b"%x\r\n%s\r\n" % (len(part), part))
+    c.send(b"0\r\n\r\n")
+    r = c.getresponse()
+    body = json.loads(r.read())
+    assert r.status == 200 and body["echo"] == '{"model":"m"}'
+    # 같은 연결(keep-alive)로 HEAD, 204
+    r, data = call(m["port"], method="HEAD", body=None, conn=c)
+    assert r.status == 200 and data == b""
+    r, data = call(m["port"], path="/empty", conn=c)
+    assert r.status == 204 and data == b""
+    r, data = call(m["port"], conn=c)
+    assert r.status == 200 and json.loads(data)["ok"] is True
+
+
+# ── 4. gzip 응답 usage ───────────────────────────────────────────────
+def test_gzip_usage(env, up):
+    m = env.master(up)
+    r, data = call(m["port"], path="/gzip-json", headers={"Accept-Encoding": "gzip"})
+    assert r.getheader("Content-Encoding") == "gzip"
+    assert json.loads(gzip.decompress(data))["usage"]["output_tokens"] == 9
+    r, data = call(m["port"], path="/gzip-sse")
+    assert b"message_delta" in gzip.decompress(data)
+    log = wait_until(lambda: len(read_log(env.tmp / "mac-log.jsonl")) >= 2 and read_log(env.tmp / "mac-log.jsonl"))
+    by = {x["path"]: x for x in log}
+    assert by["/gzip-json"]["in"] == 4 and by["/gzip-json"]["out"] == 9
+    assert by["/gzip-sse"]["in"] == 2 and by["/gzip-sse"]["out"] == 6
+
+
+# ── 5. 버전 순서 (단위) ──────────────────────────────────────────────
+def snap(epoch="e1", version=1, label="a", **kw):
+    s = {"epoch": epoch, "version": version, "label": label, "order": ["a", "b", "c"],
+         "tokens": dict(TOK), "blocked": {}}
+    s.update(kw)
+    return s
+
+
+def test_version_order():
+    st = cp.State()
+    assert st.apply(snap(version=3, label="a"))
+    assert not st.apply(snap(version=2, label="b"))   # 작은 version 버림
+    assert not st.apply(snap(version=3, label="b"))   # 같은 version 버림
+    assert st.current()[0] == "a"
+    assert not st.apply({"epoch": "e1", "version": 9, "unchanged": True})  # 토큰 없는 응답은 상태를 안 바꾼다
+    assert st.apply(snap(epoch="e2", version=1, label="c"))  # 다른 epoch 는 받아들인다
+    assert st.current()[0] == "c"
+    st.set_override("b")
+    assert st.current()[0] == "b"
+    assert st.apply(snap(epoch="e2", version=2, label="c"))
+    assert st.current()[0] == "c"  # 새 스냅샷이 오면 override 를 버린다
+
+
+def test_pick_next_skips_alias_and_blocked():
+    st = cp.State()
+    toks = dict(TOK, d=TOK["a"])  # d 는 a 의 별칭(같은 토큰)
+    st.apply(snap(order=["a", "d", "b", "c"], tokens=toks, blocked={"b": int(time.time()) + 100}))
+    assert st.pick_next("a", {"a"}) == "c"
+
+
+def test_seen_token_expires():
+    st = cp.State()
+    st.apply(snap(version=1))
+    old = TOK["a"]
+    st.apply(snap(version=2, tokens={"b": TOK["b"], "c": TOK["c"]}, order=["b", "c"], label="b"))
+    assert st.accepts(old)  # 집합에서 사라져도 24시간은 받는다
+    st.seen[cp.sha256_hex(old)] -= cp.SEEN_TTL + 1
+    assert not st.accepts(old)
+
+
+# ── 6·9. 재접속, 마스터 없음 ─────────────────────────────────────────
+def test_reconnect_and_master_down(env, up):
+    m = env.master(up)
+    r1 = env.remote(up, m["mport"], "pc1")
+    assert health(r1["port"])["master"] == "connected"
+    # 마스터를 내린다 → 원격은 마지막 상태로 계속 전달
+    m["proc"].terminate()
+    m["proc"].wait(5)
+    wait_until(lambda: health(r1["port"])["master"] == "offline")
+    r, _ = call(r1["port"], tok=r1["cfg"]["client_key"])
+    assert r.status == 200 and up.requests[-1]["auth"] == "Bearer " + TOK["a"]
+    # 마스터가 없는 동안 전역 계정을 바꾸고 마스터를 다시 올리면 현재 상태부터 받는다
+    env.cct("proxy", "use", "c")
+    proc = env.start(m["cfg"])
+    wait_until(lambda: health(m["port"])["ok"])
+    wait_until(lambda: health(r1["port"])["label"] == "c", timeout=40)
+    r, _ = call(r1["port"], tok=r1["cfg"]["client_key"])
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["c"]
+    assert proc.poll() is None
+
+
+# ── 7. 429 재시도 ────────────────────────────────────────────────────
+def test_429_retry_and_report(env, up):
+    m = env.master(up)
+    up.limited.add(TOK["a"])
+    r, data = call(m["port"])
+    assert r.status == 200
+    assert up.tokens_seen()[-2:] == [TOK["a"], TOK["b"]]  # 같은 요청을 b 로 다시
+    assert up.requests[-1]["body"] == up.requests[-2]["body"]
+    # 마스터가 a 를 막고 전역 계정을 b 로
+    wait_until(lambda: health(m["port"])["master_label"] == "b")
+    blocked = (env.wallet.parent / "tokens.env.fallback" / "blocked").read_text()
+    assert blocked.startswith("a\t")
+    log = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))
+    assert log[-1]["label"] == "b" and log[-1]["retry_from"] == "a"
+
+
+def test_429_all_limited_returns_last(env, up):
+    m = env.master(up)
+    up.limited.update(TOK.values())
+    r, data = call(m["port"])
+    assert r.status == 429 and b"rate_limit_error" in data
+    assert len(up.requests) == 3
+
+
+# ── 8. 전 기기 맞춤 + 수동 전환이 열린 연결에 반영 ───────────────────
+def test_global_sync(env, up):
+    m = env.master(up)
+    r1 = env.remote(up, m["mport"], "pc1")
+    r2 = env.remote(up, m["mport"], "pc2")
+    c2 = http.client.HTTPConnection("127.0.0.1", r2["port"], timeout=10)
+    call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["a"]
+    # pc1 이 429 를 받으면 마스터가 a 를 막고 전역을 b 로 → pc2 도 b
+    up.limited.add(TOK["a"])
+    r, _ = call(r1["port"], tok=r1["cfg"]["client_key"])
+    assert r.status == 200
+    wait_until(lambda: health(r2["port"])["label"] == "b", timeout=15)
+    call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["b"]
+    # 수동 전환 → 이미 열린 keep-alive 연결의 다음 요청이 새 토큰으로
+    env.cct("proxy", "use", "c")
+    t0 = time.monotonic()
+    # 목표: 전환 뒤 마스터 1초 + 기기 1초 = 2초 안에 마스터·원격 모두 새 계정
+    wait_until(lambda: health(m["port"])["label"] == "c" and health(r1["port"])["label"] == "c"
+               and health(r2["port"])["label"] == "c", timeout=2.0, step=0.02)
+    assert time.monotonic() - t0 < 2.0
+    call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["c"]
+    # 마스터 상태에 기기별 적용 버전이 남는다
+    c = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=3)
+    c.request("GET", "/_cct/status")
+    st = json.loads(c.getresponse().read())
+    assert set(st["peers"]) == {"pc1", "pc2"}
+    # 원격 로그가 마스터 로그로 모인다(기기 이름은 마스터가 붙임)
+    wait_until(lambda: any(x.get("device") == "pc2" for x in read_log(env.tmp / "mac-log.jsonl")), timeout=15)
+
+
+# ── 10. 인증 ─────────────────────────────────────────────────────────
+def test_auth(env, up):
+    m = env.master(up)
+    r, _ = call(m["port"], tok="sk-ant-oat01-nobody")
+    assert r.status == 401
+    r, _ = call(m["port"], tok=None)
+    assert r.status == 401
+    r, _ = call(m["port"], headers={"x-api-key": TOK["b"]})
+    assert r.status == 400  # Bearer 와 x-api-key 가 다름
+    n = len(up.requests)
+    r, _ = call(m["port"], tok=None, headers={"x-api-key": "sk-ant-api03-userkey"})
+    assert r.status == 200 and len(up.requests) == n + 1
+    hl = {k.lower(): v for k, v in up.requests[-1]["headers"].items()}
+    assert hl["x-api-key"] == "sk-ant-api03-userkey" and "authorization" not in hl
+    # API 키는 429 여도 다른 계정으로 재시도하지 않는다(그 키 주인의 과금)
+    up.limited.add("sk-ant-api03-userkey")
+    n = len(up.requests)
+    r, _ = call(m["port"], tok="sk-ant-api03-userkey")
+    assert r.status == 429 and len(up.requests) == n + 1
+    # 마스터 기기 키
+    c = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=3)
+    c.request("GET", "/_cct/master/state?after=-1", headers={"X-CCT-Device": "pc9", "X-CCT-Key": "x" * 64})
+    assert c.getresponse().status == 401
+    c = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=3)
+    c.request("GET", "/_cct/master/state?after=-1", headers={"X-CCT-Device": "Bad Name", "X-CCT-Key": "x"})
+    assert c.getresponse().status == 400
+
+
+def test_client_key_and_pass_mode(env, up):
+    m = env.master(up)
+    r1 = env.remote(up, m["mport"], "pc1")
+    ck = r1["cfg"]["client_key"]
+    r, _ = call(r1["port"], tok=ck)
+    assert r.status == 200
+    # pass 모드: client_key 는 거부, 지갑 토큰은 그대로 전달
+    r, _ = call(r1["port"], path="/_cct/pass/v1/messages", tok=ck)
+    assert r.status == 401
+    r, _ = call(r1["port"], path="/_cct/pass/v1/messages?beta=true", tok=TOK["c"])
+    assert r.status == 200
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["c"] and up.requests[-1]["path"] == "/v1/messages?beta=true"
+    log = wait_until(lambda: [x for x in read_log(env.tmp / "pc1-log.jsonl") if x.get("mode") == "pass"])
+    assert log[-1]["mode"] == "pass" and log[-1]["label"] == "c"
+
+
+# ── 12. 로그 ─────────────────────────────────────────────────────────
+def test_log_no_secrets(env, up):
+    m = env.master(up)
+    call(m["port"], path="/v1/messages?beta=true&secret=zzz")
+    line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[-1]
+    raw = (env.tmp / "mac-log.jsonl").read_text()
+    for t in TOK.values():
+        assert t not in raw
+    assert "zzz" not in raw
+    assert line["path"] == "/v1/messages" and line["model"] == "claude-haiku-5-5"
+    assert line["u7d"] == 0.11 and line["rid"].startswith("req_") and len(line["fp"]) == 12
+    assert line["in"] == 1 and line["out"] == 2
+    assert oct((env.tmp / "mac-log.jsonl").stat().st_mode & 0o777) == "0o600"
+
+
+def test_master_log_batch_dedupe_and_validation(env, up):
+    m = env.master(up)
+    out = env.tmp / "p.json"
+    env.cct("proxy", "pair", "pc7", "--master", "http://x:1", "--out", str(out))
+    key = json.loads(out.read_text())["device_key"]
+    good = {"ts": 1, "label": "a", "status": 200, "path": "/v1/messages", "device": "spoof"}
+    bad = {"ts": 1, "label": "BAD LABEL"}
+    body = json.dumps({"batch": "b1", "lines": [good, bad, {"ts": 2, "label": "b", "path": "/x?y=1"}]})
+    for _ in range(2):
+        c = http.client.HTTPConnection("127.0.0.1", m["mport"], timeout=3)
+        c.request("POST", "/_cct/master/log", body=body,
+                  headers={"X-CCT-Device": "pc7", "X-CCT-Key": key, "Content-Type": "application/json"})
+        assert c.getresponse().status == 200
+    lines = [x for x in read_log(env.tmp / "mac-log.jsonl") if x.get("device") == "pc7"]
+    assert len(lines) == 2  # 재전송은 한 번만, 잘못된 줄은 버림
+    assert all(x["device"] == "pc7" for x in lines)
+    assert "path" not in lines[1]  # 쿼리가 섞인 경로는 버림
+
+
+def test_no_tokens_means_not_ok(tmp_path, up):
+    e = Env(tmp_path)
+    try:
+        e.wallet.write_text("")
+        port, mport = free_port(), free_port()
+        cfg = e.write_cfg("m.json", {"port": port, "master": "local", "master_port": mport,
+                                     "upstream": f"http://127.0.0.1:{up.port}", "log": str(tmp_path / "l.jsonl"),
+                                     "wallet": str(e.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")})
+        e.start(cfg)
+        h = wait_until(lambda: health(port))
+        assert h["ok"] is False
+        r, _ = call(port, tok=TOK["a"])
+        assert r.status == 401  # 지갑이 비면 받을 토큰도 없다
+    finally:
+        e.close()
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None and not Path("/bin/zsh").exists(), reason="zsh 없음")
+def test_snapshot_shape(env):
+    r = subprocess.run([str(REPO / "cct-fallback.sh"), "proxy-snapshot"], env=env.env(),
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    s = json.loads(r.stdout)
+    assert s["label"] == "a" and s["version"] == 1 and s["reason"] == "init"
+    assert s["order"] == ["a", "b", "c"] and s["tokens"] == TOK
+    assert len(s["epoch"]) == 16
+
+
+def test_external_wallet_edit_propagates(env, up):
+    m = env.master(up)
+    r1 = env.remote(up, m["mport"], "pc1")
+    v0 = health(r1["port"])["version"]
+    # cct 밖에서 지갑을 직접 고친다(version 을 올리는 길목을 거치지 않음)
+    env.wallet.write_text(env.wallet.read_text().replace(TOK["a"], "sk-ant-oat01-test-a2a2"))
+    wait_until(lambda: health(r1["port"])["version"] > v0, timeout=10)
+    call(r1["port"], tok=r1["cfg"]["client_key"])
+    assert up.requests[-1]["auth"] == "Bearer sk-ant-oat01-test-a2a2"
+    time.sleep(1.5)
+    v1 = health(m["port"])["version"]
+    time.sleep(1.5)
+    assert health(m["port"])["version"] == v1  # 한 번만 올리고 멈춘다(무한 bump 없음)
+
+
+def test_identity_when_client_refuses_gzip(env, up):
+    m = env.master(up)
+    for acc in ("identity", "gzip;q=0, identity"):
+        call(m["port"], headers={"Accept-Encoding": acc})
+        hl = {k.lower(): v for k, v in up.requests[-1]["headers"].items()}
+        assert hl["accept-encoding"] == "identity", acc
