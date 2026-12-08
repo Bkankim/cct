@@ -80,7 +80,7 @@ if(process.argv[4] === 'ext'){
 }
 // 출처 막대: state = [[parts, other, peak], ...]
 if(process.argv[4] === 'split'){
-  process.stdout.write(JSON.stringify(state.map(c => T.splitBar(c[0], c[1], c[2], ''))));
+  process.stdout.write(JSON.stringify(state.map(c => T.splitBar(c[0], c[1], c[2], '', c[3]))));
   process.exit(0);
 }
 const v = T.toView(state);

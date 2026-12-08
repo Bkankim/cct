@@ -24,6 +24,7 @@ HTTP 응답 형태(프론트 WP3 계약):
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -93,7 +95,26 @@ RESERVED = {
     "check", "fp", "who", "usage", "off", "active", "refresh", "use", "fallback", "proxy",
 }
 PROXY_DEVICE_RE = re.compile(r"^[a-z0-9-]{1,32}$")
-PROXY_SUFFIX = " · 프록시"
+PROXY_CLIENT_RE = re.compile(r"^[a-z0-9:._-]{1,32}$")   # cct-proxy.py CLIENT_RE 와 같다
+# 프록시가 기록한 클라이언트 종류(cct-proxy.py client_kind) -> 화면 이름. 표에 없는 cc:<entrypoint> 는 그 이름,
+# 그 밖(UA 제품 이름)은 그대로. cc-compat = Claude CLI UA 를 흉내 내되 세션 헤더가 없는 도구(실측은 gjc 뿐, 같은 모양의 다른 도구도 여기 묶인다) - 더 나누지 않는다.
+CLIENT_NAMES = {"cc:cli": "Claude CLI", "cc:sdk-cli": "Claude CLI -p", "cc:orca": "Orca",
+                "cc:sdk-py": "Agent SDK", "cc:sdk-ts": "Agent SDK", "cc-compat": "Claude 호환(gjc 등)"}
+
+
+def client_name(client: str | None) -> str | None:
+    if not client:
+        return None
+    if client in CLIENT_NAMES:
+        return CLIENT_NAMES[client]
+    return client[3:] if client.startswith("cc:") else client
+
+
+def device_id(raw: Any) -> str:
+    """cct-proxy.py load_config 와 같은 규칙의 기기 이름(설정에 device 가 없으면 호스트명에서)."""
+    if not isinstance(raw, str) or not raw:
+        raw = socket.gethostname().split(".")[0].lower()
+    return re.sub(r"[^a-z0-9-]", "-", raw.lower())[:32].strip("-") or "device"
 
 # statusline 캐시에서 읽어도 되는 최상위 필드만(경로·세션 식별자 노출 금지, PLAN 2.3)
 LIVE_KEYS = ("rate_limits", "model", "context_window", "cost", "version")
@@ -464,6 +485,14 @@ class DashDB:
                 " device TEXT, model TEXT, mode TEXT, status INTEGER, input INTEGER, output INTEGER,"
                 " cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER, r7 INTEGER,"
                 " s5 TEXT, s7 TEXT)")
+            pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxy_requests)")}
+            if "dur_ms" not in pcols or "client" not in pcols:
+                # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms)과 클라이언트 종류. 옛 행은 로그를 처음부터
+                # 다시 읽어 채운다(proxy_add 의 upsert). 회전으로 사라진 줄의 행은 NULL 로 남는다.
+                for col, typ in (("dur_ms", "INTEGER"), ("client", "TEXT")):
+                    if col not in pcols:
+                        self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
+                self.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_label_at ON proxy_requests(label, at)")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
@@ -703,33 +732,42 @@ class DashDB:
                 (*sessions, since)).fetchall()
 
     # -- 로컬 프록시 요청 로그
+    PROXY_COLS = ("uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,"
+                  " u5, u7, r5, r7, s5, s7, dur_ms, client")
+
     def proxy_add(self, rows: list[tuple]) -> int:
         """(uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,
-        u5, u7, r5, r7, s5, s7) 벌크 삽입. 같은 uniq 는 무시한다(다시 읽어도 무해)."""
+        u5, u7, r5, r7, s5, s7, dur_ms, client) 벌크 삽입. 같은 uniq 는 비어 있던 dur_ms·client 만 채운다
+        (옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
         if not rows:
             return 0
         with self._lock, self.conn:
             before = self.conn.total_changes
             self.conn.executemany(
-                "INSERT OR IGNORE INTO proxy_requests VALUES"
-                " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+                "INSERT INTO proxy_requests (%s) VALUES"
+                " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(uniq) DO UPDATE SET"
+                " dur_ms = COALESCE(proxy_requests.dur_ms, excluded.dur_ms),"
+                " client = COALESCE(proxy_requests.client, excluded.client)"
+                " WHERE (proxy_requests.dur_ms IS NULL AND excluded.dur_ms IS NOT NULL)"
+                " OR (proxy_requests.client IS NULL AND excluded.client IS NOT NULL)" % self.PROXY_COLS, rows)
             return self.conn.total_changes - before
 
     def proxy_prune(self, before: int) -> None:
         with self._lock, self.conn:
             self.conn.execute("DELETE FROM proxy_requests WHERE at < ?", (before,))
 
-    def proxy_rid_labels(self, rids: list[str]) -> dict[str, tuple[str, str]]:
-        """rid -> (라벨, 기기). 대화 기록 메시지의 계정을 실제로 보낸 계정으로 맞출 때 쓴다."""
-        out: dict[str, tuple[str, str]] = {}
+    def proxy_rid_labels(self, rids: list[str]) -> dict[str, tuple[str, str, str | None, str]]:
+        """rid -> (라벨, 기기, 클라이언트, 모드). 대화 기록 메시지의 계정·실행 기기를 프록시 기록으로 맞출 때 쓴다."""
+        out: dict[str, tuple[str, str, str | None, str]] = {}
         rids = [r for r in rids if r]
         with self._lock:
             for i in range(0, len(rids), 500):
                 part = rids[i:i + 500]
-                for rid, label, device in self.conn.execute(
-                        "SELECT rid, label, device FROM proxy_requests WHERE rid IN (%s)"
+                for rid, label, device, client, mode in self.conn.execute(
+                        "SELECT rid, label, device, client, mode FROM proxy_requests WHERE rid IN (%s)"
                         % ",".join("?" * len(part)), part):
-                    out[rid] = (label, device or "")
+                    out[rid] = (label, device or "", client, mode or "swap")
         return out
 
     def proxy_sessions(self, label: str, since: int) -> list[str]:
@@ -743,11 +781,20 @@ class DashDB:
         """이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청). pass 모드는 서비스 기록이 센다."""
         with self._lock:
             return self.conn.execute(
-                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write"
+                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write, p.client"
                 " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
                 " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
                 " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
                 "      + COALESCE(p.cache_write, 0)) > 0 ORDER BY p.at", (label, since)).fetchall()
+
+    def proxy_usage_rows(self, label: str, since: int) -> list[tuple]:
+        """사용률 배분(proxy_window_attr)용 이 라벨의 프록시 행 전부(swap·pass) 시각순:
+        (at, dur_ms, device, client, mode, model, input, output, cache_read, cache_write, u5, u7, r5, r7, rid)."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT at, dur_ms, device, client, mode, model, input, output, cache_read, cache_write,"
+                " u5, u7, r5, r7, rid FROM proxy_requests WHERE label = ? AND at >= ? ORDER BY at",
+                (label, since)).fetchall()
 
     def proxy_latest(self, since: int) -> dict[str, tuple]:
         """라벨별 마지막 사용률 줄: label -> (at, u5, u7, r5, r7, s5, s7)."""
@@ -1133,12 +1180,13 @@ def proxy_row(obj: Any) -> tuple | None:
     mode = obj.get("mode") if obj.get("mode") in ("swap", "pass") else "swap"
     s5 = obj.get("s5h") if isinstance(obj.get("s5h"), str) and re.match(r"^[a-z_]{1,20}$", obj["s5h"]) else None
     s7 = obj.get("s7d") if isinstance(obj.get("s7d"), str) and re.match(r"^[a-z_]{1,20}$", obj["s7d"]) else None
+    client = obj.get("client") if isinstance(obj.get("client"), str) and PROXY_CLIENT_RE.match(obj["client"]) else None
     uniq = "r:" + rid if rid else "n:" + hashlib.sha1(
         json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()
     return (uniq, rid, at, label, device, model, mode, _proxy_int(obj.get("status")),
             _proxy_int(obj.get("in")), _proxy_int(obj.get("out")), _proxy_int(obj.get("cr")),
             _proxy_int(obj.get("cw")), _proxy_float(obj.get("u5h")), _proxy_float(obj.get("u7d")),
-            _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7)
+            _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7, _proxy_int(obj.get("dur_ms")), client)
 
 
 def proxy_ingest(db: "DashDB", path: str | Path) -> int:
@@ -1358,12 +1406,16 @@ def window_kind(history: list[tuple]) -> str:
 
 
 def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
-                    now: int, kind: str = "5h", tracking_since: int | None = None) -> list[dict]:
+                    now: int, kind: str = "5h", tracking_since: int | None = None,
+                    proxy_attr: dict[int, dict] | None = None) -> list[dict]:
     """프로브 기록의 초기화 시각으로 창(5h 또는 7d)을 나누고, 창마다 로컬 사용·한도 도달을 붙인다.
 
     도달 시각은 사용률이 처음 100% 로 찍힌 프로브와 첫 한도 에러 중 이른 쪽.
     untracked: 세션 기록(훅) 시작 시점에 이미 쓴 몫(0-1). 창 전체가 기록 전이면 None,
     기록 시작 전에 열린 창인데 그 직전 조회가 없어도 None(얼마나 썼는지 모른다).
+    proxy_attr: proxy_window_attr 결과. 초기화 시각이 RESET_JITTER_SEC 안으로 맞는 창은 측정 구간 (from, until] 에
+    끝난 메시지를 출처 추정(by_origin)에서 뺀다 - 그 구간은 측정 몫(account_insights 의 origin_pct)이 맡는다.
+    측정 전(<= from)과 마지막 오름 뒤(> until, 프록시가 그 라벨을 더 못 본 구간 포함)는 추정으로 남긴다.
     """
     ui, ri, dur, limit_kind = WINDOW_KINDS[kind]
     wins: dict[int, dict] = {}
@@ -1389,6 +1441,12 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
                 w[key] += m[key]
         w["sessions"] = len({m["session"] for m in inside})
         w["by_origin"] = {}
+        w["_attr"] = next((a for r, a in (proxy_attr or {}).items()
+                           if abs(r - w["reset"]) < RESET_JITTER_SEC), None)
+        measured = (w["_attr"]["from"], w["_attr"]["until"]) if w["_attr"] else None
+        if w["_attr"]:
+            # 프록시 헤더가 히스토리에 안 들어간 경우(늦게 적재된 줄)에도 막대 합이 '최고'를 넘지 않게
+            w["peak"] = max(w["peak"], w["_attr"]["last"])
         w["_local"] = []                         # (시각, 로컬 토큰) - 조회 두 점 사이 로컬 사용을 빼는 데 쓴다
         w["_pre_tokens"] = 0                     # 기록 전 몫에 이미 든 서비스 토큰 - 표에는 보이되 출처 몫·1%당 토큰에는 안 넣는다
         # untracked 는 기록 시작 직전 조회값이다 - 그 조회 시각까지의 서비스 사용만 그 안에 들어 있다
@@ -1399,6 +1457,8 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
             t = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
             if m.get("pre_tracking") and cut is not None and m["at"] <= cut:
                 w["_pre_tokens"] += t
+                continue
+            if measured is not None and measured[0] < m["at"] <= measured[1]:
                 continue
             o = m.get("origin") or ORIGIN_UNKNOWN
             w["by_origin"][o] = w["by_origin"].get(o, 0) + t
@@ -1445,6 +1505,82 @@ def external_slots(samples: list[tuple[int, float]], local: list[tuple[int, int]
     return out
 
 
+RESET_JITTER_SEC = 3600   # 같은 창으로 보는 초기화 시각 차이(헤더 값이 몇 초씩 흔들려도 한 창)
+
+
+def proxy_weight(model: str, i: int, o: int, cr: int, cw: int) -> float:
+    """프록시 요청 1건이 사용률을 얼마나 올렸을지의 상대 가중치 = API 환산 비용(USD).
+
+    근거(2026-12-08 한 계정 실측, 사용률 오름 41회를 5회씩 묶은 8구간의 '1%당 가중치' 변동계수): 원토큰 합 0.26,
+    비용(캐시 쓰기 5m 단가) 0.14, 비용(1h 단가) 0.11. 원토큰 합은 단가 0.1배인 캐시 읽기(전체 토큰의 97%)에 끌려간다.
+    로그의 캐시 쓰기(cw)는 5m/1h 를 가르지 않는다 - Claude Code 기록에서 1h 가 85-100% 라 1h 단가로 센다.
+    단가표에 없는 모델은 원토큰 x 0.1 USD/M 으로 둔다(몫이 0 이 되어 사라지는 것만 막는다).
+    """
+    tokens = {"input": i, "output": o, "cache_5m": 0, "cache_1h": cw, "cache_read": cr}
+    cost = entry_cost(model or "", tokens, None)
+    if cost is None:
+        cost = (i + o + cr + cw) * 0.1 / 1e6
+    return cost
+
+
+def proxy_window_attr(rows: list[dict], dur: int) -> dict[int, dict]:
+    """프록시 요청 행으로 창(초기화 시각)마다 사용률 증가분을 요청의 기기·도구에 나눈다(측정, 추정 아님).
+
+    rows: {"at": 응답 끝(초), "dur_ms", "u": 응답 헤더 사용률(0-1, 없으면 None), "r": 그 창 초기화 시각,
+           "w": 가중치(proxy_weight), "name": 기기·도구 이름}. dur: 창 길이(초).
+    - 헤더는 응답 시작에 온다: 관측 시각 h = at - dur_ms/1000. 관측점을 h 순으로 훑는다.
+    - 오름(u > 지금까지의 최고값)이 보이면 그 증가분을 '직전 오름 시각 < 끝 <= h' 인 요청에 가중치 비율로 나눈다.
+      같거나 낮은 값(동시 요청의 늦게 온 옛 헤더)은 무시하고 경계도 옮기지 않는다 - 요청은 다음 오름까지 쌓인다.
+    - 오름 구간에 끝난 요청이 하나도 없으면 그 증가분은 outside(프록시를 거치지 않은 사용).
+    - 사용률은 1% 단위라 한 번 오를 때 앞 구간의 소수점 몫이 섞인다. 구간을 쪼개 보정하지 않는다(경계당 1%p 이하,
+      오름이 많을수록 상쇄).
+    - 초기화 시각이 바뀌면 새 창. 새 창 첫 관측이 창 시작(초기화 - 창 길이)에서 RESET_JITTER_SEC 안이면 그 값 전체를
+      창 시작 뒤 끝난 요청에 나눈다(창을 연 요청을 본 것이다). 그보다 늦으면 그 사이 프록시 밖 사용을 알 수 없으므로
+      첫 관측은 기준점(base)일 뿐이다. 초기화 시각이 뒤로 가는 관측(옛 창의 늦은 헤더)은 버린다.
+    - 마지막 오름 뒤 끝난 요청은 아직 사용률에 안 보인 몫이라 나누지 않는다.
+    결과: {초기화 시각: {"from": 첫 관측 h, "until": 마지막 오름의 h(오름이 없으면 from), "base": 그때 값(0-1),
+           "last": 최고값, "shares": {이름: %p}, "outside": %p}}. 측정 구간은 끝 시각 기준 (from, until] 이다.
+    """
+    obs = sorted(((r["at"] - (r.get("dur_ms") or 0) / 1000.0, r["u"], r["r"]) for r in rows
+                  if isinstance(r.get("u"), (int, float)) and isinstance(r.get("r"), int)),
+                 key=lambda x: x[0])
+    ends = sorted(((r["at"], r["w"], r["name"]) for r in rows if r.get("w", 0) > 0), key=lambda x: x[0])
+    end_at = [e[0] for e in ends]
+    out: dict[int, dict] = {}
+    cur: dict | None = None
+    cur_r: int | None = None
+    for h, u, r in obs:
+        if cur_r is not None and abs(r - cur_r) < RESET_JITTER_SEC:
+            r = cur_r
+        elif cur_r is not None and r < cur_r:
+            continue                        # 옛 창의 늦은 헤더
+        if r != cur_r:
+            cur_r = r
+            if abs(h - (r - dur)) <= RESET_JITTER_SEC:
+                cur = out.setdefault(r, {"from": r - dur, "base": 0.0, "last": 0.0, "shares": {},
+                                         "outside": 0.0, "_cut": float(r - dur)})
+            else:
+                cur = out.setdefault(r, {"from": h, "base": float(u), "last": float(u), "shares": {},
+                                         "outside": 0.0, "_cut": h})
+                continue
+        if u <= cur["last"] + 1e-9:
+            continue
+        delta = (u - cur["last"]) * 100
+        picked: dict[str, float] = {}
+        for _at, w, name in ends[bisect.bisect_right(end_at, cur["_cut"]):bisect.bisect_right(end_at, h)]:
+            picked[name] = picked.get(name, 0.0) + w
+        total = sum(picked.values())
+        if total > 0:
+            for name, w in picked.items():
+                cur["shares"][name] = cur["shares"].get(name, 0.0) + delta * w / total
+        else:
+            cur["outside"] += delta
+        cur["last"], cur["_cut"] = float(u), h
+    for a in out.values():
+        a["until"] = a.pop("_cut")
+    return out
+
+
 def ledger_active(events: list[tuple[int, str]]) -> dict[int, set[str]]:
     """장부 이벤트 (시각, 출처) -> 15분 칸마다 활동 중인 출처들."""
     out: dict[int, set[str]] = {}
@@ -1482,34 +1618,63 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
     per_pct = max(closed_ratios) if closed_ratios else (max(ratio_of(windows)) if basis else None)
     active_src = ledger_active(ledger or [])
     for w in windows:
+        attr = w.get("_attr")
         local = wtokens(w) / per_pct if per_pct else 0.0
         eff = tracked(w) * 100
         w["untracked_pct"] = None if w["untracked"] is None else w["untracked"] * 100
-        w["origin_pct"], w["ext_split"] = {}, {}
-        if w["untracked"] is None:
-            w["external_pct"] = None                 # 훅 기록 전 - 로컬 몫을 알 수 없다
+        w["origin_pct"], w["origin_est"], w["ext_split"] = {}, {}, {}
+        w["proxy_from"] = int(attr["from"]) if attr else None
+        if attr:
+            # 측정 밖 구간만 추정한다: 측정 전 증가분(첫 관측값 - 기록 전 몫) + 마지막 오름 뒤 프로브가 더 본 몫.
+            # 측정 몫(실선)은 프록시 기록 그대로.
+            w["origin_pct"] = dict(attr["shares"])
+            if w["untracked"] is not None:
+                # 측정이 기록 시작보다 먼저 시작했으면 기록 전 몫은 첫 관측값까지만 - 그 뒤는 측정 몫이 이미 센다
+                w["untracked_pct"] = min(w["untracked"], attr["base"]) * 100
+                eff = (max(0.0, attr["base"] * 100 - w["untracked_pct"])
+                       + max(0.0, w["peak"] * 100 - attr["last"] * 100))
+            else:
+                eff = None
+            local = sum(w["by_origin"].values()) / per_pct if per_pct else 0.0
+        if eff is None:
+            ext_part = None                          # 기록 전 몫을 몰라 측정 전 구간을 가를 수 없다
+        elif w["untracked"] is None:
+            ext_part = None                          # 훅 기록 전 - 로컬 몫을 알 수 없다
         elif not local_known:
-            w["external_pct"] = None                 # 토큰 스캔을 껐거나 첫 스캔 전 - requests=0 이 '안 씀'이 아니다
-        elif not w["requests"]:
-            w["external_pct"] = eff                  # 로컬 사용이 없으면 전부 밖에서 쓴 것
+            ext_part = None                          # 토큰 스캔을 껐거나 첫 스캔 전 - requests=0 이 '안 씀'이 아니다
+        elif not (w["by_origin"] if attr else w["requests"]):
+            ext_part = eff                           # 로컬 사용이 없으면 전부 밖에서 쓴 것
         elif basis != "closed":
-            w["external_pct"] = None                 # 기준 창 부족 - 그 외를 가를 수 없다
+            ext_part = None                          # 기준 창 부족 - 그 외를 가를 수 없다
         else:
-            w["external_pct"] = max(0.0, eff - local)
-        # 출처별 몫(%p). 1%당 토큰 추정이 어긋나 로컬 합이 증가분을 넘으면 증가분에 맞춰 줄인다.
-        if per_pct and w.get("by_origin") and w["untracked"] is not None:
+            ext_part = max(0.0, eff - local)
+        if attr:
+            # 측정 구간의 그 외 = 프록시 요청이 하나도 끝나지 않은 오름
+            measured_ext = attr["outside"]
+            if ext_part is None and (eff is None or eff >= 0.5):
+                w["external_pct"] = None
+            else:
+                w["external_pct"] = (ext_part or 0.0) + measured_ext
+        else:
+            w["external_pct"] = ext_part
+        # 출처별 추정 몫(%p, 빗금). 1%당 토큰 추정이 어긋나 로컬 합이 증가분을 넘으면 증가분에 맞춰 줄인다.
+        if per_pct and w.get("by_origin") and eff is not None and w["untracked"] is not None:
             scale = min(1.0, eff / local) if local else 0.0
-            w["origin_pct"] = {o: t / per_pct * scale for o, t in w["by_origin"].items()}
+            w["origin_est"] = {o: t / per_pct * scale for o, t in w["by_origin"].items()}
         # 그 외 몫 중 장부 활동이 있던 칸에서 실제로 관측된 증가분만 그 출처에 붙인다(추정).
         # 기록 시작 전 증가(그 직전 조회를 기준점으로 남긴다)나 첫 조회 전 몫처럼 시점을 모르는 몫은
         # 귀속하지 않고 바깥으로 남긴다. 귀속 합이 그 외를 넘으면 그 외에 맞춰 줄인다.
         # per_pct 는 로컬 토큰을 빼는 데만 쓴다. 로컬 사용이 한 번도 없어 per_pct 가 없는 계정(장부 출처만 쓰는
         # 계정)도 귀속은 해야 한다 - 이때는 뺄 로컬 토큰이 없으니 아무 값이나 같다.
-        if w["external_pct"] and active_src:
+        # 측정 구간은 이미 기기별로 나뉘었으므로 측정 시작 전 샘플만 쓴다.
+        ext_room = ext_part if attr else w["external_pct"]
+        if ext_room and active_src:
             samples = w["_samples"]
             if tracking_since is not None:
                 before = [s for s in samples if s[0] <= tracking_since]
                 samples = before[-1:] + [s for s in samples if s[0] > tracking_since]
+            if attr:
+                samples = [s for s in samples if s[0] <= attr["from"]]
             slots = external_slots(samples, w["_local"], per_pct or 1e18)
             shares: dict[str, float] = {}
             for t, v in slots.items():
@@ -1518,7 +1683,7 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
                     for src in srcs:
                         shares[src] = shares.get(src, 0.0) + v / len(srcs)
             total = sum(shares.values())
-            scale = min(1.0, w["external_pct"] / total) if total else 0.0
+            scale = min(1.0, ext_room / total) if total else 0.0
             w["ext_split"] = {src: v * scale for src, v in shares.items()}
     closed = [w for w in windows if not w["active"] and w["external_pct"] is not None]
     peak_sum = sum(tracked(w) * 100 for w in closed)
@@ -1536,6 +1701,7 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
         w.pop("_samples", None)
         w.pop("_local", None)
         w.pop("_pre_tokens", None)
+        w.pop("_attr", None)
     return {
         "tokens_per_pct": per_pct,
         "per_pct_basis": basis,
@@ -3350,6 +3516,24 @@ class App:
         mine = sorted(set(mine) | set(self.db.proxy_sessions(label, min(win_floor, month0))))
         rows = self.db.session_entries_rid(mine, min(win_floor, month0))
         prox = self.db.proxy_rid_labels([r[10] for r in rows])
+        rid_sid = {r[10]: r[1] for r in rows if r[10]}
+        mac = self.mac_name()
+
+        def svc_name(sid: str | None, at: int) -> str | None:
+            """서비스 기록 세션이면 '<이름> · 서비스'. 호스트(사람) 세션이면 None."""
+            if not sid or sid in host_ids:
+                return None
+            o = origin_at(origins.get(sid), at)
+            return self.origin_name(o) if o and SVC_ORIGIN_RE.match(o) else None
+
+        def where(sid: str | None, at: int, rid: str | None) -> str:
+            """'어디서' = 실행 기기(README 결정과 절충). 프록시 기록이 있으면 그 기기·도구, 없으면 이 맥."""
+            svc = svc_name(sid, at)
+            if rid in prox:
+                _lbl, dev, client, mode = prox[rid]
+                return svc or self.proxy_origin(dev, client, mode)
+            return svc or mac
+
         msgs, win_msgs = [], []
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
@@ -3366,15 +3550,18 @@ class App:
                  # 기록 시작 전의 서비스 사용 후보: 창마다 기록 전 몫에 든 부분만 account_windows 가 뺀다
                  "pre_tracking": (sid not in host_ids and tracking_since is not None
                                   and at < tracking_since),
-                 "origin": self.origin_name(origin_at(origins.get(sid), at)),
+                 "origin": where(sid, at, rid),
+                 # SSH 출처는 보조 정보다 - SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수 있다
+                 "via": self.via_name(origin_at(origins.get(sid), at)),
+                 "proxied": rid in prox,
                  "model": model, "input": int(i or 0), "output": int(o or 0),
                  "cache_create": int(c5m or 0) + int(c1h or 0),
                  "cache_read": int(cr or 0), "cost": float(cost or 0.0)}
             win_msgs.append(m)
             if at >= since:
                 msgs.append(m)
-        # 이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청)은 "<기기> · 프록시" 몫으로
-        for (at, device, model, i, o, cr, cw) in self.db.proxy_unmatched(label, min(win_floor, month0)):
+        # 이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청)은 "<기기>[ · <도구>]" 몫으로
+        for (at, device, model, i, o, cr, cw, client) in self.db.proxy_unmatched(label, min(win_floor, month0)):
             tokens = {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0),
                       "cache_1h": 0, "cache_read": int(cr or 0)}
             cost = entry_cost(model or "", tokens, None) or 0.0
@@ -3383,8 +3570,14 @@ class App:
             if at < win_floor:
                 continue
             dev = device or "?"
-            m = {"at": at, "session": "proxy:" + dev, "project": "-", "pre_tracking": False,
-                 "origin": self.device_names.get(dev) + PROXY_SUFFIX, "model": model or "?", "input": tokens["input"],
+            # 세션 표 행은 기기·도구마다 하나(도구가 다른 요청을 한 행에 섞지 않는다). 키는 SESSION_RE 안
+            # 문자만 쓴다 - 행을 눌러 요청 목록을 열 때 400 이 나지 않게(목록은 비어 있다).
+            key = "proxy-" + dev + ("-" + client if client else "")
+            m = {"at": at, "session": re.sub(r"[^A-Za-z0-9-]", "-", key),
+                 "project": "-",
+                 "pre_tracking": False,
+                 "origin": self.proxy_origin(dev, client, "swap"), "via": None, "proxied": True,
+                 "model": model or "?", "input": tokens["input"],
                  "output": tokens["output"], "cache_create": tokens["cache_5m"],
                  "cache_read": tokens["cache_read"], "cost": cost}
             win_msgs.append(m)
@@ -3411,7 +3604,7 @@ class App:
             bump(summary, m)
             bump(by_origin.setdefault(m["origin"], blank(origin=m["origin"])), m)
             s = sessions.setdefault(m["session"], blank(
-                session=m["session"], project=m["project"], origin=m["origin"],
+                session=m["session"], project=m["project"], origin=m["origin"], via=m["via"],
                 start=m["at"], end=m["at"], models={}, limit_errors=0))
             s["end"] = m["at"]
             s["models"][m["model"]] = s["models"].get(m["model"], 0) + 1
@@ -3437,7 +3630,23 @@ class App:
             s["branch"] = meta.get("branch")
             s["title"] = meta.get("title") if show_titles else None
         plan = self.state.plan_usd(label)
-        windows = account_windows(history, win_msgs, win_limits, now_i(), wkind, tracking_since)
+        # 프록시 기록 구간은 사용률 헤더의 증가분을 그 사이 끝난 요청의 실행 기기·도구에 나눈다(측정).
+        # 소비 = 이 라벨의 프록시 행 전부(swap·pass) + 프록시를 거치지 않은 이 맥 대화 기록(직결·서비스 기록).
+        u_at, r_at = {"5h": (0, 2), "7d": (1, 3)}[wkind]      # (u5, u7, r5, r7) 안의 자리
+        attr_rows = []
+        for (at, dms, dev, client, mode, model, i, o, cr, cw,
+             u5, u7, r5, r7, rid) in self.db.proxy_usage_rows(label, win_floor):
+            u, r = (u5, u7, r5, r7)[u_at], (u5, u7, r5, r7)[r_at]
+            name = (svc_name(rid_sid.get(rid), at) if rid else None) or self.proxy_origin(dev or "?", client, mode)
+            attr_rows.append({"at": at, "dur_ms": dms, "u": u, "r": r, "name": name,
+                              "w": proxy_weight(model or "", int(i or 0), int(o or 0), int(cr or 0), int(cw or 0))})
+        for m in win_msgs:
+            if not m["proxied"]:
+                attr_rows.append({"at": m["at"], "dur_ms": 0, "u": None, "r": None, "name": m["origin"],
+                                  "w": proxy_weight(m["model"], m["input"], m["output"], m["cache_read"],
+                                                    m["cache_create"])})
+        proxy_attr = proxy_window_attr(attr_rows, dur)
+        windows = account_windows(history, win_msgs, win_limits, now_i(), wkind, tracking_since, proxy_attr)
         ledger = self.ledger_for(label)
         local_known = self.tokens_enabled and (self.scanner is None or self.scanner.scanned_at is not None)
         # 1%당 토큰 보정은 기간 밖 창까지 써서 잡고, 화면·한도 집계에는 기간과 겹치는 창만 낸다
@@ -3513,6 +3722,28 @@ class App:
             return origin[4:] + SERVICE_SUFFIX
         return self.device_names.get(self.peers.name(origin))
 
+    def mac_name(self) -> str:
+        """대시보드가 도는 이 맥의 이름 = 프록시 설정의 device(없으면 프록시와 같은 규칙의 호스트명)의 별칭.
+        프록시 설정 파일이 없으면 'Mac 직접'. 이 맥 대화 기록 메시지의 실행 기기 이름이다."""
+        path = self.proxy_config_path
+        if path is None or not path.exists():
+            return ORIGIN_LOCAL
+        return self.device_names.get(device_id(proxy_config(path).get("device")))
+
+    def proxy_origin(self, device: str, client: str | None, mode: str | None) -> str:
+        """프록시 행의 '어디서' = '<기기 별칭>[ · <도구>]'. pass(서비스 경로)는 '<기기> · 서비스'."""
+        dev = self.device_names.get(device or "?")
+        if mode == "pass":
+            return dev + SERVICE_SUFFIX
+        tool = client_name(client)
+        return dev + " · " + tool if tool else dev
+
+    def via_name(self, origin: str | None) -> str | None:
+        """세션 훅의 SSH 출처 -> 'SSH 표시' 보조 이름. SSH 가 아니면 None."""
+        if not origin or not origin.startswith("ssh"):
+            return None
+        return self.origin_name(origin)
+
     def ledger_source(self, ev: dict) -> str:
         """장부 한 줄 -> 화면에 보일 출처 이름. 맥의 Aside, 원격 기기, 그 밖의 맥 프로그램을 가른다."""
         if "aside" in ev["caller"].lower():
@@ -3559,6 +3790,8 @@ class App:
                     continue
                 out[label] = {"peak": w["peak"], "reset": w["reset"], "kind": p["window_kind"],
                               "origins": w.get("origin_pct") or {},
+                              "origins_est": w.get("origin_est") or {},
+                              "proxy_from": w.get("proxy_from"),
                               "untracked": w.get("untracked_pct"),
                               "ext_split": w.get("ext_split") or {},
                               "other": w.get("external_pct")}

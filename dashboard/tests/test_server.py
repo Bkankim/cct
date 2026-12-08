@@ -1180,14 +1180,18 @@ def test_account_splits_window_by_origin_and_titles(client, app, tmp_path, prici
 
     _, body = client.get("/api/account?label=main&days=3")
     w = next(x for x in body["windows"] if x["active"])
-    assert w["origin_pct"] == {"Mac 직접": pytest.approx(20.0), "laptop": pytest.approx(10.0)}
+    # '어디서' = 실행 기기. 이 맥 대화 기록은 SSH 출처와 상관없이 이 맥이고, SSH 는 보조 칸(via)으로만 남는다.
+    # 프록시 기록이 없으니 기기별 몫은 전부 토큰 추정(origin_est), 측정(origin_pct)은 비어 있다.
+    assert w["origin_pct"] == {} and w["proxy_from"] is None
+    assert w["origin_est"] == {"Mac 직접": pytest.approx(30.0)}
     assert w["external_pct"] == pytest.approx(15.0)
     ses = {x["session"]: x for x in body["sessions"]}
-    assert ses["s-mac"]["origin"] == "Mac 직접" and ses["s-pc"]["origin"] == "laptop"
-    assert ses["s-old"]["origin"] == "Mac (출처 기록 전)"
+    assert ses["s-mac"]["origin"] == "Mac 직접" and ses["s-pc"]["origin"] == "Mac 직접"
+    assert ses["s-pc"]["via"] == "laptop" and ses["s-mac"]["via"] is None
+    assert ses["s-old"]["origin"] == "Mac 직접" and ses["s-old"]["via"] is None
     assert ses["s-mac"]["branch"] == "feat/x" and ses["s-pc"]["branch"] is None   # HEAD 는 버린다
     assert ses["s-mac"]["title"] is None and body["show_titles"] is False        # 기본은 제목을 내지 않는다
-    assert {o["origin"] for o in body["origins"]} == {"Mac 직접", "laptop", "Mac (출처 기록 전)"}
+    assert {o["origin"] for o in body["origins"]} == {"Mac 직접"}
 
     client.post("/api/settings", {"show_titles": True})
     _, body = client.get("/api/account?label=main&days=3")
@@ -1197,7 +1201,8 @@ def test_account_splits_window_by_origin_and_titles(client, app, tmp_path, prici
 
     code, sp = client.get("/api/split")
     assert code == 200 and sp["split"]["main"]["peak"] == pytest.approx(0.45)
-    assert sp["split"]["main"]["origins"]["laptop"] == pytest.approx(10.0)
+    assert sp["split"]["main"]["origins"] == {} and sp["split"]["main"]["proxy_from"] is None
+    assert sp["split"]["main"]["origins_est"]["Mac 직접"] == pytest.approx(30.0)
     assert sp["split"]["main"]["other"] == pytest.approx(15.0)
 
 
@@ -1228,7 +1233,7 @@ def test_ultra_account_splits_seven_day_window(client, app, tmp_path, pricing):
     w = next(x for x in body["windows"] if x["active"])
     assert w["kind"] == "7d" and w["peak"] == pytest.approx(0.50)
     assert w["untracked_pct"] == pytest.approx(30.0)            # 기록 전에 쓴 몫은 따로 뗀다
-    assert w["origin_pct"]["Mac 직접"] == pytest.approx(20.0)   # 기록 뒤 증가분을 기기별로
+    assert w["origin_est"]["Mac 직접"] == pytest.approx(20.0)   # 기록 뒤 증가분을 기기별로(추정)
     assert w["external_pct"] is None                            # 끝난 창이 없어 그 외는 미상
     assert body["insights"]["per_pct_basis"] == "active"
     code, sp = client.get("/api/split")
@@ -1937,9 +1942,9 @@ def test_service_usage_attributed_as_own_origin(client, app, tmp_path, pricing):
     # 서비스 기록이 호스트보다 이르게 시작해도 기록 시작 시점은 호스트 훅 기록이다
     assert body["tracking_since"] == now - 30 * 3600
     w = next(x for x in body["windows"] if x["active"])
-    assert w["origin_pct"][name] > 0
+    assert w["origin_est"][name] > 0
     _, sp = client.get("/api/split")
-    assert sp["split"]["main"]["origins"][name] > 0
+    assert sp["split"]["main"]["origins_est"][name] > 0
 
 
 def test_service_sessions_rules(client, app, tmp_path, pricing):
@@ -1975,7 +1980,7 @@ def test_service_sessions_rules(client, app, tmp_path, pricing):
     _, alt5 = client.get("/api/account?label=alt5")
     ses = {x["session"]: x for x in main["sessions"]}
     assert set(ses) == {"s-host", "s-dup"}
-    assert ses["s-host"]["origin"] == srv.ORIGIN_UNKNOWN
+    assert ses["s-host"]["origin"] == srv.ORIGIN_LOCAL           # 출처 기록 전 훅이어도 실행 기기는 이 맥
     assert ses["s-dup"]["origin"] == "svcdemo" + srv.SERVICE_SUFFIX
     assert alt5["sessions"] == []
     _, one = client.get("/api/account?label=main&session=s-dup")
@@ -2167,8 +2172,8 @@ def test_proxy_unmatched_lines_count_as_device_share(client, app, tmp_path, pric
     assert srv.proxy_ingest(app.db, log) == 3
     code, body = client.get("/api/account?label=main&days=7")
     origins = {o["origin"]: o for o in body["origins"]}
-    assert origins["pc-one" + srv.PROXY_SUFFIX]["requests"] == 2
-    assert origins["pc-one" + srv.PROXY_SUFFIX]["input"] == 1005
+    assert origins["pc-one"]["requests"] == 2                    # 도구(client)가 없는 옛 줄은 기기 이름만
+    assert origins["pc-one"]["input"] == 1005
     assert body["summary"]["input"] == 1005
 
 
@@ -2199,7 +2204,7 @@ def test_device_names_apply_to_origins_and_proxy(client, app, tmp_path, pricing)
                            "in": 10, "out": 1}])
     srv.proxy_ingest(app.db, log)
     code, body = client.get("/api/account?label=main&days=7")
-    assert "one-pc" + srv.PROXY_SUFFIX in {o["origin"] for o in body["origins"]}   # 꼬리표 유지
+    assert "one-pc" in {o["origin"] for o in body["origins"]}    # 프록시 행도 기기 별칭
     code, body = client.get("/api/proxy")
     assert body["names"] == {"pc-one": "one-pc"}                 # 표에 있는 기기만
 
@@ -2257,3 +2262,266 @@ def test_proxy_tick_sets_live_usage_and_suppresses_statusline(app, tmp_path):
     assert st == 200 and live["five_hour"] is None and live["label_guess"] is None and live.get("proxy") is True
     state = app.build_state()
     assert state["live"]["five_hour"] is None and state["live"]["label_guess"] is None
+
+
+# ---------------------------------------------------------------- 프록시 사용률 증가분 배분
+# 행: at = 응답 끝(초), dur_ms, u/r = 그 응답 헤더의 사용률(0-1)·초기화 시각(없으면 None), w = 가중치, name = 기기·도구
+def prow(at, u=None, r=10**9, w=0.0, name="mac", dur_ms=0):
+    return {"at": at, "dur_ms": dur_ms, "u": u, "r": r if u is not None else None, "w": w, "name": name}
+
+
+def test_proxy_attr_splits_rise_by_weight():
+    R = 10**9
+    rows = [prow(100, 0.10),                                  # 첫 관측 = 기준점(배분 없음)
+            prow(150, w=3, name="mac · Orca"), prow(160, w=1, name="pc"),
+            prow(200, 0.12)]
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["from"] == 100 and a["base"] == pytest.approx(0.10) and a["last"] == pytest.approx(0.12)
+    assert a["shares"] == {"mac · Orca": pytest.approx(1.5), "pc": pytest.approx(0.5)}
+    assert a["outside"] == pytest.approx(0.0)
+
+
+def test_proxy_attr_ignores_stale_lower_header():
+    R = 10**9
+    rows = [prow(100, 0.10), prow(150, w=1, name="a"), prow(200, 0.11),
+            prow(205, w=1, name="b"), prow(210, 0.105),         # 늦게 온 옛 헤더 - 무시, 경계도 그대로
+            prow(250, w=1, name="c"), prow(300, 0.12)]
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["shares"] == {"a": pytest.approx(1.0), "b": pytest.approx(0.5), "c": pytest.approx(0.5)}
+    assert a["last"] == pytest.approx(0.12)
+
+
+def test_proxy_attr_long_request_counts_after_it_ends():
+    # 긴 요청 L 은 100초에 시작(헤더 0.10)해 600초에 끝난다. 290초 오름은 그 전에 끝난 S 몫, L 은 그 뒤 오름 몫.
+    R = 10**9
+    rows = [prow(600, 0.10, w=4, name="L", dur_ms=500_000),
+            prow(280, w=1, name="S"), prow(400, 0.11, dur_ms=110_000),   # 헤더 시각 290
+            prow(700, 0.12)]
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["from"] == pytest.approx(100)
+    assert a["shares"] == {"S": pytest.approx(1.0), "L": pytest.approx(1.0)}
+
+
+def test_proxy_attr_rise_without_requests_is_outside():
+    R = 10**9
+    rows = [prow(100, 0.10), prow(200, 0.13), prow(250, w=2, name="a"), prow(300, 0.14),
+            prow(400, w=1, name="late")]                       # 마지막 오름 뒤 끝난 요청은 아직 안 보인 몫
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["outside"] == pytest.approx(3.0)
+    assert a["shares"] == {"a": pytest.approx(1.0)}
+
+
+def test_proxy_attr_reset_starts_new_window():
+    W = 7 * 86400
+    R1 = 10**9
+    R2 = R1 + W
+    rows = [prow(R1 - 500, 0.50, r=R1), prow(R1 - 100, w=1, name="old"), prow(R1 - 50, 0.51, r=R1),
+            prow(R1 + 100, w=1, name="new"), prow(R1 + 200, 0.02, r=R2),
+            prow(R1 + 250, 0.51, r=R1),                         # 옛 창의 늦은 헤더 - 무시
+            prow(R1 + 300, w=1, name="new2"), prow(R1 + 400, 0.03, r=R2 + 3)]   # 지터 3초는 같은 창
+    out = srv.proxy_window_attr(rows, W)
+    assert out[R1]["shares"] == {"old": pytest.approx(1.0)}
+    # 새 창 첫 관측이 창 시작(R1) 바로 뒤라 그 2%p 는 창 시작 뒤 끝난 요청 몫
+    assert out[R2]["base"] == pytest.approx(0.0) and out[R2]["from"] == R1
+    assert out[R2]["shares"] == {"new": pytest.approx(2.0), "new2": pytest.approx(1.0)}
+
+
+def test_proxy_attr_late_first_header_in_new_window_is_baseline():
+    # 앞 창을 본 적이 있어도 새 창 첫 헤더가 창 시작보다 한참 뒤면(그 사이 웹·프록시 없는 PC 사용 가능)
+    # 첫 값 50%p 를 그때 끝난 작은 요청 하나에 몰지 않고 기준점으로만 둔다.
+    W = 7 * 86400
+    R1 = 10**9
+    R2 = R1 + 3 * W
+    rows = [prow(R1 - 500, 0.10, r=R1),
+            prow(R2 - W + 2 * 86400, w=0.01, name="mac"), prow(R2 - W + 2 * 86400 + 60, 0.50, r=R2)]
+    a = srv.proxy_window_attr(rows, W)[R2]
+    assert a["base"] == pytest.approx(0.50) and a["shares"] == {} and a["outside"] == 0
+
+
+def test_proxy_attr_first_window_without_prior_is_baseline():
+    W = 7 * 86400
+    R = 10**9
+    rows = [prow(R - 1000, w=5, name="x"), prow(R - 900, 0.40, r=R)]
+    a = srv.proxy_window_attr(rows, W)[R]
+    assert a["base"] == pytest.approx(0.40) and a["shares"] == {} and a["outside"] == 0
+
+
+def test_proxy_weight_is_api_cost(pricing):
+    # cache_read 는 단가 0.1배 - 캐시 읽기 100만 토큰이 출력 10만 토큰보다 가볍다(원토큰 합이면 반대)
+    cr = srv.proxy_weight("claude-known-1", 0, 0, 1_000_000, 0)
+    out = srv.proxy_weight("claude-known-1", 0, 100_000, 0, 0)
+    assert cr == pytest.approx(0.3) and out == pytest.approx(1.5)
+    assert srv.proxy_weight("claude-known-1", 0, 0, 0, 1_000_000) == pytest.approx(6.0)  # 쓰기는 1h 단가
+    assert srv.proxy_weight("mystery", 0, 0, 1_000_000, 0) > 0                          # 단가 없어도 0 은 아니다
+
+
+def test_proxy_columns_backfill_on_old_db(tmp_path):
+    # 0.x DB: proxy_requests 에 dur_ms·client 칸이 없다. 새 칸을 만들면 로그를 처음부터 다시 읽어 채운다.
+    import sqlite3
+    dbp = tmp_path / "old.sqlite3"
+    log = tmp_path / "proxy.jsonl"
+    t = srv.now_i()
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "q1", "in": 1, "dur_ms": 4200, "client": "cc:orca"}])
+    c = sqlite3.connect(dbp)
+    c.execute("CREATE TABLE proxy_requests (uniq TEXT PRIMARY KEY, rid TEXT, at INTEGER NOT NULL,"
+              " label TEXT NOT NULL, device TEXT, model TEXT, mode TEXT, status INTEGER, input INTEGER,"
+              " output INTEGER, cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER,"
+              " r7 INTEGER, s5 TEXT, s7 TEXT)")
+    c.execute("INSERT INTO proxy_requests (uniq, rid, at, label, input) VALUES ('r:q1', 'q1', ?, 'main', 1)", (t,))
+    c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("INSERT INTO meta VALUES (?, ?)", ("proxy_log_pos:" + str(log), "%d:%d" % (log.stat().st_ino, log.stat().st_size)))
+    c.commit()
+    c.close()
+    db = srv.DashDB(dbp)
+    srv.proxy_ingest(db, log)
+    row = db.conn.execute("SELECT dur_ms, client FROM proxy_requests WHERE uniq='r:q1'").fetchone()
+    assert row == (4200, "cc:orca")
+    assert srv.proxy_ingest(db, log) == 0                         # 다시 읽어도 바뀐 행 없음
+    db.close()
+
+
+def test_account_window_measured_by_proxy_usage(client, app, tmp_path, pricing):
+    # 7d 창: 기록 시작 전 30%, 프록시 기록 시작(첫 헤더) 40%, 프록시 마지막 48%, 프로브 최고 50%.
+    # 측정 구간 8%p 는 그 사이 끝난 요청의 실행 기기·도구에, 그 전 10%p 는 토큰 추정(빗금)으로.
+    now = srv.now_i()
+    r7 = now + 4 * 86400
+    t0 = now - 10 * 3600
+    cfg = tmp_path / "cct-proxy.json"
+    cfg.write_text(json.dumps({"device": "mac-dev"}))
+    app.proxy_config_path = cfg
+    names = tmp_path / "names.json"
+    names.write_text(json.dumps({"mac-dev": "my-mac"}))
+    app.device_names = srv.DeviceNames(names)
+    app.peers = srv.PeerNames({"100.64.0.9": "gamepc"})
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "a.jsonl", [
+        entry(iso(now - 7000), "claude-known-1", i=5000, o=0, mid="a", rid="j1", sessionId="s1", cwd="/w/a"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [
+        {"ts": t0, "session_id": "s1", "label": "main", "source": "startup", "origin": "ssh:100.64.0.9"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("main", usage7(0.30, r7), at=t0 - 600)
+    app.db.record_usage("main", usage7(0.50, r7), at=now - 60)
+    scan_into(app, root)
+    log = tmp_path / "proxy.jsonl"
+    base = {"label": "main", "status": 200, "model": "claude-known-1"}
+    write_proxy_log(log, [
+        dict(base, ts=now - 5000, rid="p0", device="mac-dev", client="cc:orca", u7d=0.40, r7d=r7, dur_ms=0),
+        dict(base, ts=now - 4000, rid="p1", device="mac-dev", client="cc:orca", out=300_000),      # 비용 4.5
+        dict(base, ts=now - 3500, rid="p2", device="pc-one", client="cc:cli", out=100_000),        # 비용 1.5
+        dict(base, ts=now - 3000, rid="p3", device="mac-dev", client="cc:orca", u7d=0.44, r7d=r7),
+        dict(base, ts=now - 2000, rid="p4", device="pc-one", client="cc-compat", out=100_000),
+        dict(base, ts=now - 1000, rid="p5", device="mac-dev", client="cc:orca", u7d=0.48, r7d=r7),
+    ])
+    srv.proxy_ingest(app.db, log)
+    _, body = client.get("/api/account?label=main&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["proxy_from"] == now - 5000
+    assert w["origin_pct"] == {"my-mac · Orca": pytest.approx(3.0), "pc-one · Claude CLI": pytest.approx(1.0),
+                               "pc-one · Claude 호환(gjc 등)": pytest.approx(4.0)}
+    assert set(w["origin_est"]) == {"my-mac"}                   # 측정 전 이 맥 대화 기록(SSH 출처여도 이 맥)
+    assert 0 < w["origin_est"]["my-mac"] <= 12.0 + 1e-6         # 측정 전 10%p + 마지막 오름 뒤 2%p 안
+    assert w["external_pct"] is None                            # 끝난 창이 없어 측정 전 구간의 그 외는 미상
+    ses = {x["session"]: x for x in body["sessions"]}
+    assert ses["s1"]["origin"] == "my-mac" and ses["s1"]["via"] == "gamepc"
+    # 대화 기록 없는 프록시 요청의 세션 행은 기기·도구마다 따로
+    assert ses["proxy-pc-one-cc-cli"]["origin"] == "pc-one · Claude CLI"
+    assert ses["proxy-pc-one-cc-compat"]["origin"] == "pc-one · Claude 호환(gjc 등)"
+    code, rq = client.get("/api/account?label=main&session=proxy-pc-one-cc-cli")
+    assert code == 200 and rq["requests"] == []                  # 눌러도 400 이 아니다
+    _, sp = client.get("/api/split")
+    assert sp["split"]["main"]["origins"]["my-mac · Orca"] == pytest.approx(3.0)
+    assert sp["split"]["main"]["proxy_from"] == now - 5000
+
+
+def test_proxy_attr_rounding_carries_to_next_rise():
+    # 사용률은 1% 단위다. 요청 셋이 0.3%p 씩 써도 첫 두 요청 뒤 헤더는 0.10 그대로 - 오름이 보이는 순간
+    # 그 1%p 는 직전 오름 뒤 끝난 요청 전부(셋)에 나뉜다(앞 구간을 쪼개 보정하지 않는다).
+    R = 10**9
+    rows = [prow(100, 0.10),
+            prow(150, w=1, name="a"), prow(160, 0.10),
+            prow(170, w=1, name="b"), prow(180, 0.10),
+            prow(190, w=1, name="c"), prow(200, 0.11)]
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["shares"] == {"a": pytest.approx(1 / 3), "b": pytest.approx(1 / 3), "c": pytest.approx(1 / 3)}
+
+
+def test_proxy_attr_missing_dur_uses_end_time():
+    # 회전으로 dur_ms 를 못 채운 옛 행: 관측 시각 = 끝 시각. 같은 초에 끝난 요청은 그 오름에 든다.
+    R = 10**9
+    rows = [prow(100, 0.10), prow(200, w=1, name="a"),
+            {"at": 200, "dur_ms": None, "u": 0.12, "r": R, "w": 0.0, "name": "x"}]
+    a = srv.proxy_window_attr(rows, 7 * 86400)[R]
+    assert a["shares"] == {"a": pytest.approx(2.0)}
+
+
+def test_account_window_after_last_rise_stays_estimated(client, app, tmp_path, pricing):
+    # 프록시가 첫 관측(base 40%)과 오름 한 번(44%)만 보고 그 뒤 이 라벨을 못 봤다(프록시를 끄고 직결).
+    # 마지막 오름 뒤 이 맥 직결 메시지는 '그 외(웹·앱)'가 아니라 이 맥 추정 몫이다. 측정 경계 시각에 끝난
+    # 요청(dur_ms 없는 첫 관측 행)도 어디선가는 센다.
+    now = srv.now_i()
+    r7 = now + 4 * 86400
+    t0 = now - 20 * 3600
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "a.jsonl", [
+        entry(iso(now - 15 * 3600), "claude-known-1", i=0, o=200_000, mid="a", rid="j0", sessionId="s1", cwd="/w"),
+        entry(iso(now - 1000), "claude-known-1", i=0, o=200_000, mid="b", rid="j1", sessionId="s1", cwd="/w"),
+    ])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": t0, "session_id": "s1", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    # 끝난 창(1%당 토큰 기준): 이 맥 출력 100k = 1%p
+    old = r7 - 7 * 86400
+    make_jsonl(root / "p" / "old.jsonl", [
+        entry(iso(old - 3600), "claude-known-1", i=0, o=1_000_000, mid="o", rid="jo", sessionId="s0", cwd="/w")])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": old - 8000, "session_id": "s0", "label": "main", "source": "startup"},
+                                          {"ts": t0, "session_id": "s1", "label": "main", "source": "startup"}])
+    app.db.record_usage("main", usage7(0.0, old), at=old - 9000)
+    app.db.record_usage("main", usage7(0.10, old), at=old - 60)
+    app.db.record_usage("main", usage7(0.50, r7), at=now - 60)       # 직결 뒤 프로브가 본 최고
+    scan_into(app, root)
+    log = tmp_path / "proxy.jsonl"
+    base = {"label": "main", "status": 200, "model": "claude-known-1", "device": "pc-one"}
+    write_proxy_log(log, [
+        dict(base, ts=now - 9000, rid="p0", u7d=0.40, r7d=r7, out=100_000),     # dur_ms 없음: h = 끝 = from
+        dict(base, ts=now - 8000, rid="p1", out=100_000),
+        dict(base, ts=now - 7000, rid="p2", u7d=0.44, r7d=r7, dur_ms=0),
+    ])
+    srv.proxy_ingest(app.db, log)
+    _, body = client.get("/api/account?label=main&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["origin_pct"] == {"pc-one": pytest.approx(4.0)}
+    # 창이 기록 시작 뒤에 열려 기록 전 몫은 0. 측정 밖 = 첫 관측 전 40%p + 마지막 오름(44) 뒤 프로브 50 까지 6%p
+    assert w["untracked_pct"] == pytest.approx(0.0)
+    est = w["origin_est"]
+    assert est.get("Mac 직접", 0) > 0                             # 직결 메시지(now-1000)가 이 맥 추정에 남는다
+    assert sum(est.values()) <= 46.0 + 1e-6
+    assert w["external_pct"] == pytest.approx(46.0 - sum(est.values()), abs=1e-6)
+    assert "pc-one" in est                                        # 경계 시각(from)에 끝난 p0 도 추정에서 센다
+
+
+def test_account_window_measured_never_exceeds_peak(client, app, tmp_path, pricing):
+    # (1) 측정이 기록 시작보다 먼저 시작: 기록 전 몫은 첫 관측값(10%)까지만, 그 뒤 30%p 는 측정 몫.
+    # (2) 늦게 적재돼 히스토리에 없는 헤더(46%)가 프로브 최고(40%)보다 높으면 최고를 46% 로 본다.
+    now = srv.now_i()
+    r7 = now + 4 * 86400
+    t_track = now - 3000
+    write_sessions(tmp_path / "s.jsonl", [{"ts": t_track, "session_id": "s1", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    app.db.record_usage("main", usage7(0.40, r7), at=t_track - 10)    # 기록 시작 직전 조회 40%
+    log = tmp_path / "proxy.jsonl"
+    base = {"label": "main", "status": 200, "model": "claude-known-1", "device": "pc-one", "dur_ms": 0}
+    write_proxy_log(log, [
+        dict(base, ts=now - 9000, rid="p0", u7d=0.10, r7d=r7),
+        dict(base, ts=now - 8000, rid="p1", out=100_000),
+        dict(base, ts=now - 7000, rid="p2", u7d=0.40, r7d=r7),
+        dict(base, ts=now - 2000, rid="p3", out=100_000),
+        dict(base, ts=now - 1000, rid="p4", u7d=0.46, r7d=r7),
+    ])
+    srv.proxy_ingest(app.db, log)
+    _, body = client.get("/api/account?label=main&days=3")
+    w = next(x for x in body["windows"] if x["active"])
+    assert w["peak"] == pytest.approx(0.46)
+    assert w["untracked_pct"] == pytest.approx(10.0)
+    assert sum(w["origin_pct"].values()) == pytest.approx(36.0)
+    total = w["untracked_pct"] + sum(w["origin_pct"].values()) + sum(w["origin_est"].values()) + (w["external_pct"] or 0)
+    assert total <= 46.0 + 1e-6

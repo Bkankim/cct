@@ -1382,18 +1382,22 @@ function originColor(o){
   return ORIGIN_PALETTE[ORIGIN_SEEN[o] % ORIGIN_PALETTE.length];
 }
 var ORIGIN_SEEN = {};
-// parts: {출처: %p}, other: 그 외 %p(null = 기록 전이라 모름), peak: 0-1
-// x: {untracked: 기록 시작 전에 이미 쓴 %p, extSplit: {장부 출처: 그 외 중 그 출처로 추정한 %p}}
+// parts: {실행 기기[ · 도구]: %p} - 프록시 기록의 사용률 증가분(측정), other: 그 외 %p(null = 기록 전이라 모름), peak: 0-1
+// x: {untracked: 기록 시작 전에 이미 쓴 %p, est: {출처: 토큰으로 추정한 %p(프록시 기록 전 구간)},
+//     extSplit: {장부 출처: 그 외 중 그 출처로 추정한 %p}}
 function splitParts(parts, other, peak, x){
   x = x || {};
   var rows = [];
+  var byVal = function(obj, extra){
+    return Object.keys(obj || {}).map(function(o){ var r = {o: o, v: obj[o]}; for(var k in extra) r[k] = extra[k]; return r; })
+      .filter(function(r){ return r.v >= 0.05; }).sort(function(a, b){ return b.v - a.v; });
+  };
   if(x.untracked >= 0.05) rows.push({o: '기록 전', v: x.untracked, pre: true});
-  rows = rows.concat(Object.keys(parts || {}).map(function(o){ return {o: o, v: parts[o]}; })
-    .filter(function(r){ return r.v >= 0.05; }).sort(function(a, b){ return b.v - a.v; }));
+  rows = rows.concat(byVal(parts, {}), byVal(x.est, {est: true, tag: '추정'}));
   var est = x.extSplit || {}, estSum = 0;
   Object.keys(est).sort(function(a, b){ return est[b] - est[a]; }).forEach(function(o){
     estSum += est[o];
-    if(est[o] >= 0.05) rows.push({o: o, v: est[o], est: true});
+    if(est[o] >= 0.05) rows.push({o: o, v: est[o], est: true, tag: '장부 추정'});
   });
   var rest = (other === null || other === undefined) ? null : other - estSum;
   if(rest !== null && rest >= 0.05) rows.push({o: estSum > 0 ? '바깥' : '그 외', v: rest, ext: true});
@@ -1413,7 +1417,7 @@ function segStyle(r){
 function splitBar(parts, other, peak, cls, x){
   var rows = splitParts(parts, other, peak, x);
   if(!rows.length) return '';
-  var name = function(r){ return r.est ? r.o+' (추정)' : r.o; };
+  var name = function(r){ return r.est ? r.o+' ('+r.tag+')' : r.o; };
   var segs = rows.map(function(r){
     return '<i class="'+(r.ext ? 'ext' : '')+'" style="width:'+Math.min(100, r.v)+'%;'+segStyle(r)+'" title="'+esc(name(r))+' '+Math.round(r.v)+'%"></i>';
   }).join('');
@@ -1530,7 +1534,7 @@ function cardSplit(a){
   var sp = SPLIT[a.label];
   if(!sp || !(sp.peak > 0)) return '';
   return '<div class="ac-split"><span class="k">'+(sp.kind==='7d' ? '7일' : '5h')+' 어디서</span>'
-    + splitBar(sp.origins, sp.other, sp.peak, 'sm', {untracked: sp.untracked, extSplit: sp.ext_split})+'</div>';
+    + splitBar(sp.origins, sp.other, sp.peak, 'sm', {untracked: sp.untracked, est: sp.origins_est, extSplit: sp.ext_split})+'</div>';
 }
 function toneOf(p){ return p>=CRIT_AT ? 'bad' : p>=WARN_AT ? 'warn' : 'ok'; }
 function hm(ts){ return clock(ts, false); }
@@ -1764,11 +1768,13 @@ function detOrigin(){
   var w = DET && (DET.windows || []).filter(function(x){ return x.active; })[0];
   var body;
   if(!w || !(w.peak > 0)) body = '<p class="hint">지금 열린 '+detWinName()+' 창의 사용률 기록이 없습니다. 대화 중이거나 갱신하면 나타납니다.</p>';
-  else body = splitBar(w.origin_pct, w.external_pct, w.peak, 'lg', {untracked: w.untracked_pct, extSplit: w.ext_split})
+  else body = splitBar(w.origin_pct, w.external_pct, w.peak, 'lg', {untracked: w.untracked_pct, est: w.origin_est, extSplit: w.ext_split})
     + (DET.insights && DET.insights.per_pct_basis === 'active'
         ? '<p class="hint warn">끝난 '+detWinName()+' 창 기록이 아직 없어 그 외(웹·앱 등)를 가를 수 없습니다. 기기별 몫은 기록 뒤 증가분을 토큰 비율로 나눈 것입니다.</p>' : '')
-    + '<p class="hint">이 창 최고 '+Math.round(w.peak*100)+'% · 초기화 '+mdhm(w.reset*1000)+' · 기기별 몫은 이 맥 로그 토큰을 1%당 토큰('+(DET.insights && DET.insights.tokens_per_pct ? fmtTok(DET.insights.tokens_per_pct) : '-')+')으로 나눈 추정, 그 외 = 웹·앱·cct 밖 실행</p>';
-  return '<section class="panel"><div class="p-head"><h3>지금 '+detWinName()+' 창 · 어디서 썼나</h3><span class="hint">SSH 로 붙은 세션은 테일넷 기기 이름으로 · 빗금(추정)은 토큰 장부에 그 시간 활동이 있던 출처</span></div><div class="p-body">'+body+'</div></section>';
+    + '<p class="hint">이 창 최고 '+Math.round(w.peak*100)+'% · 초기화 '+mdhm(w.reset*1000)
+    + (w.proxy_from ? ' · 실선 = 프록시 기록의 사용률 증가분을 그 사이 끝난 요청의 실행 기기·도구에 나눈 값('+mdhm(w.proxy_from*1000)+'부터)' : '')
+    + ' · (추정) = '+(w.proxy_from ? '그 전 구간의 ' : '')+'이 맥 로그 토큰을 1%당 토큰('+(DET.insights && DET.insights.tokens_per_pct ? fmtTok(DET.insights.tokens_per_pct) : '-')+')으로 나눈 추정, 그 외 = 웹·앱·프록시 밖 실행</p>';
+  return '<section class="panel"><div class="p-head"><h3>지금 '+detWinName()+' 창 · 어디서 썼나</h3><span class="hint">어디서 = 실행한 기기(SSH 로 조작한 기기가 아니다) · (장부 추정)은 토큰 장부에 그 시간 활동이 있던 출처</span></div><div class="p-body">'+body+'</div></section>';
 }
 function detWindows(){
   var all = DET.windows.filter(function(w){ return w.requests || w.peak > 0; });
@@ -1778,7 +1784,7 @@ function detWindows(){
       + '<td class="'+toneOf(p)+'">'+p+'%</td>'
       + '<td>'+(w.hit_at?'<span class="badge bad">'+hm(w.hit_at*1000)+' 도달</span>':'<span class="dim">-</span>')+'</td>'
       + '<td>'+w.sessions+'</td><td>'+fmtTok(w.input+w.output+w.cache_create+w.cache_read)+'</td>'
-      + '<td class="dt-wsplit">'+(w.peak > 0 ? splitBar(w.origin_pct, ext, w.peak, 'xs', {untracked: w.untracked_pct, extSplit: w.ext_split}) : '<span class="dim">-</span>')+'</td>'
+      + '<td class="dt-wsplit">'+(w.peak > 0 ? splitBar(w.origin_pct, ext, w.peak, 'xs', {untracked: w.untracked_pct, est: w.origin_est, extSplit: w.ext_split}) : '<span class="dim">-</span>')+'</td>'
       + '<td>'+usd(w.cost)+'</td></tr>';
   }).join('');
   return rows ? '<div class="dt-scroll"><table class="tok-table dt-table"><thead><tr><th>구간</th><th>최고</th><th>한도</th><th>세션</th><th>로컬 토큰</th><th>어디서 (그 외 = 웹·앱 등)</th><th>API 환산</th></tr></thead><tbody>'+rows+moreRow(all.length, 'win', 7)+'</tbody></table></div>'
@@ -1807,7 +1813,8 @@ function detSessions(){
       var live = now - s.end*1000 < 10*M;
       return '<tr class="dt-row'+(open?' open':'')+'" data-sid="'+esc(s.session)+'"><td class="tm"><span class="caret">▸</span> '+mdhm(s.start*1000)
         + ' <span class="dim">'+esc(s.session.slice(0,8))+'</span></td>'
-        + '<td><span class="org-dot" style="background:'+originColor(s.origin||ORIGIN_UNKNOWN)+'"></span>'+esc(s.origin||ORIGIN_UNKNOWN)+'</td>'
+        + '<td><span class="org-dot" style="background:'+originColor(s.origin||ORIGIN_UNKNOWN)+'"></span>'+esc(s.origin||ORIGIN_UNKNOWN)
+        + (s.via ? ' <span class="dim" title="세션 훅이 본 SSH_CONNECTION. SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수도 있다">SSH 표시 '+esc(s.via)+'</span>' : '')+'</td>'
         + '<td class="dt-task">'+(s.title ? '<b>'+esc(s.title)+'</b>' : '')
         + '<span class="tm dim">'+esc(s.project)+(s.branch ? ' · '+esc(s.branch) : '')+'</span></td>'
         + '<td>'+durTxt(s.end-s.start)+(live?' <span class="badge acc">진행 중</span>':'')+'</td><td>'+mixBar(s.models)+'</td>'
@@ -1854,7 +1861,7 @@ function renderDetail(){
     + hbars(DET.projects, function(r){ return r.project; }, function(){ return 'var(--accent)'; }) + '</div></section></div>'
     + '<section class="panel"><div class="p-head"><h3>분석</h3><span class="hint">최근 '+DET_DAYS+'일 · 추정치</span></div><div class="p-body dt-cards">'+detInsights()+'</div></section>'
     + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+' · ' : '세션 기록 없음 (훅 미설치) · ')
-    + '이 맥에서 <code>cct</code> 로 실행한 Claude Code 세션만 계정별로 나뉩니다. 웹·앱·다른 PC 사용은 사용률 선과 외부 추정으로만 보입니다.</p>';
+    + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기·도구 포함)이 계정별로 나뉩니다. 웹·앱 등 프록시 밖 사용은 사용률 선과 외부 추정으로만 보입니다.</p>';
   detChart();
 }
 el('detail').addEventListener('click', function(e){
