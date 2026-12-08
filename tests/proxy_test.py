@@ -778,3 +778,32 @@ def test_task_settings_lift_time_limit_and_battery():
 def test_uninstall_kills_supervise_tree():
     ps = cp.supervise_kill_cmd()[-1]
     assert "*cct-proxy.py*supervise*" in ps and "taskkill.exe /F /T" in ps   # serve 를 다시 띄우는 supervise 까지
+
+
+# ── 클라이언트 종류(요청 헤더) - UA 원문·세션 ID 값은 남기지 않는다 ─────────────
+def test_client_kind_table():
+    ck = cp.client_kind
+    sid = {"x-claude-code-session-id": "abc"}
+    assert ck({"User-Agent": "claude-cli/2.1.339 (external, orca, agent-sdk/0.3.330)", **sid}) == "cc:orca"
+    assert ck({"user-agent": "claude-cli/2.1.339 (external, sdk-cli)", **sid}) == "cc:sdk-cli"
+    assert ck({"User-Agent": "claude-cli/2.1.339 (external, cli)", **sid}) == "cc:cli"
+    # gjc 실측: Claude CLI UA 를 흉내 내지만 세션 헤더가 없다 - 하나로 묶고 더 나누지 않는다
+    assert ck({"User-Agent": "claude-cli/2.1.337 (external, cli)"}) == "cc-compat"
+    assert ck({"User-Agent": "Bun/1.4.0"}) == "bun"
+    assert ck({"User-Agent": "Anthropic/JS 0.74.0"}) == "anthropic"
+    assert ck({}) is None
+    assert ck({"User-Agent": "   "}) is None
+    assert ck({"User-Agent": "claude-cli/2 (external, ORCA\x01)", **sid}) == "cc-compat"   # 형식 밖 entrypoint
+    assert ck({"User-Agent": "x" * 200}) == "x" * 24
+
+
+def test_log_records_client_kind_not_raw_ua(env, up):
+    m = env.master(up)
+    ua = "claude-cli/9.9.9 (external, orca, agent-sdk/0.1)"
+    call(m["port"], headers={"User-Agent": ua, "x-claude-code-session-id": "sess-secret-1"})
+    line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[-1]
+    raw = (env.tmp / "mac-log.jsonl").read_text()
+    assert line["client"] == "cc:orca"
+    assert "9.9.9" not in raw and "sess-secret-1" not in raw
+    assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "Bad Value!"}).get("client") is None
+    assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "cc:orca"})["client"] == "cc:orca"

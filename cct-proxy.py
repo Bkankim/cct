@@ -64,7 +64,9 @@ RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FP_RE = re.compile(r"^[0-9a-f]{12}$")
 LOG_KEYS = {"ts": int, "label": str, "fp": str, "device": str, "path": str, "rid": str, "model": str, "status": int,
             "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "u5h": float, "u7d": float,
-            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str}
+            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str}
+CLIENT_RE = re.compile(r"^[a-z0-9:._-]{1,32}$")
+CC_UA_RE = re.compile(r"^claude-cli/[^ ]+ \(external, ([a-z0-9-]{1,20})[,)]")
 
 
 def now() -> int:
@@ -143,7 +145,7 @@ class RequestLog:
             out[k] = v
         if "ts" not in out or "label" not in out or not LABEL_RE.match(out["label"]):
             return None
-        for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE)):
+        for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE), ("client", CLIENT_RE)):
             if k in out and not rx.match(out[k]):
                 del out[k]
         return out
@@ -621,6 +623,25 @@ class Remote:
 
 
 # ── 응답 분석(usage·사용률) ───────────────────────────────────────────
+def client_kind(headers: Any) -> str | None:
+    """요청 헤더 -> 클라이언트 종류(대시보드 "어디서"의 도구 구분). UA 원문·버전·세션 ID 값은 남기지 않는다.
+
+    2026-12-08 실측: Claude Code 는 `claude-cli/<ver> (external, <entrypoint>[, ...])` 와 x-claude-code-session-id 를
+    보낸다(entrypoint: cli, sdk-cli = `claude -p`, orca, sdk-py ...). gjc 는 같은 UA 를 흉내 내되 세션 헤더가 없다 -
+    그런 도구는 cc-compat 하나로 묶고 더 나누지 않는다(Aside 헤더는 실측하지 않았다). 그 밖은 UA 첫 제품 이름만.
+    """
+    get = headers.get
+    ua = (get("User-Agent") or get("user-agent") or "").strip()
+    if not ua:
+        return None
+    if ua.startswith("claude-cli/"):
+        has_sid = bool(get("x-claude-code-session-id") or get("X-Claude-Code-Session-Id"))
+        m = CC_UA_RE.match(ua)
+        return "cc:" + m.group(1) if (m and has_sid) else "cc-compat"
+    name = re.sub(r"[^a-z0-9._-]", "", ua.split()[0].split("/")[0].lower())[:24]
+    return name or None
+
+
 def ratelimit_fields(headers: http.client.HTTPMessage) -> dict:
     out: dict = {}
     for w in ("5h", "7d"):
@@ -1081,6 +1102,9 @@ def make_handler(px: Proxy):
             line.update(ratelimit_fields(resp.headers))
             if retry_from:
                 line["retry_from"] = retry_from
+            client = client_kind(self.headers)
+            if client and CLIENT_RE.match(client):
+                line["client"] = client
             px.record(line)
 
     return H

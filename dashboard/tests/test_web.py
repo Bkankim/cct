@@ -193,13 +193,19 @@ def test_split_bar_parts(tmp_path):
         [{"Mac 직접": 10}, None, 0.3],        # 그 외를 모르면(기록 전) 미상 표시
         [{}, 0, 0],                           # 사용률 0 이면 막대 없음
         [{}, None, 0.4],                      # 출처를 하나도 모르면 미상(바깥으로 칠하지 않음)
+        # 측정(프록시 기록) 몫은 실선 이름 그대로, 토큰 추정은 " (추정)", 장부 추정은 " (장부 추정)"
+        [{"mac · Orca": 30}, 5, 0.6, {"est": {"mac": 20}, "extSplit": {"pc · 원격": 3}}],
     ]
     p = tmp_path / "cases.json"
     p.write_text(json.dumps(cases), encoding="utf-8")
     r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "split"],
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
-    full, unknown, empty, allunknown = json.loads(r.stdout)
+    full, unknown, empty, allunknown, mixed = json.loads(r.stdout)
+    assert "mac · Orca <b>30%</b>" in mixed and "mac (추정) <b>20%</b>" in mixed
+    assert "pc · 원격 (장부 추정) <b>3%</b>" in mixed and "바깥 <b>2%</b>" in mixed
+    assert mixed.index("mac · Orca") < mixed.index("mac (추정)") < mixed.index("장부 추정")
+    assert mixed.count("repeating-linear-gradient") >= 4      # 추정 두 종류는 빗금(막대+범례)
     assert "출처 미상 <b>40%</b>" in allunknown and "그 외" not in allunknown
     assert "Mac 직접 <b>40%</b>" in full and "laptop <b>18%</b>" in full and "그 외 <b>14%</b>" in full
     assert "tiny" not in full                 # 0.05%p 미만은 빼고 그린다

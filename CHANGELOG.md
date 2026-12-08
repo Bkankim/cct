@@ -2,10 +2,24 @@
 
 ## Unreleased - local proxy
 
+- **"Where" is now the machine that ran the request, measured from the proxy log.** Where the local
+  proxy log covers a window, the dashboard splits each rise of the response utilization header over
+  the requests that finished since the previous rise, by machine and tool, weighted by API-equivalent
+  cost (solid segments). Earlier parts of the window keep the tokens-per-1% estimate and are labelled
+  "(추정)"; ledger-based guesses are now labelled "(장부 추정)". Conversations in this machine's logs
+  count for this machine even when driven over SSH (the SSH origin can be inherited by daemons such as
+  the Orca server); the session table shows it only as "SSH 표시 <machine>". New response fields:
+  `origin_est`, `proxy_from` on windows and `origins_est`, `proxy_from` in `/api/split`; `origin_pct`
+  now holds measured shares only.
+- **The proxy records the client kind and response time.** Log lines gain `client` (`cc:<entrypoint>`
+  for Claude Code, `cc-compat` for tools that copy its user agent without a session header, otherwise
+  the user agent's first product name; no raw user agent, versions or session ids). The dashboard
+  stores `dur_ms` and `client` and re-reads the log once to fill them for existing rows. The
+  ` · 프록시` suffix is gone: proxy-only requests show as `<machine>[ · <tool>]`.
 - **Short device names in the dashboard.** An optional local table, `~/.claude/cct-device-names.json`
   (`{"original name": "alias"}`, `--device-names`; example in `dashboard/device-names.example.json`),
   shortens machine names in the "where" legend and the proxy menu. Names not in the table are shown as
-  before, and suffixes such as ` · 프록시` stay.
+  before.
 - **Local proxy with a Mac master (optional).** New `cct-proxy.py` (standard library only,
   `uv run --script`), installed next to `cct.sh` by `install.sh` but off until
   `cct proxy install`. Each machine runs a proxy on `127.0.0.1:8781`; it swaps only the incoming
