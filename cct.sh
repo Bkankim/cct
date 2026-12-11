@@ -1647,7 +1647,7 @@ _cct_help() {
     "  cct svc-ls [--json]         계정 지정을 받는 서비스와 지정된 라벨 (오프라인)" \
     "  cct svc-fallback <서비스> on|off  429 때 cct 폴백 순서를 따를지 (오프라인)" \
     "  cct svc-429 <서비스> <라벨> <epoch>  서비스 감시가 429 를 알림 (전환, 프로브 1회)" \
-    "  cct use <라벨>              claude 실행 없이 활성(sticky) 라벨만 전환 (열린 다른 셸은 cct refresh)" \
+    "  cct use <라벨>              claude 실행 없이 계정 전환: sticky + (프록시 마스터면) 전 기기 전역 계정 (열린 다른 셸은 cct refresh)" \
     "  cct active                  현재 sticky 활성 라벨 표시" \
     "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
     "  cct off                     활성 라벨과 현재 셸 cct 인증 환경 해제" \
@@ -1656,7 +1656,7 @@ _cct_help() {
     "  cct fallback switch <라벨> <런ID>... | --all   실행 중 세션을 그 계정으로 강제 전환(캐시가 깨짐)" \
     "  cct fallback unblock <라벨> 막힘 해제" \
     "  cct proxy [state [--json]]  로컬 프록시·전역 계정 상태 (선택 기능, 오프라인)" \
-    "  cct proxy use <라벨>        전 기기 전역 계정 전환 (프록시 경유 런타임은 다음 요청부터)" \
+    "  cct proxy use <라벨>        cct use 와 같음 (전역 계정 + sticky, 프록시 설정 없어도 전역 상태 기록)" \
     "  cct proxy pair <기기> --master <URL> --out <파일> | unpair <기기> | devices   원격 기기 키" \
     "  cct proxy install | uninstall   이 기기 프록시 서비스 등록·해제 (launchd / systemd user)" \
     "  cct help                    이 도움말" \
@@ -1858,6 +1858,9 @@ _cct_active_change_locked() (
 # cct <라벨> 는 항상 claude 를 띄운다. 대시보드·스크립트처럼 계정만 바꾸고 싶은
 # 호출자를 위해 launch 없이 활성 프로필만 기록하는 경로를 둔다. 잠금·선택 중 변경
 # 가드·원자적 교체는 라벨 실행과 동일한 _cct_active_change_locked 를 그대로 쓴다.
+# 이 기기가 프록시 마스터면(설정의 "master": "local") 전역 계정과 헬퍼 모드 런도 같은 계정으로 옮긴다
+# (_cct_px_switch). 원격 기기·프록시 미설치면 예전처럼 sticky 만. "이 계정으로 전환" 하나로 이 기기의
+# 새 셸·cct-token.sh·프록시를 거치는 전 기기 런타임이 같은 계정을 쓰게 하려는 것이다(2026-12-11).
 _cct_use() {
   local label="${1-}" key tok
   if [ "$#" -ne 1 ] || [ -z "$label" ]; then
@@ -1872,6 +1875,35 @@ _cct_use() {
     return 1
   fi
   _cct_wallet_require_safe || return 1
+  key="$(_cct_key "$label")"
+  tok="$(_cct_envtok "$key")"
+  [ -n "$tok" ] || { echo "❌ '$label' 토큰 없음 (등록: cct add $label)" >&2; return 1; }
+  tok=""
+  if _cct_px_is_master; then
+    _cct_switch_all "$label"
+    return
+  fi
+  _cct_use_sticky "$label"
+}
+
+# sticky 와 전역 계정을 함께. 실패가 잦은 쪽(지갑 잠금 1회 시도)인 sticky 를 먼저 쓰고 전역을 옮긴다 -
+# 전역을 먼저 옮기고 sticky 가 실패하면 전 기기가 바뀐 채 rc 1 이 된다. 막힘은 sticky 전에 미리 본다
+# (_cct_px_switch 가 잠금 안에서 다시 본다).
+_cct_switch_all() {  # $1 라벨(형식 검증 끝)
+  local label="$1"
+  if _cct_fb_is_blocked "$label"; then
+    echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label 뒤 다시)" >&2
+    return 1
+  fi
+  _cct_use_sticky "$label" || return
+  _cct_px_switch "$label" || {
+    echo "❌ 활성 계정은 '$label' 로 바뀌었지만 전역 계정은 그대로임 (cct use $label 로 다시)" >&2
+    return 1
+  }
+}
+
+_cct_use_sticky() {  # $1 라벨(검증 끝). 활성 파일 기록 + 현재 셸 적용
+  local label="$1" key tok
   key="$(_cct_key "$label")"
   tok="$(_cct_envtok "$key")"
   [ -n "$tok" ] || { echo "❌ '$label' 토큰 없음 (등록: cct add $label)" >&2; return 1; }
@@ -3580,7 +3612,22 @@ _cct_px_bump_cmd() (
   _cct_fb_unlock
 )
 
-_cct_px_use() (  # $1 라벨
+# 이 기기가 프록시 마스터인가: 설정 파일이 있고 "master" 가 "local" 이거나 없다(cct-proxy.py 의
+# setdefault("master", "local") 과 같은 기본값). 원격 기기의 상태 파일은 아무도 읽지 않는다.
+# CCT_PROXY=0 은 셸의 BASE_URL 만 끄는 변수라 이 판정에 영향이 없다.
+# 설정 파일은 다른 판독 지점(_cct_px_ready·_cct_px_state·cct-proxy.py)처럼 심링크도 따라간다. 읽을 수 없으면 아니다.
+_cct_px_is_master() {
+  local f
+  f="$(_cct_px_config)"
+  [ -f "$f" ] && [ -r "$f" ] || return 1
+  _cct_system grep -Eq '"master"[[:space:]]*:' "$f" 2>/dev/null || return 0
+  _cct_system grep -Eq '"master"[[:space:]]*:[[:space:]]*"local"' "$f" 2>/dev/null
+}
+
+# 전역 계정 전환(폴백 잠금 안에서 한 번에): 막힌 계정이면 아무것도 바꾸지 않고 rc 1. 같은 잠금 안에서
+# 헬퍼 모드로 도는 실행 중 런(프록시가 죽었을 때 켠 세션 - 프록시를 거치지 않는다)도 그 계정으로 강제 전환
+# 표시한다. 수동 전환은 막힘을 지우지 않는다 - 막힌 계정은 cct fallback unblock 뒤 다시.
+_cct_px_switch() (  # $1 라벨
   label="${1-}"
   _cct_validate_label "$label" || exit 2
   _cct_wallet_require_safe || exit 1
@@ -3593,16 +3640,50 @@ _cct_px_use() (  # $1 라벨
     exit 1
   fi
   _cct_fb_order_init
+  same=0
   if _cct_px_read && [ "$_cct_px_label" = "$label" ]; then
-    _cct_fb_unlock
-    echo "이미 전역 계정이 '$label'"
-    exit 0
+    same=1
+  else
+    _cct_px_set_label "$label" use || { _cct_fb_unlock; echo "❌ 상태 파일 쓰기 실패: $(_cct_px_state_file)" >&2; exit 1; }
+    _cct_px_read
   fi
-  _cct_px_set_label "$label" use || { _cct_fb_unlock; echo "❌ 상태 파일 쓰기 실패: $(_cct_px_state_file)" >&2; exit 1; }
-  _cct_px_read
+  marked=0
+  while IFS= read -r rid; do
+    [ -n "$rid" ] || continue
+    f="$(_cct_fb_run_file "$rid")"
+    [ "$(_cct_fb_run_get "$f" label)" != "$label" ] || [ -n "$(_cct_fb_run_get "$f" force)" ] || continue
+    if _cct_fb_run_set "$f" "force=$label"; then
+      marked=$((marked + 1))
+      _cct_fb_debug "use mark $rid -> $label"
+    fi
+  done <<CCT_PX_RUNS
+$(_cct_fb_live_runs)
+CCT_PX_RUNS
   _cct_fb_unlock
-  echo "✓ 전역 계정 → $label (v$_cct_px_ver)"
+  if [ "$same" = 1 ]; then
+    echo "이미 전역 계정이 '$label'"
+  else
+    echo "✓ 전역 계정 → $label (v$_cct_px_ver) - 프록시를 거치는 런타임은 다음 요청부터"
+  fi
+  [ "$marked" = 0 ] || echo "✓ 프록시 밖 실행 중 세션 ${marked}개 → $label (다음 요청 한 번 뒤부터)"
+  if [ -f "$(_cct_px_config)" ] && ! _cct_px_healthz; then
+    echo "⚠️  프록시가 응답하지 않음 - 다시 뜨면 이 계정으로 돈다. 그 사이 새 cct 실행은 직결로 이 계정을 쓴다"
+  fi
+  exit 0
 )
+
+# cct proxy use: cct use 와 같은 전환(전역 + 헬퍼 런 + sticky). 프록시 설정이 없어도 전역 상태는 쓴다.
+# CCT_STICKY=0 이면 sticky 만 건너뛴다.
+_cct_px_use() {  # $1 라벨
+  local label="${1-}"
+  if [ "${CCT_STICKY:-1}" = "0" ]; then
+    _cct_px_switch "$label"
+    return
+  fi
+  _cct_validate_label "$label" || return 2
+  _cct_wallet_require_safe || return 1
+  _cct_switch_all "$label"
+}
 
 _cct_px_status_json() {  # 로컬 프록시 /_cct/status 본문(없으면 빈 출력)
   local tmp code
@@ -3973,7 +4054,7 @@ _cct_launch_label() {
   if [ "$px" = 1 ]; then
     echo "▶ 프록시 경유 실행 (전역 계정: ${pxlabel:-?})"
     if [ "${_CCT_LABEL_EXPLICIT:-0}" = "1" ] && [ -n "$pxlabel" ] && [ "$pxlabel" != "$label" ]; then
-      echo "⚠️  계정은 전역 설정을 따름 - 바꾸려면 cct proxy use $label" >&2
+      echo "⚠️  계정은 전역 설정을 따름 - 바꾸려면 cct use $label" >&2
     fi
   else
     echo "▶ $label 로 실행"

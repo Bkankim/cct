@@ -148,7 +148,7 @@
 <!-- 계정 상세 (#/account/<라벨>) - 카드를 누르면 열린다. /api/account 만 읽는다(프로브 0회). -->
 <div class="app" id="detail" hidden></div>
 <div class="tip" id="dt-tip" hidden></div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <!-- 폴백 설정 (cct fallback order·unblock) - 순서는 429 를 받은 세션이 그때 읽는다. 켜진 세션은 바로 옮기지 않는다. -->
 <dialog class="dlg" id="dlg-fallback" aria-labelledby="fb-title" closedby="any">

@@ -393,8 +393,6 @@ function cardMenu(a){
     + '<button class="mi" type="button" data-act="check" data-l="'+esc(a.label)+'"'+dis+'>토큰 점검 <span class="mono">cct check</span></button>'
     + '<button class="mi" type="button" data-act="copy" data-l="'+esc(a.label)+'">명령 복사 <span class="mono">cct '+esc(a.label)+'</span></button>'
     + '<div class="sep write-only"></div>'
-    + (PX && PX.installed && PX.epoch && PX.proxy === 'up' && a.token && PX.label !== a.label
-       ? '<button class="mi write-only" type="button" data-act="proxy-use" data-l="'+esc(a.label)+'">전 기기 이 계정으로 <span class="mono">cct proxy use</span></button>' : '')
     + '<button class="mi write-only" type="button" data-act="rename" data-l="'+esc(a.label)+'">이름 변경</button>'
     + (a.isActive ? '' : '<button class="mi write-only" type="button" data-act="hide" data-l="'+esc(a.label)+'">카드 숨기기 <span class="mono">지갑 유지</span></button>')
     + '<button class="mi danger write-only" type="button" data-act="rm" data-l="'+esc(a.label)+'">계정 삭제</button>'
@@ -457,7 +455,8 @@ function accountCard(a, dups, rec){
     + checkBit(a) + '</div>';
   var dis = a.token ? '' : ' disabled';
   var act = '<div class="ac-act">'
-    + (a.isActive
+    // sticky 활성 카드라도 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 전환 버튼을 낸다
+    + (a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label)
         ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 옮깁니다 (편집 모드)">강제 전환</button>'
         : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+dis+'>이 계정으로 전환</button>')
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">갱신</button>'
@@ -1173,7 +1172,7 @@ function renderHero(){ renderActiveBar(); renderRec(); renderKpiAlerts(); render
 
 // ── 토스트·에러 ───────────────────────────────────────────────────
 var tt;
-function toast(m, bad){ var t=el('toast'); t.textContent=m; t.className='toast show'+(bad?' bad':''); clearTimeout(tt); tt=setTimeout(function(){ t.className='toast'; }, 3200); }
+function toast(m, bad, ms){ var t=el('toast'); t.textContent=m; t.className='toast show'+(bad?' bad':''); clearTimeout(tt); tt=setTimeout(function(){ t.className='toast'; }, ms || 3200); }
 function showErr(m){
   var e=el('err');
   if(!m){ e.hidden=true; e.innerHTML=''; return; }
@@ -1240,10 +1239,7 @@ document.addEventListener('click', function(e){
   if(a==='fb-force'){ if(writeOn()) openSwitch(l); return; }
   if(a==='usage') return act(b, l+' 갱신', function(){ return api('/api/refresh', {label:l}); }).then(loadHist);
   if(a==='check') return act(b, l+' 점검', function(){ return api('/api/check', {label:l}); });
-  if(a==='use'){
-    if(!confirm(l+' 를 활성(sticky) 계정으로 기록할까요?\n새 셸은 자동 적용, 열린 터미널은 cct refresh 가 필요합니다.')) return;
-    return act(b, l+' 활성화', function(){ return api('/api/use', {label:l}).then(function(r){ toast('활성 = '+l+' · 열린 터미널에서는 cct refresh'); return r; }); });
-  }
+  if(a==='use') return switchTo(b, l, '/api/use');
   if(a==='rename'){
     var n = prompt('새 라벨 (a-z0-9_)', l); if(n===null) return; n=n.trim().toLowerCase();
     var err = validLabel(n); if(err){ toast(err, true); return; }
@@ -1258,13 +1254,7 @@ document.addEventListener('click', function(e){
         .then(function(r){ SVC = r.services || SVC; renderServices(); return null; });
     });
   }
-  if(a==='proxy-use'){
-    var pl = b.getAttribute('data-l');
-    if(!confirm('모든 기기의 프록시 경유 런타임이 다음 요청부터 '+pl+' 계정을 쓰게 할까요?\n(서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작)')) return;
-    return act(null, '전역 계정 → '+pl, function(){
-      return api('/api/proxy/use', {label:pl}).then(function(r){ PX = r.proxy || PX; renderProxy(); if(S && !menuOpen()) renderCards(); return null; });
-    });
-  }
+  if(a==='proxy-use') return switchTo(null, b.getAttribute('data-l'), '/api/proxy/use');
   if(a==='svc-use'){
     if(!writeOn()) return;
     var svc = b.getAttribute('data-svc');
@@ -1467,18 +1457,45 @@ function servicesHtml(svc, accs, write){
   }).join('');
 }
 
+// "이 계정으로 전환" 하나(카드 버튼·프록시 띠 메뉴 공통): sticky + 프록시 전역 계정 + 헬퍼 모드 세션.
+// 결과 안내(이 전환이 닿지 않는 런타임)는 토스트가 사라진 뒤에도 프록시 띠 메뉴에 남긴다.
+var LAST_SWITCH = null;
+function switchTo(b, l, path){
+  var px = PX && PX.installed && PX.epoch;
+  var q = px
+    ? l+' 로 전환할까요?\n이 기기의 활성 계정과 전 기기 전역 계정(프록시를 거치는 런타임은 다음 요청부터)을 함께 바꿉니다.\n서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작합니다.'
+    : l+' 를 활성(sticky) 계정으로 기록할까요?\n새 셸은 자동 적용, 열린 터미널은 cct refresh 가 필요합니다.';
+  if(!confirm(q)) return;
+  var done = null;
+  return act(b, l+' 로 전환', function(){
+    return api(path, {label:l}).then(function(r){
+      done = r;
+      if(r.proxy) PX = r.proxy;
+      LAST_SWITCH = {label: l, notes: r.notes || []};
+      renderProxy();
+      return r;
+    });
+  }).then(function(){
+    // act 가 마지막에 "… 완료" 토스트를 띄우므로 안내 토스트는 그 뒤에 띄워야 덮이지 않는다
+    if(!done) return;
+    var extra = done.notes || [];
+    toast((done.message || ('활성 = '+l))+(extra.length ? ' · '+extra.join(' · ') : ' · 열린 터미널에서는 cct refresh'), false, extra.length ? 9000 : 0);
+  });
+}
+
 // 로컬 프록시 전역 계정(cct proxy state, 오프라인). 설치 안 됐으면 버튼을 숨긴다. 토큰은 오지 않는다.
 var PX = null;
 function loadProxy(){
   return api('/api/proxy').then(function(r){
-    var was = PX && PX.proxy === 'up' && PX.label;
+    var was = pxCardKey(PX);
     PX = r;
     var host = el('proxy-host');
     if(!(host && host.querySelector('details[open]'))) renderProxy();
-    // 카드 메뉴의 "전 기기 이 계정으로" 항목은 전역 계정에 따라 달라진다
-    if(was !== (PX && PX.proxy === 'up' && PX.label) && S && !menuOpen()) renderCards();
-  }).catch(function(){ PX = null; renderProxy(); });
+    // 활성 카드의 "이 계정으로 전환"/"강제 전환" 버튼은 전역 계정(프록시 up 여부 무관)에 따라 달라진다
+    if(was !== pxCardKey(PX) && S && !menuOpen()) renderCards();
+  }).catch(function(){ var was = pxCardKey(PX); PX = null; renderProxy(); if(was && S && !menuOpen()) renderCards(); });
 }
+function pxCardKey(px){ return px && px.installed && px.epoch && px.label ? px.label : ''; }
 function renderProxy(){
   var host = el('proxy-host'); if(!host) return;
   var accs = (S && S.accounts || []).filter(function(a){ return a.token && !a.hidden; });
@@ -1517,8 +1534,17 @@ function proxyHtml(px, accs, write, now){
     + '전역 · '+esc(px.label || '-')+(down ? ' (프록시 응답 없음)' : '')+dots+'</summary><div class="pop">'
     + (items || '<p class="note">고를 계정이 없습니다.</p>')
     + (dev ? '<div class="sep"></div>'+dev : '')
-    + '<p class="note">고르면 프록시를 거치는 모든 기기의 런타임이 다음 요청부터 그 계정을 씁니다. 서비스 지정 계정은 바뀌지 않습니다.'+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+    + '<p class="note">고르면 카드의 "이 계정으로 전환"과 같습니다: 이 기기의 활성 계정과, 프록시를 거치는 모든 기기의 런타임이 다음 요청부터 그 계정을 씁니다. 서비스 지정 계정은 바뀌지 않습니다.'+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+    + switchNotesHtml(LAST_SWITCH)
     + '</div></details>';
+}
+
+function switchNotesHtml(ls){
+  if(!ls) return '';
+  var rows = ls.notes || [];
+  if(!rows.length) return '';
+  return '<div class="sep"></div><p class="note">마지막 전환 → '+esc(ls.label)+'</p>'
+    + rows.map(function(t){ return '<p class="note">'+esc(t)+'</p>'; }).join('');
 }
 
 var SPLIT = {};

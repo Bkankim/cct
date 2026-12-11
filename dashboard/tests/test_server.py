@@ -264,7 +264,7 @@ def test_write_gate_403(client, app, path, body):
 
 
 def test_read_endpoints_need_no_write_header(client):
-    assert client.post("/api/use", {"label": "alt5"})[0] == 200
+    assert client.post("/api/use", {"label": "alt4"})[0] == 200
     assert client.post("/api/off")[0] == 200
     assert client.post("/api/settings", {"auto_min": 15})[0] == 200
 
@@ -368,13 +368,13 @@ def test_fp_derives_duplicates(client):
 # ---------------------------------------------------------------- 전환·쓰기
 
 def test_use_and_off(client, app):
-    code, out = client.post("/api/use", {"label": "alt5"})
+    code, out = client.post("/api/use", {"label": "alt4"})
     assert code == 200
     assert out["hint"] == "열린 터미널은 cct refresh"
-    assert out["state"]["status"]["active"] == "alt5"
-    assert [a["active"] for a in out["state"]["accounts"] if a["label"] == "alt5"] == [True]
+    assert out["state"]["status"]["active"] == "alt4"
+    assert [a["active"] for a in out["state"]["accounts"] if a["label"] == "alt4"] == [True]
     # sticky 가 꺼진 clean env 로는 use 가 rc 1 이므로 이 호출만 CCT_STICKY=1 을 쓴다.
-    assert calls_of(app, "use")[-1]["args"] == ["use", "alt5"]
+    assert calls_of(app, "use")[-1]["args"] == ["use", "alt4"]
 
     code, out = client.post("/api/off")
     assert code == 200
@@ -2525,3 +2525,214 @@ def test_account_window_measured_never_exceeds_peak(client, app, tmp_path, prici
     assert sum(w["origin_pct"].values()) == pytest.approx(36.0)
     total = w["untracked_pct"] + sum(w["origin_pct"].values()) + sum(w["origin_est"].values()) + (w["external_pct"] or 0)
     assert total <= 46.0 + 1e-6
+
+
+# ---------------------------------------------------------------- 사용률 기록 출처 (2026-12-11)
+# 실데이터: statusline 캐시가 세션 시작 라벨에 낡은 7d 값(0.48)을 붙여 같은 history 에 쓰면서
+# 프록시·직접 조회 값(0.83)과 번갈아 기록됐다. 출처를 칸으로 나누고 statusline 은 프록시 설치 때 쓰지 않는다.
+
+def _history_rows(app, label):
+    with app.db._lock:
+        return app.db.conn.execute(
+            "SELECT at, src, u7 FROM history WHERE label=? ORDER BY at, src", (label,)).fetchall()
+
+
+def test_history_keeps_source_and_same_second_rows(app):
+    now = srv.now_i()
+    w = {"7d": {"utilization": 0.83, "reset": now + 86400, "status": "allowed"}}
+    app.db.record_usage("main", {"state": "ok", "windows": w}, at=now - 10, src="proxy")
+    app.db.record_usage("main", {"state": "ok", "windows": dict(w)}, at=now - 10, src="probe")
+    rows = _history_rows(app, "main")
+    assert [(r[0], r[1]) for r in rows] == [(now - 10, "probe"), (now - 10, "proxy")]   # 같은 초도 덮지 않음
+
+
+def test_history_migrates_old_table_without_source(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE history (at INTEGER NOT NULL, label TEXT NOT NULL, state TEXT,"
+              " u5 REAL, u7 REAL, uf REAL, r5 INTEGER, r7 INTEGER, rf INTEGER, PRIMARY KEY (at, label))")
+    now = srv.now_i()
+    c.execute("INSERT INTO history VALUES (?, 'main', 'ok', NULL, 0.5, NULL, NULL, ?, NULL)", (now - 60, now + 9))
+    c.commit()
+    c.close()
+    db = srv.DashDB(path)
+    try:
+        with db._lock:
+            rows = db.conn.execute("SELECT at, label, src, u7 FROM history").fetchall()
+        assert rows == [(now - 60, "main", None, 0.5)]                 # 옛 행은 출처 없음으로 보존
+        db.record_usage("main", {"state": "ok", "windows": {"7d": {"utilization": 0.6, "reset": now + 9}}},
+                        at=now - 60, src="probe")
+        assert db.history_count() == 2
+    finally:
+        db.close()
+    db = srv.DashDB(path)                                              # 두 번째 열기는 그대로
+    try:
+        assert db.history_count() == 2
+    finally:
+        db.close()
+
+
+def test_history_migration_is_one_transaction(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE history (at INTEGER NOT NULL, label TEXT NOT NULL, state TEXT,"
+              " u5 REAL, u7 REAL, uf REAL, r5 INTEGER, r7 INTEGER, rf INTEGER, PRIMARY KEY (at, label))")
+    c.execute("INSERT INTO history VALUES (1, 'main', 'ok', NULL, 0.5, NULL, NULL, 9, NULL)")
+    c.commit()
+    c.close()
+    real = sqlite3.connect
+
+    class Boom(sqlite3.Connection):
+        def execute(self, sql, *a):
+            if sql.startswith("INSERT INTO history (at"):
+                raise sqlite3.OperationalError("disk full")      # RENAME·CREATE 뒤 복사에서 죽음
+            return super().execute(sql, *a)
+
+    monkeypatch.setattr(srv.sqlite3, "connect", lambda *a, **k: real(*a, factory=Boom, **k))
+    with pytest.raises(sqlite3.OperationalError):
+        srv.DashDB(path)
+    monkeypatch.setattr(srv.sqlite3, "connect", real)
+    db = srv.DashDB(path)                                              # 다시 열면 이전이 처음부터 다시 돈다
+    try:
+        with db._lock:
+            rows = db.conn.execute("SELECT at, label, src, u7 FROM history").fetchall()
+            old = db.conn.execute("SELECT name FROM sqlite_master WHERE name='history_old'").fetchall()
+        assert rows == [(1, "main", None, 0.5)] and old == []
+    finally:
+        db.close()
+
+
+def test_statusline_ignored_when_proxy_installed_even_if_idle(app, tmp_path):
+    cfg = tmp_path / "cct-proxy.json"
+    cfg.write_text('{"master": "local"}', encoding="utf-8")
+    app.proxy_config_path = cfg
+    app.proxy_log = tmp_path / "proxy.jsonl"                           # 비어 있음 = 최근 프록시 요청 없음(밤)
+    now = _passive_setup(app, tmp_path, seven=48)
+    app._passive_tick()
+    assert app.state.account("main").get("usage") is None
+    assert _history_rows(app, "main") == []
+    assert now > 0
+
+
+def test_statusline_lower_value_in_same_window_is_stale(app, tmp_path):
+    now = _passive_setup(app, tmp_path, five=10, seven=48)
+    r7 = now + 86400
+    app.state.set_usage("main", {"state": "ok", "windows": {
+        "7d": {"utilization": 0.83, "reset": r7, "status": "allowed"}}}, at=now - 9000)
+    app._passive_tick()
+    w = app.state.account("main")["usage"]["windows"]
+    assert w["7d"]["utilization"] == pytest.approx(0.83)              # 같은 창에서 낮은 값은 낡은 값
+    assert w["5h"]["utilization"] == pytest.approx(0.10)              # 새로 아는 창은 반영
+    assert [r[1] for r in _history_rows(app, "main")] == ["statusline"]
+
+
+def test_statusline_only_stale_windows_records_nothing(app, tmp_path):
+    now = _passive_setup(app, tmp_path, five=10, seven=48)
+    app.state.set_usage("main", {"state": "ok", "windows": {
+        "5h": {"utilization": 0.2, "reset": now + 3600, "status": "allowed"},
+        "7d": {"utilization": 0.83, "reset": now + 86400, "status": "allowed"}}}, at=now - 9000)
+    app._passive_tick()
+    assert app.state.account("main")["usage_at"] == now - 9000         # 덮지 않음
+    assert _history_rows(app, "main") == []
+
+
+# ---------------------------------------------------------------- 전환 하나 (2026-12-11)
+# "이 계정으로 전환"이 sticky 만 바꾸고 프록시 전역 계정은 그대로라 실행 중 런타임이 429 폴백 계정을 계속 썼다.
+
+def test_use_switches_proxy_global_and_sticky(client, app):
+    code, out = client.post("/api/use", {"label": "alt4"})
+    assert code == 200, out
+    assert out["proxy"]["label"] == "alt4" and out["proxy"]["reason"] == "use"
+    assert out["state"]["status"]["active"] == "alt4"
+    assert out["lines"][0].startswith("✓ 활성 = alt4")
+    assert out["notes"][0].startswith("✓ 전역 계정 → alt4")                  # cct 출력 둘째 줄부터가 notes
+    assert any("memsvc" in n and "지정 계정" in n for n in out["notes"])     # svc-use 서비스는 그대로
+    assert any("cct refresh" in n for n in out["notes"])                     # 이미 받은 토큰 안내
+
+
+def test_use_blocked_account_changes_nothing(client, app):
+    before = dict(app.fake_cct.proxy)
+    code, out = client.post("/api/use", {"label": "alt5"})                  # 픽스처에서 막힌 계정
+    assert code == 409 and "막혀 있음" in out["error"]["message"]
+    assert app.fake_cct.proxy == before and app.fake_cct.active == "main"
+
+
+def test_use_partial_failure_shows_stderr(client, app):
+    fake = app.fake_cct
+    real = fake._proxy_switch
+    fake._proxy_switch = lambda label: (1, "", "❌ 폴백 잠금 실패")        # sticky 뒤 전역 전환만 실패
+    try:
+        code, out = client.post("/api/use", {"label": "alt4"})
+    finally:
+        fake._proxy_switch = real
+    assert code == 409 and "폴백 잠금 실패" in out["error"]["message"]
+    assert "✓" not in out["error"]["message"]
+
+
+def test_proxy_use_is_same_switch(client, app):
+    code, out = client.post("/api/proxy/use", {"label": "alt4"}, WRITE)
+    assert code == 200, out
+    assert out["proxy"]["label"] == "alt4" and app.fake_cct.active == "alt4"
+    assert calls_of(app, "use")[-1]["args"] == ["use", "alt4"]
+
+
+def test_use_without_proxy_keeps_old_behavior(client, app):
+    app.fake_cct.proxy_installed = False
+    code, out = client.post("/api/use", {"label": "alt5"})                  # 프록시가 없으면 막힘과 무관
+    assert code == 200 and out["state"]["status"]["active"] == "alt5"
+    assert out["proxy"]["installed"] is False
+    assert not any("cct refresh" in n for n in out["notes"])
+
+
+def test_use_real_cct_contract(tmp_path):
+    """실제 cct.sh 로 /api/use 경로: 전역 상태 파일과 sticky 가 함께 바뀐다(임시 HOME·가짜 토큰, 네트워크 없음)."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    wallet = home / ".claude" / "tokens.env"
+    wallet.write_text("CCT_TOKEN_ALPHA=fake-a\n#cctlabel:CCT_TOKEN_ALPHA=alpha\n"
+                      "CCT_TOKEN_BETA=fake-b\n#cctlabel:CCT_TOKEN_BETA=beta\n", encoding="utf-8")
+    os.chmod(wallet, 0o600)
+    cfg = home / ".claude" / "cct-proxy.json"
+    cfg.write_text('{"port": 1, "master": "local", "wallet": "%s"}' % wallet, encoding="utf-8")
+    cct = srv.Cct(HERE.parent.parent / "cct.sh", home=home, proxy_config=cfg)
+    state = srv.State(tmp_path / "st.json")
+    app = srv.App(cct=cct, state=state, web_dir=tmp_path / "web", live_file=tmp_path / "none.json",
+                  bind="127.0.0.1", port=0, auto_tick=60)
+    httpd = srv.make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    c = Client("http://127.0.0.1:%d" % app.port)
+    try:
+        code, out = c.post("/api/use", {"label": "beta"})                       # 실제 HTTP POST 한 번
+        assert code == 200, out
+        st = (home / ".claude" / "tokens.env.fallback" / "proxy").read_text().split("\t")
+        assert st[2] == "beta" and st[5].strip() == "use"
+        assert (home / ".claude" / "cct-active").read_text().strip() == "beta"
+        assert out["proxy"]["label"] == "beta" and out["proxy"]["installed"] is True
+        assert isinstance(out["notes"], list)
+        assert any("응답하지 않음" in n for n in out["notes"])                 # 포트 1 = 프록시 없음 - cct 출력 둘째 줄부터
+        assert any("cct refresh" in n for n in out["notes"])
+        blk = home / ".claude" / "tokens.env.fallback" / "blocked"
+        blk.write_text("alpha\t%d\trate_limit\t1\tabcdefabcdef\tr1\n" % (srv.now_i() + 999))
+        os.chmod(blk, 0o600)
+        code, out = c.post("/api/use", {"label": "alpha"})
+        assert code == 409 and "막혀 있음" in out["error"]["message"]
+        assert (home / ".claude" / "cct-active").read_text().strip() == "beta"
+        assert (home / ".claude" / "tokens.env.fallback" / "proxy").read_text().split("\t")[2] == "beta"
+        assert "fake-a" not in json.dumps(out) and "fake-b" not in json.dumps(out)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        app.close()
+
+
+def test_use_requires_json_content_type(app, client):
+    req = urllib.request.Request(client.base + "/api/use", data=b'{"label": "alt4"}', method="POST")
+    req.add_header("Content-Type", "text/plain")          # 교차 출처 단순 요청 모양
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req, timeout=10)
+    assert exc.value.code == 415
+    assert app.fake_cct.active == "main" and app.fake_cct.proxy["label"] == "main"
+    assert calls_of(app, "use") == []
