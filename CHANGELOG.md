@@ -2,6 +2,20 @@
 
 ## Unreleased - local proxy
 
+- **"Switch to this account" is one switch.** `cct use <label>` (and the dashboard's card button) now
+  also moves the local proxy's global account on every machine and marks running helper-mode sessions
+  for a forced switch when this machine is the proxy master; before, it changed only the sticky label
+  and runtimes behind the proxy kept the account a 429 fallback had moved to. `cct proxy use` does the
+  same switch, including the sticky label. A blocked account is refused before anything changes. On
+  remote machines and without a proxy, `cct use` behaves as before. The dashboard's `/api/use` and
+  `/api/proxy/use` return `proxy`, `lines` and `notes` (runtimes the switch does not reach), shown in
+  the toast and in the proxy menu; the card menu's separate "전 기기 이 계정으로" item is gone.
+- **Usage history no longer mixes stale statusline values.** With a proxy config present the dashboard
+  never reads the statusline cache (it used to resume when proxy traffic was idle for 10 minutes and
+  wrote a session's stale value to the session's start label), and a cached value lower than a known
+  value for the same window is dropped. History rows gain a `src` column (`probe`, `proxy`,
+  `statusline`); existing databases are migrated once and old rows keep `src` empty.
+
 - **"Where" is now the machine that ran the request, measured from the proxy log.** Where the local
   proxy log covers a window, the dashboard splits each rise of the response utilization header over
   the requests that finished since the previous rise, by machine and tool, weighted by API-equivalent

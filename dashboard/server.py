@@ -448,11 +448,32 @@ class DashDB:
         with self._lock, self.conn:
             if self.is_file:
                 self.conn.execute("PRAGMA journal_mode=WAL")
+            # src = 값의 출처(probe 직접 조회 | proxy 응답 헤더 | statusline 캐시). 출처마다 따로 남겨 같은 초의
+            # 다른 출처가 서로 덮지 않게 한다. 0.4 이하 DB(src 없음, PK (at, label))는 표를 다시 만들어 옮긴다 -
+            # 옛 행의 출처는 알 수 없어 NULL 로 둔다.
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS history ("
                 " at INTEGER NOT NULL, label TEXT NOT NULL, state TEXT,"
-                " u5 REAL, u7 REAL, uf REAL, r5 INTEGER, r7 INTEGER, rf INTEGER,"
-                " PRIMARY KEY (at, label))")
+                " u5 REAL, u7 REAL, uf REAL, r5 INTEGER, r7 INTEGER, rf INTEGER, src TEXT,"
+                " PRIMARY KEY (at, label, src))")
+            hcols = {r[1] for r in self.conn.execute("PRAGMA table_info(history)")}
+            if "src" not in hcols:
+                # 표 바꾸기는 한 트랜잭션으로 - sqlite3 레거시 모드는 DDL 앞에서 BEGIN 을 열지 않아, 중간에 죽으면
+                # 빈 새 표만 남고 다음 기동은 src 가 있어 이전을 건너뛴다.
+                if self.conn.in_transaction:
+                    self.conn.commit()
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute("DROP INDEX IF EXISTS idx_history_at")
+                self.conn.execute("ALTER TABLE history RENAME TO history_old")
+                self.conn.execute(
+                    "CREATE TABLE history ("
+                    " at INTEGER NOT NULL, label TEXT NOT NULL, state TEXT,"
+                    " u5 REAL, u7 REAL, uf REAL, r5 INTEGER, r7 INTEGER, rf INTEGER, src TEXT,"
+                    " PRIMARY KEY (at, label, src))")
+                self.conn.execute(
+                    "INSERT INTO history (at, label, state, u5, u7, uf, r5, r7, rf, src)"
+                    " SELECT at, label, state, u5, u7, uf, r5, r7, rf, NULL FROM history_old")
+                self.conn.execute("DROP TABLE history_old")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_at ON history(at)")
             self.conn.execute(
@@ -535,8 +556,8 @@ class DashDB:
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     # -- 사용률 히스토리
-    def record_usage(self, label: str, usage: dict, at: int | None = None) -> None:
-        """프로브 1회의 창 사용률을 한 줄로 남긴다. 실패 프로브는 NULL 로 남아 공백이 된다."""
+    def record_usage(self, label: str, usage: dict, at: int | None = None, src: str = "probe") -> None:
+        """창 사용률 한 줄(src = probe | proxy | statusline). 실패 프로브는 NULL 로 남아 공백이 된다."""
         at = at or now_i()
         windows = usage.get("windows") or {}
 
@@ -557,9 +578,9 @@ class DashDB:
         with self._lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO history"
-                " (at, label, state, u5, u7, uf, r5, r7, rf)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (at, label, usage.get("state"), u5, u7, uf, r5, r7, rf))
+                " (at, label, state, u5, u7, uf, r5, r7, rf, src)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (at, label, usage.get("state"), u5, u7, uf, r5, r7, rf, src))
             self.conn.execute(
                 "DELETE FROM history WHERE at < ?",
                 (now_i() - HIST_RETAIN_DAYS * 86400,))
@@ -805,11 +826,6 @@ class DashDB:
                     " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY at", (since,)):
                 out[row[0]] = row[1:]
         return out
-
-    def proxy_last_at(self) -> int | None:
-        with self._lock:
-            row = self.conn.execute("SELECT MAX(at) FROM proxy_requests").fetchone()
-        return row[0] if row and row[0] else None
 
     def tokens_report(self, days: int) -> list[tuple]:
         """날짜 x 모델 집계 행. cost 합계와 '비용 미상' 엔트리 수를 함께 돌려준다."""
@@ -1994,8 +2010,6 @@ class Cct:
         r = self.run(["proxy", "state", "--json"])
         return parse_json_tail(r.out), r
 
-    def proxy_use(self, label: str) -> CctResult:
-        return self.run(["proxy", "use", label])
 
 
 class FakeCct(Cct):
@@ -2199,15 +2213,10 @@ class FakeCct(Cct):
                 return 2, "", "❌ 라벨 형식 오류"
             if label not in self.accounts or not self.accounts[label]["has_token"]:
                 return 1, "", "❌ '%s' 토큰 없음" % label
-            b = self.fb_blocked.get(label)
-            if b and (b["until"] == 0 or b["until"] > now_i()):
-                return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
-            if self.proxy["label"] == label:
-                return 0, "이미 전역 계정이 '%s'\n" % label, ""
-            v = self.proxy["version"] + 1
-            self.proxy.update({"version": v, "label": label, "label_since": v, "updated": now_i(), "reason": "use"})
-            self.proxy_peers["pc-one"].update({"acked": v, "last_seen": now_i()})
-            return 0, "✓ 전역 계정 → %s (v%d)\n" % (label, v), ""
+            rc, out, err = self._proxy_switch(label)
+            if rc == 0:
+                self.active = label              # cct proxy use 도 sticky 를 같이 옮긴다
+            return rc, out, err
         return 2, "", "사용법: cct proxy ..."
 
     # 픽스처 서비스 하나(중립 이름). 지정 상태만 메모리에 둔다.
@@ -2273,8 +2282,27 @@ class FakeCct(Cct):
         acc = self.accounts.get(label)
         if acc is None or not acc["has_token"]:
             return 1, "", "❌ '%s' 토큰 없음" % label
+        line = "✓ 활성 = %s (열린 다른 셸은 cct refresh)\n" % label
+        if self.proxy_installed:                 # 픽스처는 마스터 기기 - cct use 가 전역 계정도 옮긴다(sticky 먼저)
+            b = self.fb_blocked.get(label)
+            if b and (b["until"] == 0 or b["until"] > now_i()):
+                return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
+            self.active = label
+            rc, out, err = self._proxy_switch(label)
+            return rc, line + out, err
         self.active = label
-        return 0, "✓ 활성 = %s (열린 다른 셸은 cct refresh)\n" % label, ""
+        return 0, line, ""
+
+    def _proxy_switch(self, label: str) -> tuple[int, str, str]:
+        b = self.fb_blocked.get(label)
+        if b and (b["until"] == 0 or b["until"] > now_i()):
+            return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
+        if self.proxy["label"] == label:
+            return 0, "이미 전역 계정이 '%s'\n" % label, ""
+        v = self.proxy["version"] + 1
+        self.proxy.update({"version": v, "label": label, "label_since": v, "updated": now_i(), "reason": "use"})
+        self.proxy_peers["pc-one"].update({"acked": v, "last_seen": now_i()})
+        return 0, "✓ 전역 계정 → %s (v%d) - 프록시를 거치는 런타임은 다음 요청부터\n" % (label, v), ""
 
     def _add(self, rest: list[str], stdin_text: str | None) -> tuple[int, str, str]:
         if len(rest) != 1:
@@ -2804,8 +2832,10 @@ class App:
         """
         if not self.sessions_file:
             return
-        if self._proxy_active():
-            # 프록시가 돌면 statusline 의 라벨 추정(세션 시작 라벨)이 전환 뒤 틀린다 - 프록시 로그만 쓴다
+        if self._proxy_installed():
+            # 프록시를 쓰면 statusline 의 라벨 추정(세션 시작 라벨)이 전환 뒤 틀린다 - 프록시 로그만 쓴다.
+            # "최근 10분 프록시 요청"으로만 끄면 요청이 뜸한 밤에 다시 켜져, 낡은 값이 세션 시작 라벨에
+            # 기록됐다(2026-12-11 실측: 한 계정의 7d 0.48 이 프록시 0.83 과 번갈아 기록).
             return
         try:
             st = self.live_file.stat()
@@ -2835,30 +2865,36 @@ class App:
         prev = acc.get("usage")
         usage = dict(prev) if isinstance(prev, dict) else {}
         windows = dict(usage.get("windows") or {})
+        fresh = False
         for key, src in (("5h", "five_hour"), ("7d", "seven_day")):
             w = limits.get(src)
             pct, reset = (w.get("used_percentage"), w.get("resets_at")) if isinstance(w, dict) else (None, None)
             if (isinstance(pct, (int, float)) and not isinstance(pct, bool)
                     and isinstance(reset, int) and 0 <= pct <= 100):
+                old = windows.get(key)
+                if (isinstance(old, dict) and old.get("reset") == reset
+                        and isinstance(old.get("utilization"), (int, float))
+                        and old["utilization"] > pct / 100):
+                    # 같은 창(같은 reset) 안에서 사용률은 줄지 않는다 - 더 낮으면 세션이 들고 있던 낡은 값이다
+                    continue
                 windows[key] = {"utilization": pct / 100, "reset": reset,
                                 "status": "rejected" if pct >= 100 else "allowed"}
-        if not any(k in windows for k in ("5h", "7d")):
+                fresh = True
+        if not fresh:
             return
         usage.update({"label": label, "state": "ok", "windows": windows, "source": "statusline"})
         self.state.set_usage(label, usage, at=at)
-        self.db.record_usage(label, usage, at=at)
+        self.db.record_usage(label, usage, at=at, src="statusline")
         self._update_alerts(label, usage)
         self.state.save()
 
-    def _proxy_active(self) -> bool:
-        if self.proxy_log is None or self.proxy_config_path is None or not self.proxy_config_path.exists():
-            return False
-        last = self.db.proxy_last_at()
-        return bool(last and now_i() - last <= LIVE_STALE_SEC)
+    def _proxy_installed(self) -> bool:
+        """이 기기에 프록시 설정 파일이 있다(요청이 뜸해도 런타임은 프록시를 탄다)."""
+        return self.proxy_config_path is not None and self.proxy_config_path.exists()
 
     def _live_or_blank(self, label_guess: str | None) -> dict:
-        """statusline 캐시. 프록시가 활성이면 어느 계정의 응답인지 알 수 없어 카드에 쓰지 않는다(빈 객체)."""
-        if self._proxy_active():
+        """statusline 캐시. 프록시를 쓰면 어느 계정의 응답인지 알 수 없어 카드에 쓰지 않는다(빈 객체)."""
+        if self._proxy_installed():
             live = read_live(Path("/nonexistent/cct-live"), fake=False)
             live["proxy"] = True
             return live
@@ -2893,7 +2929,7 @@ class App:
                 continue
             usage.update({"label": label, "state": "ok", "windows": windows, "source": "proxy"})
             self.state.set_usage(label, usage, at=at)
-            self.db.record_usage(label, usage, at=at)
+            self.db.record_usage(label, usage, at=at, src="proxy")
             self._update_alerts(label, usage)
             changed = True
         if changed:
@@ -3159,14 +3195,38 @@ class App:
         label, err = self._require_label(body)
         if err:
             return err
+        return self._switch(label)
+
+    def _switch(self, label: str) -> tuple[int, dict]:
+        """"이 계정으로 전환" 하나: cct use 가 sticky 와 (프록시 마스터면) 전 기기 전역 계정·헬퍼 런을 함께 옮긴다.
+
+        lines 는 cct use 출력 그대로. notes = lines 의 둘째 줄부터(헬퍼 런 수·프록시 응답 없음 안내 - 다시
+        해석하지 않는다) + 이 전환이 닿지 않는 런타임 안내(svc-use 로 지정된 서비스, 토큰을 이미 받아 든 도구).
+        """
         r = self.cct.use(label)
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         self.invalidate()
         if r.rc != 0:
+            errs = [ln.strip() for ln in strip_ansi(r.err or "").splitlines() if ln.strip()]
+            if r.rc not in (2, 124) and errs:
+                # sticky 는 바뀌고 전역 전환만 실패하면 stdout 첫 줄이 성공 줄이다 - 실패 사유(stderr)를 보인다
+                return self._err(409, "cct_failed", " · ".join(errs))
             return self._cct_err(r)
-        return self._ok({"label": label, "message": r.message,
-                         "hint": "열린 터미널은 cct refresh"})
+        lines = [ln.strip() for ln in strip_ansi(r.out or "").splitlines() if ln.strip()]
+        px, _ = self.cct.proxy_state()
+        if isinstance(px, dict):
+            px = self._with_device_names(px)
+        notes = lines[1:]
+        rows, _ = self.cct.svc_ls()
+        for row in rows or []:
+            if row.get("label") and row["label"] != label:
+                notes.append("서비스 %s 는 지정 계정 %s 유지 (cct svc-use)" % (row["name"], row["label"]))
+        if isinstance(px, dict) and px.get("installed"):
+            notes.append("프록시를 거치지 않고 토큰을 이미 받아 든 도구(프록시 전에 연 셸의 gjc·claude -p 등)는"
+                         " cct refresh 또는 재시작 뒤 바뀝니다")
+        return self._ok({"label": label, "message": r.message, "lines": lines, "notes": notes,
+                         "proxy": px, "hint": "열린 터미널은 cct refresh"})
 
     def api_off(self) -> tuple[int, dict]:
         r = self.cct.off()
@@ -3329,16 +3389,11 @@ class App:
         return data
 
     def api_proxy_use(self, body: dict) -> tuple[int, dict]:
+        # 프록시 띠 메뉴도 카드의 "이 계정으로 전환"과 같은 전환이다(전역 + sticky, 2026-12-11).
         label, err = self._require_label(body, existing=True)
         if err:
             return err
-        r = self.cct.proxy_use(label)
-        self.state.log_add(r.cmd, r.rc, r.ms)
-        self.state.save()
-        if r.rc != 0:
-            return self._cct_err(r)
-        data, _ = self.cct.proxy_state()
-        return 200, {"ok": True, "message": r.message, "proxy": self._with_device_names(data) if data else data}
+        return self._switch(label)
 
     def api_services(self) -> tuple[int, dict]:
         rows, r = self.cct.svc_ls()
@@ -3939,6 +3994,8 @@ class App:
 
 # ---------------------------------------------------------------- HTTP
 
+# 편집 모드 밖에서도 부르지만(카드의 "이 계정으로 전환") 전 기기에 닿는 쓰기 - JSON 본문만 받는다.
+JSON_ONLY_PATHS = {"/api/use"}
 WRITE_PATHS = {"/api/add", "/api/rm", "/api/rename", "/api/hide", "/api/card-order",  # X-CCT-Write: 1 필요
                "/api/fallback/order", "/api/fallback/switch", "/api/fallback/unblock",
                "/api/svc-use", "/api/svc-fallback", "/api/proxy/use"}
@@ -4011,6 +4068,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, "bad_request", "Content-Length 가 올바르지 않습니다")
             return None
         if length > MAX_BODY:
+            self.close_connection = True                 # 본문을 읽지 않고 거부 - 남은 바이트가 다음 요청이 되지 않게
             self._error(413, "too_large", "요청 바디가 너무 큽니다")
             return None
         if length <= 0:
@@ -4103,11 +4161,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if not path.startswith("/api/"):
+            self.close_connection = True                 # 본문을 읽지 않고 거부 - 아래 403 과 같은 이유
             self._error(404, "not_found", "없는 엔드포인트입니다")
             return
         if path in WRITE_PATHS and self.headers.get("X-CCT-Write") != "1":
+            # 본문을 읽지 않고 거부하므로 연결을 닫는다 - keep-alive 로 남으면 남은 본문이 다음 요청으로 읽혀
+            # 그 안에 넣은 요청(헤더 포함)이 게이트를 지난다.
+            self.close_connection = True
             self._error(403, "write_disabled",
                         "편집 모드가 꺼져 있습니다 (X-CCT-Write: 1 필요)")
+            return
+        if path in JSON_ONLY_PATHS and not (self.headers.get("Content-Type") or "").lower().startswith(
+                "application/json"):
+            # 다른 사이트의 단순 POST(text/plain·form)는 사전 요청 없이 127.0.0.1 로 올 수 있다. 전환은 전 기기
+            # 전역 계정까지 옮기므로 JSON 만 받아 교차 출처 요청이 브라우저 사전 요청에서 막히게 한다.
+            self.close_connection = True
+            self._error(415, "json_required", "Content-Type: application/json 이 필요합니다")
             return
         body = self._read_body()
         if body is None:

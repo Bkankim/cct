@@ -11,6 +11,9 @@ export CCT_GJC_WARN=0   # 호스트의 gjc 상태가 테스트 출력에 새지 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # 실행 시험이 실제 HOME 의 설치본 유무에 흔들리지 않게 폴백 헬퍼는 리포 사본으로 고정한다.
 export CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh"
+# 실제 HOME 의 프록시 설정(맥 마스터)과 떠 있는 실프록시가 실행·전환 시험에 끼지 않게, 따로 정하지 않은
+# 시험은 없는 경로를 본다(프록시 시험은 px_env 로 자기 설정을 준다).
+export CCT_PROXY_CONFIG="/nonexistent/cct-test-proxy.json"
 # cct 가 claude 앞에 붙이는 인자(--settings 와 헬퍼 JSON). 정확한 인자 목록 기대값에 쓴다.
 # 설정 JSON 은 argv 가 아니라 런 상태 디렉터리의 0600 파일 경로로 넘긴다(경로의 런 ID 는 매번 달라 <SETTINGS> 로 바꿔 비교).
 FB_SETTINGS_ARG="--settings <SETTINGS>"
@@ -4538,7 +4541,7 @@ test_proxy(){
   chk "비상구는 BASE_URL 없음" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
   out="$(pxc '_cct_px_healthz(){ _cct_px_hlabel=gamma; return 0; }; cct alpha --model m')"
   chk_has "healthz 성공 → 프록시 경유" "▶ 프록시 경유 실행 (전역 계정: gamma)" "$out"
-  chk_has "직접 준 라벨이 다르면 안내" "cct proxy use alpha" "$out"
+  chk_has "직접 준 라벨이 다르면 안내" "cct use alpha" "$out"
   chk "프록시 분기는 BASE_URL" "BASE=http://127.0.0.1:18781" "$(sed -n 1p "$sb/claude.log.env")"
   chk "프록시 분기는 표식" "MARK=http://127.0.0.1:18781" "$(sed -n 2p "$sb/claude.log.env")"
   chk "프록시 분기는 런 없음" "RUN=<unset>" "$(sed -n 3p "$sb/claude.log.env")"
@@ -4567,6 +4570,75 @@ test_proxy(){
   chk "설정 파일 없으면 꺼짐" "NOTREADY" "$out"
   out="$(px_env "$sb" env CCT_PROXY=0 bash --norc -c ". '$REPO/cct.sh'; _cct_px_healthz(){ return 0; }; _cct_px_ready && echo READY || echo NOTREADY")"
   chk "CCT_PROXY=0 이면 꺼짐" "NOTREADY" "$out"
+
+  echo "-- 7b: 전환 하나 - cct use 가 전역 계정·sticky·헬퍼 런을 함께 (2026-12-11)"
+  local lrid=4444444444444444 lst
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
+  rm -f "$d/blocked"
+  pxc 'cct proxy use alpha' >/dev/null
+  lst="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ | awk '{ $1 = $1; print }')"
+  printf '%s\n' 'label=alpha' 'start_label=alpha' "pid=$$" "pid_start=$lst" 'created=1000' 'history=alpha@1000:start' > "$d/runs/$lrid"
+  chmod 600 "$d/runs/$lrid"
+  out="$(pxc '_cct_px_healthz(){ return 1; }; cct use delta')"; rc=$?
+  chk "마스터 기기 use rc=0" "0" "$rc"
+  chk "use → 전역 계정도 delta" "delta" "$(px_field "$sb" 3)"
+  chk "use 사유 use" "use" "$(px_field "$sb" 6)"
+  chk "use → sticky delta" "delta" "$(cat "$sb/active")"
+  chk "use → 헬퍼 런도 delta 로 강제 전환 표시" "delta" "$(fb_get "$d/runs/$lrid" force)"
+  chk_has "use 출력에 전역 계정" "전역 계정 → delta" "$out"
+  chk_has "프록시가 꺼져 있으면 알림" "프록시가 응답하지 않음" "$out"
+  v="$(px_field "$sb" 2)"
+  printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
+  out="$(pxc 'cct use gamma')"; rc=$?
+  chk "막힌 계정 use rc=1" "1" "$rc"
+  chk_has "막힌 계정 안내" "막혀 있음" "$out"
+  chk "막힌 계정 use → 전역 그대로" "delta" "$(px_field "$sb" 3)"
+  chk "막힌 계정 use → sticky 그대로" "delta" "$(cat "$sb/active")"
+  chk "막힌 계정 use → version 그대로" "$v" "$(px_field "$sb" 2)"
+  rm -f "$d/blocked"
+  out="$(pxc 'CCT_STICKY=0 cct use alpha')"; rc=$?
+  chk "CCT_STICKY=0 use rc=1(예전 계약)" "1" "$rc"
+  chk "CCT_STICKY=0 use → 전역 그대로" "delta" "$(px_field "$sb" 3)"
+  out="$(pxc 'cct proxy use alpha')"; rc=$?
+  chk "proxy use rc=0" "0" "$rc"
+  chk "proxy use → sticky 도 alpha" "alpha" "$(cat "$sb/active")"
+  out="$(pxc 'CCT_STICKY=0 cct proxy use delta')"; rc=$?
+  chk "CCT_STICKY=0 proxy use rc=0" "0" "$rc"
+  chk "CCT_STICKY=0 proxy use → 전역 delta" "delta" "$(px_field "$sb" 3)"
+  chk "CCT_STICKY=0 proxy use → sticky 그대로" "alpha" "$(cat "$sb/active")"
+  # 수동 전환 뒤 늦게 온 옛 계정 429: 그 계정만 막고 전역은 그대로 (폴백이 수동 선택을 덮지 않음)
+  pxc 'cct use alpha' >/dev/null
+  fpd2="$(pxc '_cct_fb_fp delta')"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 delta "$(date +%s)" "$fpd2" "$(( $(px_field "$sb" 2) - 1 ))"
+  chk "수동 전환 뒤 옛 계정 429 → 전역 그대로" "alpha" "$(px_field "$sb" 3)"
+  chk "옛 계정은 막힘으로 기록" "delta" "$(awk -F '\t' 'NR==1{print $1}' "$d/blocked" 2>/dev/null)"
+  fpa="$(pxc '_cct_fb_fp alpha')"
+  px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" "$fpa" "$(( $(px_field "$sb" 4) - 1 ))"
+  chk "수동으로 고른 계정의 옛 version 429 → 무시" "alpha" "$(px_field "$sb" 3)"
+  rm -f "$d/blocked"
+  # 원격 기기 설정(마스터 아님)이면 전역 상태 파일은 건드리지 않는다
+  v="$(px_field "$sb" 2)"
+  printf '{"port": 18781, "master": "http://m.example:8782", "device": "pc-one"}\n' > "$sb/px.json"
+  out="$(pxc 'cct use delta')"; rc=$?
+  chk "원격 설정 use rc=0" "0" "$rc"
+  chk "원격 설정 use → 전역 그대로" "alpha" "$(px_field "$sb" 3)"
+  chk "원격 설정 use → version 그대로" "$v" "$(px_field "$sb" 2)"
+  chk "원격 설정 use → sticky delta" "delta" "$(cat "$sb/active")"
+  printf '{"port": 18781, "device": "master"}\n' > "$sb/px.json"
+  pxc 'cct use delta' >/dev/null
+  chk "master 키 없는 설정은 마스터(cct-proxy.py 기본값, 값의 master 글자는 무관)" "delta" "$(px_field "$sb" 3)"
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px-real.json"; rm -f "$sb/px.json"; ln -s "$sb/px-real.json" "$sb/px.json"
+  pxc 'cct use alpha' >/dev/null
+  chk "심링크 설정도 마스터로 읽음" "alpha" "$(px_field "$sb" 3)"
+  pxc 'cct use delta' >/dev/null
+  rm -f "$sb/px.json" "$sb/px-real.json"
+  rm -f "$sb/px.json"
+  out="$(pxc 'cct use gamma')"; rc=$?
+  chk "설정 없음 use rc=0" "0" "$rc"
+  chk "설정 없음 use → 전역 그대로" "delta" "$(px_field "$sb" 3)"
+  chk_not_has "설정 없음 use 는 전역 안내 없음" "전역 계정" "$out"
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
+  rm -f "$d/runs/$lrid"
 
   echo "-- 8: healthz 계약 (루프백 가짜 서버)"
   if command -v python3 >/dev/null 2>&1; then
