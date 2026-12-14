@@ -281,3 +281,35 @@ def test_proxy_button(tmp_path):
     assert "desk · 적용됨" in named and "pc-a · " not in named and "pc-b · 대기" in named   # 별칭 표에 있는 기기만 바꿈
     assert render_proxy(tmp_path, {"installed": False})["write"] == ""          # 미설치면 숨김
     assert render_proxy(tmp_path, dict(px, proxy="down"))["write"] == ""     # 응답 없음이면 숨김(스펙 3절)
+
+
+def render_providers(tmp_path: Path, provs: list[dict]) -> dict[str, str]:
+    p = tmp_path / "provs.json"
+    p.write_text(json.dumps(provs), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), "providers"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_second_gpt_slot_renders_by_kind(tmp_path):
+    usage = {"windows": {"5h": {"used_pct": 8, "reset_at": int(time.time()) + 600},
+                         "7d": {"used_pct": 61, "reset_at": int(time.time()) + 86400}}}
+    out = render_providers(tmp_path, [
+        {"id": "openai-2", "kind": "openai", "name": "GPT 2", "vendor": "OpenAI",
+         "connected": True, "email": "b@example.com", "usage": usage,
+         "usage_at": int(time.time())},
+        {"id": "openai-2b", "kind": "openai", "name": "GPT 2", "vendor": "OpenAI",
+         "connected": False, "login_pending": False},
+    ])
+    card = out["openai-2"]
+    assert "p:openai-2:5h" in card and "p:openai-2:7d" in card   # 종류(openai)로 5h·7d 창
+    assert "p-openai" in card                                   # 로고도 종류 기준
+    assert '<span class="lbl">GPT 2</span>' in card
+    assert 'data-p="openai-2" data-n="GPT 2"' in card            # 해제 확인창에 칸 이름
+    pending = render_providers(tmp_path, [
+        {"id": "openai-2", "kind": "openai", "name": "GPT 2", "vendor": "OpenAI",
+         "connected": False, "login_pending": True}])["openai-2"]
+    assert 'data-act="prov-cancel" data-p="openai-2"' in pending   # 진행 중 로그인 취소
+    join = out["openai-2b"]
+    assert "GPT 2 계정 연결" in join and "p-openai" in join

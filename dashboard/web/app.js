@@ -517,6 +517,8 @@ function provWin(w){
   if(!w || w.used_pct===null || w.used_pct===undefined) return null;
   return {u: w.used_pct/100, r: ms(w.reset_at), s: null};
 }
+// 칸 id(openai, openai-2 …)와 사양 종류(kind)는 다르다. 화면 모양은 종류로 가른다.
+function provKind(p){ return p.kind || p.id; }
 function provLogo(id){ return '<span class="plogo p-'+esc(id)+'">'+(PROV_LOGOS[id]||'')+'</span>'; }
 function provJoinCard(p){
   var body;
@@ -525,12 +527,13 @@ function provJoinCard(p){
       + '<form class="prov-code" data-p="'+esc(p.id)+'">'
       + '<input type="text" placeholder="리다이렉트가 안 되면 화면의 코드 붙여넣기" autocomplete="off">'
       + '<button class="btn sm" type="submit">확인</button></form>'
-      + '<button class="btn sm ghost" data-act="prov-login" data-p="'+esc(p.id)+'">다시 시도</button>';
+      + '<button class="btn sm ghost" data-act="prov-login" data-p="'+esc(p.id)+'">다시 시도</button>'
+      + '<button class="btn sm ghost" data-act="prov-cancel" data-p="'+esc(p.id)+'">취소</button>';
   } else {
     body = '<button class="btn accent" data-act="prov-login" data-p="'+esc(p.id)+'">'+esc(p.name)+' 계정 연결</button>';
   }
   return '<article class="acct prov t c2"><div class="prov-join">'
-    + provLogo(p.id)
+    + provLogo(provKind(p))
     + '<span class="pname">'+esc(p.name)+'</span><span class="pvendor">'+esc(p.vendor)+'</span>'
     + body
     + (p.login_error ? '<span class="perr">'+esc(p.login_error)+'</span>' : '')
@@ -543,8 +546,8 @@ function provCard(p){
   var badges = '';
   if(u && u.plan) badges += '<span class="badge acc">'+esc(u.plan)+'</span>';
   if(p.usage_error) badges += '<span class="badge bad" title="'+esc(p.usage_error.message||'')+'">조회 실패</span>';
-  var body;
-  if(p.id==='openai'){
+  var body, gpt = provKind(p)==='openai';
+  if(gpt){
     body = metric('5h', provWin(w['5h']), false, 'p:'+p.id+':5h') + metric('7d', provWin(w['7d']), true, 'p:'+p.id+':7d');
   } else {
     body = metric('wk', provWin(w['weekly']), true, 'p:'+p.id+':wk');
@@ -553,17 +556,17 @@ function provCard(p){
         return esc(x.name)+' '+esc(String(x.used_pct))+'%'; }).join(' · ')+'</div>';
     }
   }
-  if(!u && !p.usage_error) body = naMetric(p.id==='openai'?'5h':'wk', '미확인', false);
-  if(p.usage_error && !u) body = naMetric(p.id==='openai'?'5h':'wk', '조회 실패', true);
+  if(!u && !p.usage_error) body = naMetric(gpt?'5h':'wk', '미확인', false);
+  if(p.usage_error && !u) body = naMetric(gpt?'5h':'wk', '조회 실패', true);
   var meta = '<div class="ac-meta">'
     + '<span class="mi">확인 <b>'+(p.usage_at?ago(ms(p.usage_at)):'미확인')+'</b></span>'
     + (p.email ? '<span class="mi">계정 <b>'+esc(p.email)+'</b></span>' : '')
     + '</div>';
   var act = '<div class="ac-act">'
     + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터 조회만 - 사용량 소비 0">갱신</button>'
-    + '<button class="btn sm ghost" data-act="prov-logout" data-p="'+esc(p.id)+'">연결 해제</button>'
+    + '<button class="btn sm ghost" data-act="prov-logout" data-p="'+esc(p.id)+'" data-n="'+esc(p.name)+'">연결 해제</button>'
     + '</div>';
-  return '<article class="acct prov t c2"><div class="ac-head">'+provLogo(p.id)
+  return '<article class="acct prov t c2"><div class="ac-head">'+provLogo(provKind(p))
     + '<span class="lbl">'+esc(p.name)+'</span>'
     + '<span class="ac-badges">'+badges+'</span></div>'
     + '<div class="ac-metrics">'+body+'</div>'+meta+act+'</article>';
@@ -1230,9 +1233,14 @@ document.addEventListener('click', function(e){
     var pid2 = b.getAttribute('data-p');
     return act(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); });
   }
+  if(a==='prov-cancel'){
+    // 진행 중 로그인만 끝낸다(미연결 칸이라 지울 토큰이 없다). 같은 콜백 포트를 쓰는 다른 칸이 풀린다.
+    var pidc = b.getAttribute('data-p');
+    return act(b, '로그인 취소', function(){ return api('/api/providers/logout', {provider: pidc}); });
+  }
   if(a==='prov-logout'){
-    var pid3 = b.getAttribute('data-p');
-    if(!confirm(pid3+' 연결을 해제할까요?\n저장된 토큰이 삭제되며 다시 로그인해야 추적됩니다.')) return;
+    var pid3 = b.getAttribute('data-p'), pname3 = b.getAttribute('data-n') || pid3;
+    if(!confirm(pname3+' 연결을 해제할까요?\n저장된 토큰이 삭제되며 다시 로그인해야 추적됩니다.')) return;
     return act(b, '연결 해제', function(){ return api('/api/providers/logout', {provider: pid3}); });
   }
   if(a==='copy'){ copy('cct '+l); return; }
@@ -2009,6 +2017,7 @@ if(window.__cctTest){
   window.__cctTest.syncWrite = syncWrite;
   window.__cctTest.servicesHtml = servicesHtml;
   window.__cctTest.proxyHtml = proxyHtml;
+  window.__cctTest.provCard = provCard;
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
