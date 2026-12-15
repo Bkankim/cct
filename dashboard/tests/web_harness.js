@@ -59,6 +59,13 @@ if(process.argv[4] === 'proxy'){
                                         read: T.proxyHtml(state.px, state.accs, false, state.now) }));
   process.exit(0);
 }
+// 프로바이더 카드 모드: state = [provider view, ...]  ->  {id: 카드 HTML}
+if(process.argv[4] === 'providers'){
+  const out = {};
+  state.forEach(p => { out[p.id] = T.provCard(p); });
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+}
 // 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다
 if(process.argv[4] === 'syncwrite'){
   const mk = (busy) => ({ disabled: true, getAttribute: (k) => (k === 'aria-busy' && busy) ? 'true' : null,

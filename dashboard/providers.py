@@ -73,7 +73,17 @@ SPECS: dict[str, dict[str, Any]] = {
         "extra_auth_params": {},        # nonce 는 요청마다 생성해 붙인다
     },
 }
-PROVIDER_IDS = tuple(SPECS)
+
+# 화면 칸(slot) → 사양 종류(kind). 저장·로그인 세션·쿨다운·사용량은 칸 id 기준이고,
+# OAuth 주소·조회 함수는 종류 기준이다. 첫 칸 id 는 종류와 같게 둬서 예전 저장 파일
+# (키 "openai"·"xai")이 마이그레이션 없이 그대로 첫 칸으로 읽힌다.
+# 같은 종류의 칸은 OAuth 콜백 포트를 나눠 쓰므로 동시에 로그인할 수 없다.
+SLOTS: dict[str, dict[str, str]] = {
+    "openai": {"kind": "openai"},
+    "openai-2": {"kind": "openai", "name": "GPT 2"},
+    "xai": {"kind": "xai"},
+}
+PROVIDER_IDS = tuple(SLOTS)
 
 OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing"
@@ -343,11 +353,14 @@ class LoginSession:
     """프로바이더 1개의 진행 중 OAuth 로그인. 콜백 서버는 1회용이다."""
 
     def __init__(self, provider: str, spec: dict, store: ProviderStore,
-                 on_done: Callable[[str], None] | None = None):
+                 on_done: Callable[[str], None] | None = None,
+                 guard: Callable[[str, dict], None] | None = None):
         self.provider = provider
         self.spec = spec
         self.store = store
         self.on_done = on_done
+        # 저장 직전 검사. ProviderError 를 올리면 새 자격증명을 버린다(같은 계정 중복 연결 등).
+        self.guard = guard
         self.state = secrets.token_urlsafe(24)
         self.verifier, self.challenge = make_pkce()
         self.error: str | None = None
@@ -411,8 +424,17 @@ class LoginSession:
         if not self.alive:
             raise ProviderError("login_expired", "로그인 세션이 만료됐습니다 - 다시 시도하세요")
         cred = exchange_code(self.spec, code, self.verifier, self.redirect_uri)
+        try:
+            self._check(cred)
+        except ProviderError as exc:
+            self._finish(exc.message)
+            raise
         self.store.update(self.provider, **cred, connected_at=now_i(), usage_error=None)
         self._finish(None)
+
+    def _check(self, cred: dict) -> None:
+        if self.guard is not None:
+            self.guard(self.provider, cred)
 
     def _serve(self) -> None:
         try:
@@ -457,11 +479,13 @@ class LoginSession:
                     self._page(404, "잘못된 경로", "이 창을 닫아도 됩니다.")
                     return
                 q = parse_qs(url.query)
-                if q.get("error"):
+                state = (q.get("state") or [""])[0]
+                # 같은 콜백 포트를 여러 칸이 나눠 쓰므로, 예전 로그인 탭의 취소 콜백이
+                # 지금 세션을 끝내지 않게 오류 콜백도 state 가 맞을 때만 받는다.
+                if q.get("error") and secrets.compare_digest(state, session.state):
                     session._finish("로그인이 거부되었습니다 (%s)" % q["error"][0][:60])
                     self._page(200, "로그인 취소됨", "이 창을 닫고 대시보드로 돌아가세요.")
                     return
-                state = (q.get("state") or [""])[0]
                 code = (q.get("code") or [""])[0]
                 if not code or not secrets.compare_digest(state, session.state):
                     self._page(400, "인증 실패", "state 가 일치하지 않습니다. 대시보드에서 다시 시도하세요.")
@@ -472,6 +496,12 @@ class LoginSession:
                 except ProviderError as exc:
                     session._finish("토큰 교환 실패: %s" % exc.message)
                     self._page(502, "인증 실패", "토큰 교환에 실패했습니다. 대시보드에서 다시 시도하세요.")
+                    return
+                try:
+                    session._check(cred)
+                except ProviderError as exc:
+                    session._finish(exc.message)
+                    self._page(409, "연결하지 않음", "%s 대시보드로 돌아가세요." % exc.message)
                     return
                 session.store.update(session.provider, **cred,
                                      connected_at=now_i(), usage_error=None)
@@ -573,10 +603,15 @@ class ProviderManager:
 
     def __init__(self, store: ProviderStore | None = None,
                  specs: dict[str, dict] | None = None,
-                 fetchers: dict[str, Callable[[dict], dict]] | None = None):
+                 fetchers: dict[str, Callable[[dict], dict]] | None = None,
+                 slots: dict[str, dict[str, str]] | None = None):
         self.store = store or ProviderStore()
         self.specs = specs or SPECS
         self.fetchers = fetchers or FETCHERS
+        # 칸 → 종류. 사양을 직접 넘기면(시험) 사양 키마다 칸 하나로 본다.
+        if slots is None:
+            slots = SLOTS if specs is None else {k: {"kind": k} for k in self.specs}
+        self.slots = slots
         self._sessions: dict[str, LoginSession] = {}
         self._lock = threading.Lock()
         self._last_fetch: dict[str, float] = {}
@@ -584,13 +619,15 @@ class ProviderManager:
     # -- 조회
     def view(self) -> list[dict]:
         out = []
-        for pid, spec in self.specs.items():
+        for pid in self.slots:
+            spec = self._spec(pid)
             rec = self.store.get(pid)
             session = self._sessions.get(pid)
             connected = bool(rec.get("access"))
             item = {
                 "id": pid,
-                "name": spec["name"],
+                "kind": self._kind(pid),
+                "name": self._name(pid),
                 "vendor": spec.get("vendor", ""),
                 "connected": connected,
                 "login_pending": bool(session and session.alive),
@@ -611,11 +648,20 @@ class ProviderManager:
     def start_login(self, provider: str) -> dict:
         spec = self._spec(provider)
         with self._lock:
+            # 같은 콜백 포트를 쓰는 다른 칸이 로그인 중이면 그 세션을 깨지 않고 거절한다.
+            for other, sess in self._sessions.items():
+                if other != provider and sess.alive \
+                        and self._spec(other)["callback_port"] == spec["callback_port"]:
+                    raise ProviderError(
+                        "port_busy",
+                        "%s 로그인이 진행 중입니다 - 그 카드에서 로그인을 끝내거나 취소한 뒤 다시 시도하세요"
+                        % self._name(other))
             old = self._sessions.pop(provider, None)
             if old is not None:
                 old.close()
             session = LoginSession(provider, spec, self.store,
-                                   on_done=self._after_login)
+                                   on_done=self._after_login,
+                                   guard=self._guard_duplicate)
             try:
                 url = session.auth_url()
             except ProviderError:
@@ -623,6 +669,25 @@ class ProviderManager:
                 raise
             self._sessions[provider] = session
         return {"auth_url": url}
+
+    def _guard_duplicate(self, provider: str, cred: dict) -> None:
+        """같은 계정이 같은 종류의 다른 칸에 이미 연결돼 있으면 거절한다.
+
+        같은 계정을 두 칸에 두면 한쪽 refresh 회전이 다른 쪽 refresh token 을 무효로 만든다.
+        """
+        account = cred.get("account_id")
+        if not account:
+            return
+        kind = self._kind(provider)
+        for other in self.slots:
+            if other == provider or self._kind(other) != kind:
+                continue
+            rec = self.store.get(other)
+            if rec.get("access") and rec.get("account_id") == account:
+                raise ProviderError(
+                    "duplicate_account",
+                    "이 계정은 이미 %s 칸에 연결돼 있습니다 - 다른 계정으로 로그인하세요"
+                    % self._name(other))
 
     def _after_login(self, provider: str) -> None:
         """콜백 스레드에서 호출 - 연결 직후 사용량을 한 번 채운다."""
@@ -652,9 +717,19 @@ class ProviderManager:
     # -- 사용량
     def refresh_usage(self, provider: str | None = None, force: bool = False) -> None:
         targets = [provider] if provider else \
-            [p for p in self.specs if self.store.get(p).get("access")]
+            [p for p in self.slots if self.store.get(p).get("access")]
+        # 전체 갱신은 한 칸이 실패해도 나머지 칸을 계속 조회한다(실패는 칸마다 usage_error 로
+        # 이미 기록된다). 첫 오류는 끝에서 다시 올려 호출자가 실패를 알게 한다.
+        first: ProviderError | None = None
         for pid in targets:
-            self._refresh_one(pid, force)
+            try:
+                self._refresh_one(pid, force)
+            except ProviderError as exc:
+                if provider:
+                    raise
+                first = first or exc
+        if first is not None:
+            raise first
 
     def _refresh_one(self, provider: str, force: bool) -> None:
         spec = self._spec(provider)
@@ -667,7 +742,7 @@ class ProviderManager:
         self._last_fetch[provider] = time.monotonic()
         try:
             cred = self._ensure_fresh(provider, spec, rec)
-            usage = self.fetchers[provider](cred)
+            usage = self.fetchers[self._kind(provider)](cred)
         except ProviderError as exc:
             self.store.update(provider, usage_error={
                 "code": exc.code, "message": exc.message, "at": now_i()})
@@ -691,11 +766,17 @@ class ProviderManager:
                 session.close()
             self._sessions.clear()
 
+    def _kind(self, provider: str) -> str:
+        slot = self.slots.get(provider) if isinstance(provider, str) else None
+        if slot is None or slot.get("kind") not in self.specs:
+            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % str(provider)[:20])
+        return slot["kind"]
+
     def _spec(self, provider: str) -> dict:
-        spec = self.specs.get(provider)
-        if spec is None:
-            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % provider[:20])
-        return spec
+        return self.specs[self._kind(provider)]
+
+    def _name(self, provider: str) -> str:
+        return self.slots[provider].get("name") or self._spec(provider)["name"]
 
 
 class FakeProviderManager(ProviderManager):
@@ -709,16 +790,20 @@ class FakeProviderManager(ProviderManager):
             self._fixture = json.loads(self._fixture_path.read_text())
         except Exception:
             self._fixture = {}
+        self.specs = SPECS
+        self.slots = SLOTS
         self._connected: dict[str, bool] = {
             pid: bool((self._fixture.get(pid) or {}).get("connected"))
-            for pid in SPECS}
+            for pid in SLOTS}
 
     def view(self) -> list[dict]:
         out = []
-        for pid, spec in SPECS.items():
+        for pid in SLOTS:
+            spec = self._spec(pid)
             fx = self._fixture.get(pid) or {}
             connected = self._connected.get(pid, False)
-            item = {"id": pid, "name": spec["name"], "vendor": spec.get("vendor", ""),
+            item = {"id": pid, "kind": self._kind(pid), "name": self._name(pid),
+                    "vendor": spec.get("vendor", ""),
                     "connected": connected, "login_pending": False, "login_error": None}
             if connected:
                 item.update({
@@ -743,19 +828,16 @@ class FakeProviderManager(ProviderManager):
         return out
 
     def start_login(self, provider: str) -> dict:
-        if provider not in SPECS:
-            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % provider[:20])
+        self._kind(provider)
         self._connected[provider] = True              # 픽스처 모드는 즉시 연결로 간주
         return {"auth_url": "", "fake": True}
 
     def submit_code(self, provider: str, code: str) -> None:
-        if provider not in SPECS:
-            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % provider[:20])
+        self._kind(provider)
         self._connected[provider] = True
 
     def logout(self, provider: str) -> None:
-        if provider not in SPECS:
-            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % provider[:20])
+        self._kind(provider)
         self._connected[provider] = False
 
     def refresh_usage(self, provider: str | None = None, force: bool = False) -> None:

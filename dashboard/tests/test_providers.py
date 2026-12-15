@@ -143,6 +143,7 @@ class FakeTokenServer:
 
     def __init__(self):
         self.requests: list[dict] = []
+        self.account = "user-1"            # 발급 토큰의 sub(계정 식별자) - 칸 중복 시험용
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -156,7 +157,7 @@ class FakeTokenServer:
                 outer.requests.append(form)
                 grant = form.get("grant_type")
                 body = {
-                    "access_token": fake_jwt({"sub": "user-1", "email": "t@x.ai",
+                    "access_token": fake_jwt({"sub": outer.account, "email": "t@x.ai",
                                               "exp": int(time.time()) + 3600}),
                     "refresh_token": "rot-%d" % len(outer.requests),
                     "expires_in": 3600,
@@ -252,7 +253,7 @@ def test_login_rejects_state_mismatch_and_error_param(tmp_path, token_server):
         assert mgr.store.get("t") == {}
         assert not session.done.is_set()          # 세션은 계속 대기(재시도 가능)
 
-        code, _ = browser_get(session.redirect_uri + "?error=access_denied")
+        code, _ = browser_get(session.redirect_uri + "?error=access_denied&state=" + session.state)
         assert code == 200
         assert session.done.wait(5) and "거부" in session.error
         assert mgr.store.get("t") == {}
@@ -410,5 +411,226 @@ def test_submit_code_without_login(tmp_path, token_server):
         with pytest.raises(pv.ProviderError) as err:
             mgr.submit_code("t", "abc")
         assert err.value.code == "no_login"
+    finally:
+        mgr.close()
+
+
+# ---------------------------------------------------------------- 같은 종류 칸 여러 개
+
+def manager_two_slots(tmp_path, token_server, store_name="prov.json"):
+    """같은 사양 종류 "k" 를 쓰는 칸 두 개(k, k-2). 사용량 조회는 종류 기준 fetcher 하나."""
+    calls: list[str] = []
+
+    def fetch(cred):
+        calls.append(cred["access"])
+        return {"windows": {"5h": {"used_pct": len(calls)}}}
+
+    mgr = pv.ProviderManager(
+        store=pv.ProviderStore(tmp_path / store_name),
+        specs={"k": make_spec(token_server.url)},
+        fetchers={"k": fetch},
+        slots={"k": {"kind": "k"}, "k-2": {"kind": "k", "name": "K 2"}})
+    return mgr, calls
+
+
+def login_via_callback(mgr, slot):
+    mgr.start_login(slot)
+    session = mgr._sessions[slot]
+    code, page = browser_get(session.redirect_uri + "?code=c&state=" + session.state)
+    assert session.done.wait(5)
+    return session, code, page
+
+
+def test_second_slot_login_usage_logout(tmp_path, token_server):
+    mgr, calls = manager_two_slots(tmp_path, token_server)
+    try:
+        token_server.account = "acc-A"
+        s1, code, _ = login_via_callback(mgr, "k")
+        assert code == 200 and s1.error is None
+        token_server.account = "acc-B"
+        s2, code, _ = login_via_callback(mgr, "k-2")
+        assert code == 200 and s2.error is None
+
+        r1, r2 = mgr.store.get("k"), mgr.store.get("k-2")
+        assert r1["account_id"] == "acc-A" and r2["account_id"] == "acc-B"
+        assert r1["access"] != r2["access"]
+
+        view = {x["id"]: x for x in mgr.view()}
+        assert [x["id"] for x in mgr.view()] == ["k", "k-2"]
+        assert view["k"]["kind"] == view["k-2"]["kind"] == "k"
+        assert view["k"]["name"] == "T" and view["k-2"]["name"] == "K 2"
+        assert view["k-2"]["connected"] is True and "access" not in view["k-2"]
+
+        # 사용량 조회는 칸 자격증명으로, 쿨다운도 칸마다 따로
+        calls.clear()
+        mgr.refresh_usage("k-2", force=True)
+        assert calls == [r2["access"]]
+        mgr.refresh_usage("k")                     # k 는 _after_login 이후 쿨다운 중
+        mgr.refresh_usage("k-2")
+        assert calls == [r2["access"]]
+        assert mgr.store.get("k-2")["usage"] == {"windows": {"5h": {"used_pct": 1}}}
+
+        mgr.logout("k-2")
+        assert mgr.store.get("k-2") == {}
+        assert mgr.store.get("k")["account_id"] == "acc-A"
+        view = {x["id"]: x for x in mgr.view()}
+        assert view["k"]["connected"] is True and view["k-2"]["connected"] is False
+    finally:
+        mgr.close()
+
+
+def test_same_account_in_two_slots_rejected(tmp_path, token_server):
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    try:
+        token_server.account = "acc-A"
+        login_via_callback(mgr, "k")
+        before = mgr.store.get("k")
+
+        session, code, page = login_via_callback(mgr, "k-2")
+        assert code == 409 and "이미" in page
+        assert "이미" in session.error and "T" in session.error
+        assert mgr.store.get("k-2") == {}                 # 새 자격증명은 버렸다
+        assert mgr.store.get("k") == before               # 기존 칸은 그대로
+        assert {x["id"]: x for x in mgr.view()}["k-2"]["login_error"] == session.error
+
+        # 수동 코드 경로도 같은 검사를 거친다
+        mgr.start_login("k-2")
+        with pytest.raises(pv.ProviderError) as err:
+            mgr.submit_code("k-2", "manual")
+        assert err.value.code == "duplicate_account"
+        assert mgr.store.get("k-2") == {}
+        assert mgr._sessions["k-2"].error == err.value.message
+    finally:
+        mgr.close()
+
+
+def test_relogin_same_slot_same_account_allowed(tmp_path, token_server):
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    try:
+        token_server.account = "acc-A"
+        login_via_callback(mgr, "k")
+        session, code, _ = login_via_callback(mgr, "k")   # 같은 칸 재로그인은 중복이 아니다
+        assert code == 200 and session.error is None
+    finally:
+        mgr.close()
+
+
+def test_second_slot_login_while_first_pending_is_port_busy(tmp_path, token_server):
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    try:
+        mgr.start_login("k")
+        first = mgr._sessions["k"]
+        with pytest.raises(pv.ProviderError) as err:
+            mgr.start_login("k-2")
+        assert err.value.code == "port_busy"
+        assert "T 로그인이 진행 중" in err.value.message
+        assert "k-2" not in mgr._sessions
+        # 먼저 시작한 로그인은 깨지지 않고 끝까지 간다
+        assert first.alive
+        code, _ = browser_get(first.redirect_uri + "?code=c&state=" + first.state)
+        assert code == 200 and first.done.wait(5) and first.error is None
+        # 끝난 뒤에는 둘째 칸 로그인을 시작할 수 있다
+        token_server.account = "acc-B"
+        assert "auth_url" in mgr.start_login("k-2")
+    finally:
+        mgr.close()
+
+
+def test_legacy_store_file_reads_as_first_gpt_slot(tmp_path):
+    # 칸이 하나뿐이던 때의 저장 파일 - 키 "openai" 그대로
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps({"openai": {
+        "access": "a", "refresh": "r", "expires": pv.now_i() + 3600,
+        "account_id": "acc-old", "email": "old@example.com", "connected_at": 1,
+        "usage": {"windows": {"5h": {"used_pct": 5}}}, "usage_at": 2, "usage_error": None}}))
+    mgr = pv.ProviderManager(store=pv.ProviderStore(path))
+    try:
+        view = mgr.view()
+        assert [x["id"] for x in view] == ["openai", "openai-2", "xai"]
+        by = {x["id"]: x for x in view}
+        assert by["openai"]["connected"] is True
+        assert by["openai"]["email"] == "old@example.com"
+        assert by["openai"]["usage"]["windows"]["5h"]["used_pct"] == 5
+        assert by["openai-2"]["connected"] is False
+        assert by["openai"]["kind"] == by["openai-2"]["kind"] == "openai"
+        assert by["openai"]["name"] == "GPT" and by["openai-2"]["name"] == "GPT 2"
+        assert by["xai"]["kind"] == "xai"
+    finally:
+        mgr.close()
+
+
+def test_real_slots_share_openai_spec():
+    assert pv.PROVIDER_IDS == ("openai", "openai-2", "xai")
+    for slot, meta in pv.SLOTS.items():
+        assert meta["kind"] in pv.SPECS and meta["kind"] in pv.FETCHERS
+    assert pv.SLOTS["openai"]["kind"] == pv.SLOTS["openai-2"]["kind"] == "openai"
+
+
+def test_fake_manager_second_gpt_slot(tmp_path):
+    fx = tmp_path / "providers.json"
+    fx.write_text(json.dumps({
+        "openai": {"connected": True, "email": "a@example.com"},
+        "openai-2": {"connected": True, "email": "b@example.com",
+                     "usage": {"windows": {"5h": {"used_pct": 8, "reset_in": 60}}}},
+    }))
+    mgr = pv.FakeProviderManager(tmp_path)
+    view = {x["id"]: x for x in mgr.view()}
+    assert view["openai-2"]["connected"] is True
+    assert view["openai-2"]["kind"] == "openai" and view["openai-2"]["name"] == "GPT 2"
+    assert view["openai-2"]["usage"]["windows"]["5h"]["reset_at"] > pv.now_i()
+    mgr.logout("openai-2")
+    assert {x["id"]: x for x in mgr.view()}["openai-2"]["connected"] is False
+    assert mgr.start_login("openai-2")["fake"] is True
+    with pytest.raises(pv.ProviderError):
+        mgr.logout("openai-3")
+
+
+def test_stale_error_callback_does_not_end_other_slot_login(tmp_path, token_server):
+    # 두 칸이 콜백 포트를 나눠 쓴다 - 예전 탭의 취소 콜백(state 다름)은 지금 로그인을 끝내지 않는다
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    try:
+        mgr.start_login("k-2")
+        session = mgr._sessions["k-2"]
+        code, _ = browser_get(session.redirect_uri + "?error=access_denied&state=OLD")
+        assert code == 400 and not session.done.is_set()
+        code, _ = browser_get(session.redirect_uri + "?error=access_denied")
+        assert code == 400 and not session.done.is_set()
+    finally:
+        mgr.close()
+
+
+def test_refresh_all_continues_after_one_slot_fails(tmp_path, token_server):
+    seen = []
+
+    def fetch(cred):
+        seen.append(cred["access"])
+        if cred["access"] == "bad":
+            raise pv.ProviderError("http_401", "HTTP 401")
+        return {"windows": {}}
+
+    mgr = pv.ProviderManager(
+        store=pv.ProviderStore(tmp_path / "prov.json"),
+        specs={"k": make_spec(token_server.url)}, fetchers={"k": fetch},
+        slots={"k": {"kind": "k"}, "k-2": {"kind": "k", "name": "K 2"}})
+    try:
+        mgr.store.update("k", access="bad", refresh="r", expires=pv.now_i() + 3600)
+        mgr.store.update("k-2", access="good", refresh="r", expires=pv.now_i() + 3600)
+        with pytest.raises(pv.ProviderError):
+            mgr.refresh_usage(force=True)               # 첫 칸 실패는 알리되
+        assert seen == ["bad", "good"]                  # 둘째 칸도 조회했다
+        assert mgr.store.get("k")["usage_error"]["code"] == "http_401"
+        assert mgr.store.get("k-2")["usage_at"] is not None
+    finally:
+        mgr.close()
+
+
+def test_logout_cancels_pending_login_and_frees_other_slot(tmp_path, token_server):
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    try:
+        mgr.start_login("k")
+        with pytest.raises(pv.ProviderError):
+            mgr.start_login("k-2")
+        mgr.logout("k")                                  # 진행 중 카드의 "취소"
+        assert "auth_url" in mgr.start_login("k-2")
     finally:
         mgr.close()

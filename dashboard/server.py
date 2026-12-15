@@ -3866,13 +3866,14 @@ class App:
     # -- 프로바이더(GPT·Grok) - 토큰 값은 어떤 응답·로그에도 싣지 않는다
     def _provider_err(self, exc) -> tuple[int, dict]:
         http = {"unknown_provider": 400, "not_connected": 400,
-                "no_refresh": 401, "port_busy": 409}.get(exc.code, 502)
+                "no_refresh": 401, "port_busy": 409,
+                "duplicate_account": 409}.get(exc.code, 502)
         return self._err(http, "provider_%s" % exc.code, exc.message)
 
     def _require_provider(self, body: dict) -> tuple[str | None, tuple | None]:
         pid = body.get("provider")
         if not isinstance(pid, str) or pid not in pv.PROVIDER_IDS:
-            return None, self._err(400, "bad_provider", "provider 는 openai|xai 여야 합니다")
+            return None, self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
         return pid, None
 
     def api_providers_login(self, body: dict) -> tuple[int, dict]:
@@ -3929,7 +3930,7 @@ class App:
             return self._err(503, "providers_off", "프로바이더 추적이 꺼져 있습니다")
         pid = body.get("provider")
         if pid is not None and (not isinstance(pid, str) or pid not in pv.PROVIDER_IDS):
-            return self._err(400, "bad_provider", "provider 는 openai|xai 여야 합니다")
+            return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
         t0 = time.monotonic()
         try:
             self.providers.refresh_usage(pid, force=bool(body.get("force", True)))

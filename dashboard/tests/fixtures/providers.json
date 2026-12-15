@@ -6,8 +6,32 @@
     "usage": {
       "plan": "plus",
       "windows": {
-        "5h": {"used_pct": 43, "reset_in": 12452},
-        "7d": {"used_pct": 24, "reset_in": 44365}
+        "5h": {
+          "used_pct": 43,
+          "reset_in": 12452
+        },
+        "7d": {
+          "used_pct": 24,
+          "reset_in": 44365
+        }
+      }
+    }
+  },
+  "openai-2": {
+    "connected": true,
+    "email": "demo2@example.com",
+    "connected_at": 1789100000,
+    "usage": {
+      "plan": "pro",
+      "windows": {
+        "5h": {
+          "used_pct": 8,
+          "reset_in": 3100
+        },
+        "7d": {
+          "used_pct": 61,
+          "reset_in": 201000
+        }
       }
     }
   },

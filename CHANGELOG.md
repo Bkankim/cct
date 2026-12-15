@@ -2,6 +2,13 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: a second GPT card.** The providers row now has two GPT cards (`openai`, `openai-2`), each
+  linked by OAuth to its own ChatGPT account, so two accounts' usage shows side by side (usage only; no
+  Codex CLI switching or proxy link). The existing providers file loads into the first card unchanged.
+  Linking an account that is already linked in the other card is refused with 409, and starting a GPT
+  login while the other card's login is pending returns 409 `port_busy` without breaking that login;
+  a pending card has a "취소" (cancel) button that ends its login. A full usage refresh now keeps
+  going past a failing card, and an OAuth error callback is accepted only with the matching `state`.
 - **"Switch to this account" is one switch.** `cct use <label>` (and the dashboard's card button) now
   also moves the local proxy's global account on every machine and marks running helper-mode sessions
   for a forced switch when this machine is the proxy master; before, it changed only the sticky label

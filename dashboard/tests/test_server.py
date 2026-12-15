@@ -1051,6 +1051,35 @@ def test_providers_real_manager_refresh_route(client, app, tmp_path):
     assert any(c.startswith("provider usage") for c in log_cmds)
 
 
+def test_providers_second_gpt_slot_routes(client, app):
+    app.providers = srv.pv.FakeProviderManager(FIXTURES)
+    code, body = client.get("/api/state")
+    provs = {x["id"]: x for x in body["providers"]}
+    assert [x["id"] for x in body["providers"]] == ["openai", "openai-2", "xai"]
+    assert provs["openai-2"]["kind"] == "openai" and provs["openai-2"]["name"] == "GPT 2"
+    assert provs["openai-2"]["connected"] is True
+
+    code, body = client.post("/api/providers/logout", {"provider": "openai-2"})
+    assert code == 200
+    provs = {x["id"]: x for x in body["state"]["providers"]}
+    assert provs["openai-2"]["connected"] is False
+    assert provs["openai"]["connected"] is True       # 첫 칸은 그대로
+
+    code, body = client.post("/api/providers/login", {"provider": "openai-2"})
+    assert code == 200
+    code, body = client.post("/api/providers/refresh", {"provider": "openai-2"})
+    assert code == 200
+
+    code, body = client.post("/api/providers/login", {"provider": "openai-3"})
+    assert code == 400 and "openai-2" in body["error"]["message"]
+
+
+def test_providers_duplicate_account_is_409(app):
+    exc = srv.pv.ProviderError("duplicate_account", "이미 연결됨")
+    code, body = app._provider_err(exc)
+    assert code == 409 and body["error"]["code"] == "provider_duplicate_account"
+
+
 def test_providers_code_route(client, app):
     app.providers = srv.pv.FakeProviderManager(FIXTURES)
     code, body = client.post("/api/providers/code", {"provider": "xai", "code": ""})
