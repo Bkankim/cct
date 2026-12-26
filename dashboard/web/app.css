@@ -1,17 +1,17 @@
 /* cct dashboard - Bento 그리드 (2026-10-23)
    원칙: 타일마다 한 가지 정보, 크기로 위계를 만든다. 6열 → 4열(≤1100px) → 2열(≤680px).
    표면 명도차는 작게, 테두리 대신 타일 면으로 나누고 그림자·블러·그라디언트는 쓰지 않는다.
-   바탕은 무채색, 주색(하늘)은 활성 계정과 주 액션에만, 부색(연보라)은 데이터에만 쓴다. 숫자는 등폭 산세리프.
+   바탕은 무채색, 주색(하늘)은 활성 계정과 주 액션, 부색(연보라)은 데이터다. 숫자는 등폭 산세리프.
    모션은 값이 바뀐 요소에만(app.js motion), 상시 루프는 연결 상태 펄스 하나. 외부 리소스 0. */
 :root{
   --bg:#0D0F10; --surface:#181A1B; --surface-2:#202223; --surface-3:#2F3132; --hover:#3E4042;
   --line:#2C2E30; --line-soft:#222426; --line-strong:#535557;
   --fg:#ECEFF1; --fg-2:#C5C8CA; --fg-dim:#979A9C;
-  /* 주색(하늘) - 활성 계정과 주 액션 전용, 채움 버튼은 어두운 글자 */
+  /* 주색(하늘) - 활성 계정과 주 액션. 데이터에서는 부색과 나란히 구별할 한 가지에만 쓴다(오늘 막대, 7d 선, 컨텍스트) */
   --accent:#B0CDE6; --accent-hi:#C3E1FA; --accent-tint:#1C2D3C; --accent-line:#B0CDE6; --on-accent:#0D0F10;
-  /* 부색(연보라) - 데이터 전용: 정상 막대(--ok), 비용 막대와 5h 선(--bar) */
+  /* 부색(연보라) - 데이터와 정상 상태: 정상 막대와 배지(--ok), 비용 막대와 5h 선(--bar) */
   --ok:#A492B9; --ok-tint:#32293C; --bar:#A290B7; --bar-hi:#B8A7CC;
-  /* 상태 전용 - 장식에 쓰지 않는다. 화면에는 늘 도형(주의 ▲, 위험 ■)이나 글자를 함께 둔다 */
+  /* 주의와 위험 - 화면에는 늘 도형(▲, ■)이나 글자를 함께 둔다. 노랑은 7f 점, 리셋 링, 바깥 사용 빗금에도 쓴다 */
   --warn:#E1C661; --warn-tint:#3F3616; --bad:#EE757A; --bad-tint:#4D2224;
   --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Pretendard,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;
   --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,"Cascadia Mono",Consolas,monospace;
@@ -27,7 +27,7 @@ html{-webkit-text-size-adjust:100%;color-scheme:dark}
 html,body{margin:0;background:var(--bg);color:var(--fg);font:400 13px/1.45 var(--font);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 body{min-height:100vh}
 .mono,code{font-family:var(--mono);font-size:11.5px;letter-spacing:-.01em}
-::selection{background:var(--accent-tint);color:var(--fg)}
+::selection{background:var(--accent);color:var(--on-accent)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 h1,h2,h3{margin:0;font-weight:600}
 
@@ -43,7 +43,7 @@ h1,h2,h3{margin:0;font-weight:600}
 .btn.ghost{background:transparent}
 .btn.ghost:hover:not(:disabled){background:var(--surface-3)}
 .btn.link-accent{color:var(--accent);border-color:var(--accent-line);background:transparent}
-.btn.link-accent:hover:not(:disabled){background:var(--accent-tint);border-color:var(--accent);color:var(--accent-hi)}
+.btn.link-accent:hover:not(:disabled){background:var(--accent-tint);border-color:var(--accent-hi);color:var(--accent-hi)}
 .btn.danger{color:var(--bad)}
 .btn.danger:hover:not(:disabled){background:var(--bad-tint);border-color:var(--bad);color:var(--bad)}
 select,input[type=text],input[type=password],input[type=number]{font:400 12px/1 var(--font);color:var(--fg);background:var(--surface-3);border:1px solid var(--line);border-radius:var(--r-ctl);height:28px;padding:0 10px;transition:var(--t);transition-property:border-color}
@@ -215,9 +215,9 @@ input[type=checkbox]{accent-color:var(--accent);width:14px;height:14px;margin:0}
 .acct[data-l]{cursor:pointer}
 .acct:hover{box-shadow:inset 0 0 0 1px var(--line-strong)}
 .acct.is-active{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--accent-line)}
-.acct.is-active:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+.acct.is-active:hover{box-shadow:inset 0 0 0 1px var(--accent-hi)}
 .ac-head{display:flex;align-items:center;gap:7px;min-height:44px;padding:12px 12px 4px 16px}
-.ac-head .lbl{font:600 14px/1.2 var(--mono);letter-spacing:-.01em;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:11ch}
+.ac-head .lbl{font:600 14px/1.2 var(--mono);letter-spacing:-.01em;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none;max-width:11ch}
 a.lbl{color:inherit;text-decoration:none}
 a.lbl:hover{color:var(--accent)}
 .acct.is-active .ac-head .lbl{color:var(--accent)}
@@ -249,8 +249,14 @@ a.lbl:hover{color:var(--accent)}
 .track.na{background:transparent;box-shadow:inset 0 0 0 1px var(--line)}
 .m .mv{font-variant-numeric:tabular-nums}
 /* 상태는 색 + 도형 - 주의 ▲, 위험 ■. "/" 뒤는 화면 낭독용 이름, 모르는 브라우저는 앞줄을 쓴다 */
-:is(.apill,.badge,.as-head).warn::before,.m:has(.track>i.w) .mk::after{content:"\25B2";content:"\25B2" / "주의"}
-:is(.apill,.badge,.as-head).bad::before,.m:has(.track>i.c) .mk::after{content:"\25A0";content:"\25A0" / "위험"}
+:is(.apill,.badge,.as-head).warn::before,.duo .k.warn .kk::after,.dt-table td.warn::before,.dt-tile .st.warn::after{content:"\25B2";content:"\25B2" / "주의"}
+:is(.apill,.badge,.as-head).bad::before,.duo .k.bad .kk::after,.dt-table td.bad::before,.dt-tile .st.bad::after{content:"\25A0";content:"\25A0" / "위험"}
+.m:has(.track>i.w) .mk::after{content:"\25B2";content:"\25B2" / "주의"}
+.m:has(.track>i.c) .mk::after{content:"\25A0";content:"\25A0" / "위험"}
+.duo .kk::after,.dt-table td::before,.dt-tile .st::after{font-size:8px;vertical-align:1px}
+.duo .kk::after,.dt-tile .st::after{margin-left:4px}
+.dt-table td::before{margin-right:4px}
+.dt-tile .st.warn{color:var(--warn)} .dt-tile .st.bad{color:var(--bad)}
 :is(.apill,.badge):is(.warn,.bad)::before,.m .mk::after{font-size:8px}
 .apill:is(.warn,.bad)::before{margin-right:4px}
 .as-head:is(.warn,.bad)::before{font-size:9px;margin-right:5px}
@@ -423,7 +429,7 @@ footer{display:flex;flex-wrap:wrap;gap:5px 16px;justify-content:space-between;pa
 .prov-join .pnote{font-size:10.5px;color:var(--fg-dim);line-height:1.5;max-width:36ch}
 
 /* ── 계정 상세 (#/account/<라벨>) ─────────────────────────────────── */
-:root{ --m-opus:var(--accent); --m-sonnet:var(--ok); --m-haiku:#8A5F52; --ext:rgba(225,198,97,.16); }
+:root{ --m-opus:var(--accent); --m-sonnet:var(--ok); --m-haiku:#A8713F; --ext:rgba(225,198,97,.16); }
 .dt-top{gap:10px 14px}
 .dt-back{color:var(--fg-2);text-decoration:none;font-size:12.5px;white-space:nowrap}
 .dt-back:hover{color:var(--fg)}
@@ -506,7 +512,7 @@ tr.dt-sub td{background:var(--bg);padding:0}
   .tok-table th,.tok-table td{padding-left:5px;padding-right:5px}
 }
 @media (max-width:380px){
-  .m{grid-template-columns:28px 34px minmax(0,1fr) 110px;column-gap:6px}
+  .m{grid-template-columns:28px 34px minmax(0,1fr) 116px;column-gap:6px}
   .m .mr{font-size:10px}
   .m .mv{font-size:14px}
 }
@@ -539,7 +545,7 @@ body.write .write-hint{display:none}
 @media (forced-colors:active){
   #cards[data-drop]::after{background:Highlight}
   .track,.ctx{outline:1px solid CanvasText}
-  .track>i,.ctx i,.tok-chart i{background:Highlight;forced-color-adjust:none}
+  .track>i,.ctx i,.tok-chart i{background:Highlight!important;forced-color-adjust:none}  /* 상태별 색 규칙보다 앞선다 */
 }
 /* 어디서 썼나 - 5h 사용률 눈금 위에 출처별 몫을 쌓는다. 그 외(웹·앱)는 빗금 */
 .split{display:flex;flex-direction:column;gap:6px;min-width:0}

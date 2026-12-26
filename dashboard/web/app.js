@@ -405,7 +405,7 @@ function accountCard(a, dups, rec){
   var isRec = rec && rec.label===a.label && !a.isActive;
   var bad = a.token && (a.state==='no_response' || a.state==='parse_error' || (a.check && a.check.res==='invalid'));
   var top = headroom(a);
-  var cls = 'acct t c2' + (a.isActive?' is-active':'') + ((!a.token||!a.ok)?' is-dim':'');
+  var cls = 'acct t c2' + (a.isActive?' is-active':'');
   var badges = '';
   if(a.isActive) badges += '<span class="badge acc"><i class="dot on"></i>활성</span>';
   if(a.isDefault) badges += '<span class="badge">기본</span>';
@@ -1433,7 +1433,7 @@ function modelColor(m){
 // ── 어디서 썼나 (세션 훅의 접속 출처 + 테일넷 기기 이름) ───────────────────
 // 막대 폭은 기준 창(5h 또는 7d) 사용률 눈금(0-100%) 그대로다. 출처 몫 합 + 그 외 = 그 창의 최고 사용률.
 var ORIGIN_LOCAL = 'Mac 직접', ORIGIN_UNKNOWN = 'Mac (출처 기록 전)';
-var ORIGIN_PALETTE = ['#E8A87C', '#6FA04F', '#A07CC8', '#E6C27A', '#4E7FB8'];
+var ORIGIN_PALETTE = ['#E8A87C', '#6FA04F', '#A07CC8', '#45B0A8', '#4E7FB8'];
 function originColor(o){
   o = String(o).replace(/ · 원격$/, '');   // 장부의 원격 출처는 같은 기기의 세션과 같은 색
   if(o === ORIGIN_LOCAL) return 'var(--accent)';
@@ -1657,7 +1657,7 @@ function tile(k, v, bar, d){
 function utilTile(name, w, withDate){
   if(!w || w.u===null || w.u===undefined) return tile(name, '-', '', '미확인');
   var p = Math.round(w.u*100);
-  return tile(name, p+'<small>%</small>',
+  return tile(name+'<i class="st '+toneOf(p)+'"></i>', p+'<small>%</small>',
     '<div class="dt-bar"><i style="width:'+Math.min(100,p)+'%;background:var(--'+toneOf(p)+')"></i></div>',
     w.r ? '초기화 '+clock(w.r, withDate)+' · '+remaining(w.r)+' 남음' : '초기화 -');
 }

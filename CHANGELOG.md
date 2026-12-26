@@ -2,10 +2,11 @@
 
 ## Unreleased - local proxy
 
-- **Dashboard: new color roles.** Surfaces and text are neutral dark gray. The primary color (sky) marks only
-  the active account and main actions, the secondary color (lavender) only data (normal usage bars, cost bars,
-  the 5h line), and yellow and red only state. State no longer depends on color alone: warning shows ▲ and
-  critical shows ■ on meters, badges and alert pills. Text meets WCAG AA contrast, and small text that was
+- **Dashboard: new color roles.** Surfaces and text are neutral dark gray. The primary color (sky) marks the
+  active account and main actions, the secondary color (lavender) data and the normal state (usage bars, cost
+  bars, the 5h line), and yellow and red warning and critical. Charts that compare two series use sky for the
+  second one. State no longer depends on color alone: warning shows ▲ and
+  critical shows ■ on meters, badges, alert pills and the account detail page. Text meets WCAG AA contrast, and small text that was
   dimmed with opacity no longer is. The layout is unchanged except for a slightly wider window-label column.
 - **Dashboard: an Antigravity card.** The providers row shows Google Antigravity quota for both model
   groups (5h and 7d used percent, reset times). The server runs the installed, unmodified CLI
