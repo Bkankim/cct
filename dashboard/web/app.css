@@ -393,11 +393,13 @@ body.write .acct.add{display:flex}
 @keyframes sp{to{transform:rotate(360deg)}}
 footer{display:flex;flex-wrap:wrap;gap:5px 16px;justify-content:space-between;padding:2px 4px 0;font-size:11px;color:var(--fg-dim)}
 
-/* ── 프로바이더(GPT·Grok) 타일 - 계정 타일과 같은 골격, 온보딩만 전용 레이아웃 ── */
+/* ── 프로바이더(GPT·Grok·agy) 타일 - 계정 타일과 같은 골격, 온보딩만 전용 레이아웃 ── */
 .plogo{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;color:var(--fg-2);flex:none}
 .plogo svg{width:16px;height:16px}
 .plogo.p-claude{color:#D97757} /* Claude 브랜드 원색 - 강조색과 분리 */
 .prov .ac-head .lbl{max-width:16ch}
+.prov .mg{margin:0;padding:6px 16px 2px;font:500 11.5px/1.3 var(--font);color:var(--fg-2)} /* agy 묶음 이름 */
+.prov .ac-metrics.old .track{opacity:.45} /* 마지막 정상 값 - 글자 대비는 그대로 둔다 */
 .prov-join{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:7px;padding:24px 18px 18px;flex:1}
 .prov-join .plogo{width:44px;height:44px;border-radius:12px;background:var(--surface-3);color:var(--fg)}
 .prov-join .plogo svg{width:24px;height:24px}
@@ -481,7 +483,7 @@ tr.dt-sub td{background:var(--bg);padding:0}
   .ab-name{font-size:24px}
   .ab-kv{grid-template-columns:auto auto}
   .m{grid-template-columns:20px 40px minmax(0,1fr) 120px;column-gap:7px;padding:0 14px}
-  .ac-head{padding-left:14px} .ac-meta,.ac-act,.spark{padding-left:14px;padding-right:14px} .ac-note{margin-left:14px;margin-right:14px}
+  .ac-head,.prov .mg{padding-left:14px} .ac-meta,.ac-act,.spark{padding-left:14px;padding-right:14px} .ac-note{margin-left:14px;margin-right:14px}
   .p-head{padding:12px 14px 4px} .p-body{padding:8px 14px 14px} .kvline{padding:10px 14px 14px}
   .tl-axis{margin-left:52px} .tl-row{grid-template-columns:52px minmax(0,1fr)}
   .diag-row{grid-template-columns:32px 60px minmax(0,1fr);column-gap:7px}

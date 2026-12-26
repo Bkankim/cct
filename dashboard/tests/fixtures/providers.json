@@ -37,5 +37,38 @@
   },
   "xai": {
     "connected": false
+  },
+  "agy": {
+    "usage": {
+      "groups": [
+        {
+          "id": "gemini",
+          "name": "Gemini Models",
+          "windows": {
+            "5h": {
+              "used_pct": 18,
+              "reset_in": 9300
+            },
+            "7d": {
+              "used_pct": 37,
+              "reset_in": 262000
+            }
+          }
+        },
+        {
+          "id": "3p",
+          "name": "Claude and GPT models",
+          "windows": {
+            "5h": {
+              "used_pct": 0
+            },
+            "7d": {
+              "used_pct": 50,
+              "reset_in": 148000
+            }
+          }
+        }
+      ]
+    }
   }
 }

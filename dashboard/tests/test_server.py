@@ -1090,6 +1090,58 @@ def test_providers_code_route(client, app):
     assert provs["xai"]["connected"] is True
 
 
+def fake_agy(tmp_path, body):
+    exe = tmp_path / "agy"
+    exe.write_text("#!/bin/sh\n" + body)
+    exe.chmod(0o755)
+    return srv.pv.AgyUsage(srv.pv.ProviderStore(tmp_path / "prov.json"), exe=str(exe))
+
+
+AGY_OK = json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [
+    {"name": "Gemini Models", "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9}]}]}}})
+
+
+def test_agy_route_does_not_block_state_or_other_cards(client, app, tmp_path):
+    app.providers = srv.pv.FakeProviderManager(FIXTURES)
+    app.agy = fake_agy(tmp_path, "while [ ! -e '%s/go' ]; do sleep 0.05; done\necho '%s'\n" % (tmp_path, AGY_OK))
+    app.agy.on_done = app._agy_done
+    code, body = client.post("/api/providers/refresh", {"force": False})     # 자동 갱신은 시작만 시킨다
+    assert code == 200
+    provs = {x["id"]: x for x in body["state"]["providers"]}
+    assert provs["agy"]["refreshing"] is True and provs["openai"]["connected"] is True
+    code, body = client.get("/api/state")                                    # 조회 중에도 화면은 열린다
+    assert code == 200 and body["providers"][-1]["refreshing"] is True
+    (tmp_path / "go").touch()
+    code, body = client.post("/api/providers/refresh", {"provider": "agy", "force": True})
+    assert code == 200
+    card = body["state"]["providers"][-1]
+    assert card["refreshing"] is False
+    assert card["usage"]["groups"][0]["windows"]["5h"]["used_pct"] == 10
+    assert "provider usage agy" in [x["cmd"] for x in body["state"]["log"]]
+
+
+def test_agy_failure_codes_and_no_login_route(client, app, tmp_path):
+    app.providers = srv.pv.FakeProviderManager(FIXTURES)
+    app.agy = fake_agy(tmp_path, "exit 1\n")
+    code, body = client.post("/api/providers/refresh", {"provider": "agy"})
+    assert code == 409 and body["error"]["code"] == "provider_agy_login"
+    assert "agy login" in body["error"]["message"]
+    for path in ("/api/providers/login", "/api/providers/logout"):           # 로그인·해제는 범위 밖
+        code, body = client.post(path, {"provider": "agy"})
+        assert code == 400
+    app.agy = None
+    code, body = client.post("/api/providers/refresh", {"provider": "agy"})
+    assert code == 400
+
+
+def test_agy_fake_card(client, app):
+    app.agy = srv.pv.FakeAgyUsage(FIXTURES)
+    code, body = client.get("/api/state")
+    card = body["providers"][-1]
+    assert card["id"] == "agy" and len(card["usage"]["groups"]) == 2
+    assert card["usage"]["groups"][0]["windows"]["5h"]["reset_at"] > time.time()
+
+
 # ---------------------------------------------------------------- 계정별 상세 (0.4.0)
 # 세션 훅(cct-session-hook.sh)이 남긴 {ts, session_id, label} 로 메시지를 계정에 귀속한다.
 

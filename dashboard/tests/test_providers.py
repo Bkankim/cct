@@ -11,6 +11,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import threading
 import time
 import urllib.request
@@ -634,3 +635,220 @@ def test_logout_cancels_pending_login_and_frees_other_slot(tmp_path, token_serve
         assert "auth_url" in mgr.start_login("k-2")
     finally:
         mgr.close()
+
+
+# ---------------------------------------------------------------- agy (Antigravity CLI)
+# 실제 agy 는 부르지 않는다. 셸 스크립트로 만든 가짜 agy 를 쓴다.
+
+def agy_payload() -> dict:
+    # 2026-12 실응답과 같은 형태(값은 합성)
+    def b(bid, window, left, reset=None):
+        out = {"id": bid, "name": "x", "window": window, "remaining_fraction": left}
+        return {**out, "reset_time": reset} if reset else out
+    return {"status": "SUCCESS", "usage": {"total_tokens": 0}, "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [b("gemini-weekly", "weekly", 0.63, "2027-01-02T03:04:05Z"),
+                                              b("gemini-5h", "5h", 1, "2027-01-01T03:04:05Z")]},
+        {"name": "Claude and GPT models", "buckets": [b("3p-weekly", "weekly", 0.5, "2027-01-03T03:04:05Z"),
+                                                      b("3p-5h", "5h", 0)]}]}}}
+
+
+def make_agy(tmp_path: Path, usage: str = "", login: str = "exit 0") -> str:
+    """usage·login 은 셸 조각. 부를 때마다 calls 파일에 인자를 한 줄 남긴다."""
+    (tmp_path / "out.json").write_text(json.dumps(agy_payload()))
+    exe = tmp_path / "agy"
+    exe.write_text('#!/bin/sh\nD="%s"\necho "$*" >> "$D/calls"\ncase "$1" in\nusage) %s ;;\nlogin) %s ;;\nesac\n'
+                   % (tmp_path, usage or 'cat "$D/out.json"', login))
+    exe.chmod(0o755)
+    return str(exe)
+
+
+def agy_calls(tmp_path: Path) -> list[str]:
+    f = tmp_path / "calls"
+    return f.read_text().splitlines() if f.exists() else []
+
+
+def make_usage(tmp_path: Path, exe: str, **kw):
+    return pv.AgyUsage(pv.ProviderStore(tmp_path / "prov.json"), exe=exe, **kw)
+
+
+def test_agy_parse_flips_remaining_to_used():
+    out = pv.parse_agy_usage(json.dumps(agy_payload()))
+    gem, third = out["groups"]
+    assert (gem["id"], gem["name"]) == ("gemini", "Gemini Models")
+    assert gem["windows"]["7d"] == {"used_pct": 37.0, "reset_at": 1798859045}
+    assert gem["windows"]["5h"]["used_pct"] == 0
+    assert third["id"] == "3p" and third["windows"]["7d"]["used_pct"] == 50
+    assert third["windows"]["5h"] == {"used_pct": 100}           # reset_time 없음
+
+
+def test_agy_parse_missing_fraction_is_unknown_not_full():
+    data = agy_payload()
+    for g in data["command"]["data"]["groups"]:
+        for b in g["buckets"]:
+            del b["remaining_fraction"]
+    out = pv.parse_agy_usage(json.dumps(data))
+    assert [w["used_pct"] for g in out["groups"] for w in g["windows"].values()] == [None] * 4
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.update(status="ERROR"),
+    lambda d: d.pop("command"),
+    lambda d: d.update(command=[]),
+    lambda d: d["command"]["data"].update(groups=[]),
+    lambda d: d["command"]["data"].update(groups=[None, {"buckets": "x"}, {"buckets": [1, {"window": []}]}]),
+    lambda d: d["command"]["data"]["groups"][0]["buckets"][0].update(remaining_fraction="0.5"),
+    lambda d: d["command"]["data"]["groups"][0]["buckets"][0].update(remaining_fraction=63),
+    lambda d: d["command"]["data"]["groups"][0]["buckets"][0].update(remaining_fraction=True),
+    lambda d: d["command"]["data"]["groups"][0]["buckets"][0].update(remaining_fraction=float("nan")),
+])
+def test_agy_parse_rejects_other_shapes(mutate):
+    data = agy_payload()
+    mutate(data)
+    with pytest.raises(pv.ProviderError) as e:
+        pv.parse_agy_usage(json.dumps(data))
+    assert e.value.code == "agy_format"
+
+
+@pytest.mark.parametrize("text", ["", "not json", "[]", "null", "[" * 100000])
+def test_agy_parse_rejects_non_json(text):
+    with pytest.raises(pv.ProviderError) as e:
+        pv.parse_agy_usage(text)
+    assert e.value.code == "agy_format"
+
+
+def test_agy_refresh_stores_usage_only(tmp_path):
+    agy = make_usage(tmp_path, make_agy(tmp_path))
+    done = []
+    agy.on_done = lambda err, ms: done.append(err)
+    agy.refresh(force=True, wait=True)
+    v = agy.view()
+    assert v["connected"] is True and v["usage_error"] is None and v["refreshing"] is False
+    assert v["usage"]["groups"][0]["windows"]["7d"]["used_pct"] == 37.0
+    assert done == [None]
+    assert agy_calls(tmp_path) == ["usage --json"]               # 성공하면 로그인 확인은 안 부른다
+    saved = json.loads((tmp_path / "prov.json").read_text())
+    assert set(saved) == {"agy"} and set(saved["agy"]) == {"usage", "usage_at", "usage_error"}
+    # 재기동 뒤에도 마지막 값이 보인다
+    assert make_usage(tmp_path, "/nope").view()["usage"] == v["usage"]
+
+
+@pytest.mark.parametrize("usage,login,code", [
+    ("echo 'user@example.com' >&2; exit 1", "exit 1", "agy_login"),
+    ("echo 'user@example.com' >&2; exit 3", "exit 0", "agy_failed"),
+    ("echo 'user@example.com'", "exit 0", "agy_format"),
+    ("exec sleep 30", "exit 0", "agy_timeout"),
+])
+def test_agy_failures_are_distinct_and_keep_last_good(tmp_path, caplog, usage, login, code):
+    agy = make_usage(tmp_path, make_agy(tmp_path))
+    agy.refresh(force=True, wait=True)
+    good = agy.view()
+    make_agy(tmp_path, usage, login)
+    agy.usage_timeout = 0.5 if code == "agy_timeout" else 10
+    with pytest.raises(pv.ProviderError) as e:
+        agy.refresh(force=True, wait=True)
+    v = agy.view()
+    assert e.value.code == code == v["usage_error"]["code"]
+    assert v["usage"] == good["usage"] and v["usage_at"] == good["usage_at"]
+    assert v["connected"] is (code != "agy_login")
+    # agy 출력 원문(이메일)은 저장·로그·화면 어디에도 없다
+    assert "user@example.com" not in (tmp_path / "prov.json").read_text() + caplog.text + json.dumps(v)
+    # 회복하면 오류가 지워진다
+    make_agy(tmp_path)
+    agy.usage_timeout = 10
+    agy.refresh(force=True, wait=True)
+    assert agy.view()["usage_error"] is None
+
+
+def test_agy_missing(tmp_path):
+    agy = make_usage(tmp_path, str(tmp_path / "none"))
+    with pytest.raises(pv.ProviderError) as e:
+        agy.refresh(force=True, wait=True)
+    assert e.value.code == "agy_missing" and agy.view()["connected"] is False
+
+
+def test_agy_timeout_kills_children_too(tmp_path):
+    agy = make_usage(tmp_path, make_agy(tmp_path, 'sleep 30 & echo $! > "$D/pid"; wait'), usage_timeout=1)
+    with pytest.raises(pv.ProviderError):
+        agy.refresh(force=True, wait=True)
+    pid = int((tmp_path / "pid").read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail("시간 초과 뒤에도 자식 프로세스가 남았다")
+
+
+def test_agy_lingering_child_does_not_block(tmp_path):
+    # 결과를 낸 뒤 stdout 을 쥔 자식을 남겨도 시간 초과로 보지 않는다
+    agy = make_usage(tmp_path, make_agy(tmp_path, 'sleep 3 & cat "$D/out.json"'), usage_timeout=2)
+    agy.refresh(force=True, wait=True)
+    assert agy.view()["usage_error"] is None
+
+
+def test_agy_single_flight_background_and_cooldown(tmp_path):
+    exe = make_agy(tmp_path, 'while [ ! -e "$D/go" ]; do sleep 0.05; done; cat "$D/out.json"')
+    agy = make_usage(tmp_path, exe)
+    t0 = time.monotonic()
+    agy.refresh()                                                # 자동 갱신 - 기다리지 않는다
+    assert time.monotonic() - t0 < 1 and agy.view()["refreshing"] is True
+    joined = [threading.Thread(target=agy.refresh, kwargs={"force": True, "wait": True}) for _ in range(3)]
+    for t in joined:
+        t.start()
+    (tmp_path / "go").touch()
+    for t in joined:
+        t.join(10)
+        assert not t.is_alive()
+    assert agy.view()["refreshing"] is False and agy.view()["usage"]
+    n = len(agy_calls(tmp_path))
+    assert n <= 2                                                # 늦게 뜬 스레드가 한 번 더 돌 수는 있어도 3번은 아니다
+    agy.refresh(force=False, wait=True)                          # 60초 안의 자동 갱신은 건너뛴다
+    assert len(agy_calls(tmp_path)) == n
+
+
+def test_agy_close_stops_running_process(tmp_path):
+    agy = make_usage(tmp_path, make_agy(tmp_path, "exec sleep 30"))
+    agy.refresh(force=True)
+    for _ in range(100):
+        if agy._proc is not None:
+            break
+        time.sleep(0.02)
+    run = agy._run
+    agy.close()
+    assert run.done.wait(5)
+    agy.refresh(force=True, wait=True)                           # 닫힌 뒤에는 실행하지 않는다
+    assert agy._run is None
+
+
+def test_find_agy_uses_home_local_bin_with_short_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")                  # launchd 서버처럼 짧은 PATH
+    monkeypatch.setattr(pv, "AGY_FALLBACK_PATHS", pv.AGY_FALLBACK_PATHS[:1])
+    assert pv.find_agy() is None
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    exe = make_agy(tmp_path / ".local/bin")
+    assert pv.find_agy() == exe
+    agy = make_usage(tmp_path, None)
+    agy.refresh(force=True, wait=True)
+    assert agy.view()["connected"] is True
+
+
+def test_agy_env_has_no_server_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOME_SERVICE_TOKEN", "s3cret")
+    monkeypatch.setenv("SSH_CONNECTION", "keep")
+    agy = make_usage(tmp_path, make_agy(tmp_path, 'env > "$D/env"; cat "$D/out.json"'))
+    agy.refresh(force=True, wait=True)
+    env = (tmp_path / "env").read_text()
+    assert "SOME_SERVICE_TOKEN" not in env and "SSH_CONNECTION=keep" in env
+
+
+def test_agy_shares_store_with_provider_manager(tmp_path):
+    store = pv.ProviderStore(tmp_path / "prov.json")
+    store.update("openai", access="a", refresh="r", expires=1)
+    mgr = pv.ProviderManager(store)
+    pv.AgyUsage(store, exe=make_agy(tmp_path)).refresh(force=True, wait=True)
+    saved = json.loads((tmp_path / "prov.json").read_text())
+    assert saved["openai"]["access"] == "a" and saved["agy"]["usage"]
+    assert "agy" not in [x["id"] for x in mgr.view()]
+    mgr.close()

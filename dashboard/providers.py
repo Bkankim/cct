@@ -7,6 +7,9 @@
 사용량 조회는 각 서비스의 내부 엔드포인트(비공식)를 쓴다. 정책 변경으로 언제든
 끊길 수 있으며, 그 경우 화면에 오류로 표시될 뿐 지갑·계정에는 영향이 없다.
 
+agy(Google Antigravity CLI)는 OAuth 를 쓰지 않는다. 설치된 CLI 의 `agy usage --json` 을
+그대로 실행해 결과만 읽는다(AgyUsage). 토큰 파일이나 키체인은 읽지 않는다.
+
 원칙(서버와 동일):
 - 표준 라이브러리만 쓴다(의존성 0).
 - 토큰 값은 응답·로그·예외 메시지 어디에도 남기지 않는다.
@@ -23,6 +26,10 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -841,6 +848,253 @@ class FakeProviderManager(ProviderManager):
         self._connected[provider] = False
 
     def refresh_usage(self, provider: str | None = None, force: bool = False) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+# ---------------------------------------------------------------- agy (Google Antigravity CLI)
+
+AGY_ID = "agy"
+AGY_USAGE_TIMEOUT_SEC = 20      # `agy usage --json` 상한. 실측(2026-12)은 4~6초
+AGY_LOGIN_TIMEOUT_SEC = 5       # `agy login --status` 상한. 실측은 0.1초
+AGY_OUTPUT_MAX = 1024 * 1024
+# launchd 서버의 PATH 에는 ~/.local/bin 이 없어서 PATH 다음에 직접 찾는다.
+AGY_FALLBACK_PATHS = ("~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy")
+# 서버 환경에는 다른 도구의 토큰이 있을 수 있어 필요한 이름만 넘긴다. agy 는 SSH_* 유무로
+# 로그인 저장 위치를 다르게 찾으므로(실측 2026-12) 서버가 받은 값이 있으면 그대로 넘긴다.
+AGY_ENV_KEYS = ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SSH_CLIENT", "SSH_CONNECTION",
+                "SSH_TTY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "no_proxy")
+AGY_WINDOWS = {"5h": "5h", "weekly": "7d"}      # agy 의 window -> 화면 창 이름
+
+
+def find_agy() -> str | None:
+    hit = shutil.which("agy")
+    if hit:
+        return hit
+    for cand in AGY_FALLBACK_PATHS:
+        path = os.path.expanduser(cand)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def parse_agy_usage(text: str) -> dict:
+    """`agy usage --json` 출력 → {"groups": [{id, name, windows: {5h, 7d}}]}.
+
+    agy 는 남은 비율(remaining_fraction)을 주므로 다른 칸과 같은 쓴 비율(used_pct)로 뒤집는다.
+    비율이 빠진 창은 agy 가 "사용량 정보 없음"으로 알린 것이라(agy changelog) used_pct 를
+    None 으로 둔다. 비율이 있는데 0~1 의 수가 아니면 형식이 바뀐 것으로 본다.
+    """
+    bad = ProviderError("agy_format", "agy usage 응답 형식이 예상과 다름 - agy 버전을 확인하세요")
+    try:
+        data = json.loads(text)
+        groups = data["command"]["data"]["groups"]
+        ok = data["status"] == "SUCCESS" and isinstance(groups, list)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise bad from None
+    if not ok:
+        raise bad
+    out = []
+    for i, group in enumerate(groups):
+        buckets = group.get("buckets") if isinstance(group, dict) else None
+        if not isinstance(buckets, list):
+            continue
+        gid, windows = "g%d" % i, {}
+        for b in buckets:
+            window = b.get("window") if isinstance(b, dict) else None
+            name = AGY_WINDOWS.get(window) if isinstance(window, str) else None
+            if name is None:
+                continue
+            if isinstance(b.get("id"), str) and b["id"].endswith("-" + window):
+                gid = b["id"][:-len(window) - 1][:40] or gid
+            left = b.get("remaining_fraction")
+            if left is not None and (isinstance(left, bool) or not isinstance(left, (int, float))
+                                     or not 0 <= left <= 1):
+                raise bad
+            entry: dict[str, Any] = {
+                "used_pct": None if left is None else round((1 - left) * 100, 1)}
+            reset_at = iso_to_epoch(b.get("reset_time"))
+            if reset_at is not None and reset_at > 0:
+                entry["reset_at"] = reset_at
+            windows[name] = entry
+        if windows:
+            title = group.get("name")
+            out.append({"id": gid, "windows": windows,
+                        "name": title[:40] if isinstance(title, str) and title else gid})
+    if not out:
+        raise bad
+    return {"groups": out}
+
+
+class _AgyRun:
+    """진행 중인 조회 하나. 뒤에 온 요청은 새로 실행하지 않고 이 결과를 함께 쓴다."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: ProviderError | None = None
+
+
+class AgyUsage:
+    """로컬 agy CLI 로 사용량만 읽는 칸. 로그인·계정 전환은 하지 않는다.
+
+    한 번에 몇 초가 걸려서 실행은 늘 별도 스레드에서 한다. view() 는 저장된 값만 읽는다.
+    저장소에는 비율·초기화 시각·오류만 남기고, agy 의 출력 원문(이메일이 섞일 수 있다)은
+    저장하지도 로그에 적지도 않는다.
+    """
+
+    def __init__(self, store: ProviderStore, exe: str | None = None,
+                 usage_timeout: float = AGY_USAGE_TIMEOUT_SEC,
+                 login_timeout: float = AGY_LOGIN_TIMEOUT_SEC):
+        self.store = store
+        self.exe = exe                      # None 이면 실행할 때마다 찾는다(나중에 설치해도 잡힌다)
+        self.usage_timeout = usage_timeout
+        self.login_timeout = login_timeout
+        self.on_done: Callable[[ProviderError | None, int], None] | None = None
+        self._lock = threading.Lock()
+        self._run: _AgyRun | None = None
+        self._last: float | None = None
+        self._proc: subprocess.Popen | None = None
+        self._closed = False
+
+    def view(self) -> dict:
+        rec = self.store.get(AGY_ID)
+        err = rec.get("usage_error")
+        blocked = isinstance(err, dict) and err.get("code") in ("agy_missing", "agy_login")
+        return {
+            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google · Antigravity CLI",
+            "connected": bool(rec.get("usage")) and not blocked,
+            "login_pending": False, "login_error": None,
+            "usage": rec.get("usage"), "usage_at": rec.get("usage_at"), "usage_error": err,
+            "refreshing": self._run is not None,
+        }
+
+    def refresh(self, force: bool = False, wait: bool = False) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            run = self._run
+            if run is None:
+                if not force and self._last is not None \
+                        and time.monotonic() - self._last < USAGE_COOLDOWN_SEC:
+                    return
+                self._last = time.monotonic()
+                run = self._run = _AgyRun()
+                threading.Thread(target=self._work, args=(run,), daemon=True,
+                                 name="agy-usage").start()
+        if wait:
+            run.done.wait()                 # 실행마다 시간 제한이 있어 반드시 끝난다
+            if run.error is not None:
+                raise run.error
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._proc is not None:
+                self._kill(self._proc)
+
+    def _work(self, run: _AgyRun) -> None:
+        t0 = time.monotonic()
+        try:
+            try:
+                usage = self._fetch()
+                self.store.update(AGY_ID, usage=usage, usage_at=now_i(), usage_error=None)
+            except ProviderError as exc:
+                run.error = exc
+            except Exception as exc:
+                log.warning("agy 사용량 조회 실패: %s", type(exc).__name__)
+                run.error = ProviderError("agy_failed", "agy 사용량 조회 실패: %s" % type(exc).__name__)
+            if run.error is not None and not self._closed:
+                # 마지막 정상 값(usage·usage_at)은 그대로 두고 오류만 적는다.
+                self.store.update(AGY_ID, usage_error={
+                    "code": run.error.code, "message": run.error.message, "at": now_i()})
+        except Exception as exc:
+            log.warning("agy 상태 저장 실패: %s", type(exc).__name__)
+        finally:
+            with self._lock:
+                self._run = None
+            if self.on_done is not None and not self._closed:
+                try:
+                    self.on_done(run.error, int((time.monotonic() - t0) * 1000))
+                except Exception as exc:
+                    log.warning("agy 후처리 실패: %s", type(exc).__name__)
+            run.done.set()
+
+    def _fetch(self) -> dict:
+        exe = self.exe or find_agy()
+        if not exe or not os.path.isfile(exe):
+            raise ProviderError("agy_missing", "agy 미설치 - Antigravity CLI 를 찾지 못했습니다")
+        rc, out = self._exec([exe, "usage", "--json"], self.usage_timeout)
+        if rc == 0:
+            return parse_agy_usage(out)
+        # 실패했을 때만 로그인 여부를 따로 묻는다(0 로그인, 1 로그인 안 됨).
+        if self._exec([exe, "login", "--status"], self.login_timeout)[0] == 1:
+            raise ProviderError("agy_login", "agy login 필요 - 이 서버의 사용자로 로그인되어 있지 않습니다")
+        raise ProviderError("agy_failed", "agy usage 실패 (종료 코드 %d)" % rc)
+
+    def _exec(self, cmd: list[str], timeout: float) -> tuple[int, str]:
+        """(종료 코드, stdout). 파이프 대신 임시 파일을 써서 agy 가 남긴 자식이 있어도 안 막힌다."""
+        env = {k: os.environ[k] for k in AGY_ENV_KEYS if k in os.environ}
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        with tempfile.TemporaryFile() as out:
+            with self._lock:
+                if self._closed:
+                    raise ProviderError("agy_failed", "서버가 종료 중입니다")
+                try:
+                    proc = subprocess.Popen(cmd, env=env, cwd=os.path.expanduser("~"),
+                                            stdin=subprocess.DEVNULL, stdout=out,
+                                            stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError as exc:
+                    raise ProviderError(
+                        "agy_failed", "agy 실행 실패: %s" % type(exc).__name__) from None
+                self._proc = proc
+            try:
+                rc = proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self._kill(proc)
+                proc.wait()
+                raise ProviderError("agy_timeout", "agy 응답 시간 초과 (%g초)" % timeout) from None
+            finally:
+                with self._lock:
+                    self._proc = None
+            out.seek(0)
+            return rc, out.read(AGY_OUTPUT_MAX).decode("utf-8", "replace")
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return                          # 이미 거둔 pid 는 다른 프로세스일 수 있다
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+class FakeAgyUsage(AgyUsage):
+    """--fake 모드: 픽스처만 읽고 agy 를 실행하지 않는다."""
+
+    def __init__(self, fixtures: str | Path):
+        self.on_done = None
+        try:
+            fx = json.loads((Path(fixtures) / "providers.json").read_text()).get(AGY_ID)
+        except Exception:
+            fx = None
+        self._fixture = fx if isinstance(fx, dict) else {}
+
+    def view(self) -> dict:
+        usage = json.loads(json.dumps(self._fixture.get("usage")))
+        for group in (usage or {}).get("groups") or []:
+            group.update(FakeProviderManager._relative_usage(group))
+        return {
+            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google · Antigravity CLI",
+            "connected": bool(usage), "login_pending": False, "login_error": None,
+            "usage": usage, "usage_at": now_i() - 180 if usage else None,
+            "usage_error": self._fixture.get("usage_error"), "refreshing": False,
+        }
+
+    def refresh(self, force: bool = False, wait: bool = False) -> None:
         return None
 
     def close(self) -> None:

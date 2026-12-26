@@ -313,3 +313,38 @@ def test_second_gpt_slot_renders_by_kind(tmp_path):
     assert 'data-act="prov-cancel" data-p="openai-2"' in pending   # 진행 중 로그인 취소
     join = out["openai-2b"]
     assert "GPT 2 계정 연결" in join and "p-openai" in join
+
+
+def agy_view(**kw) -> dict:
+    now = int(time.time())
+    return {"id": "agy", "kind": "agy", "name": "Antigravity", "vendor": "Google", "connected": True,
+            "usage_at": now - 7200, "usage_error": None, "refreshing": False,
+            "usage": {"groups": [
+                {"id": "gemini", "name": "Gemini Models",
+                 "windows": {"5h": {"used_pct": 18, "reset_at": now + 600}, "7d": {"used_pct": 37, "reset_at": now + 86400}}},
+                {"id": "3p", "name": "Claude and GPT <models>",
+                 "windows": {"5h": {"used_pct": 0}, "7d": {"used_pct": None}}}]}, **kw}
+
+
+def test_agy_card_two_groups(tmp_path):
+    card = render_providers(tmp_path, [agy_view()])["agy"]
+    for key in ("p:agy:gemini:5h", "p:agy:gemini:7d", "p:agy:3p:5h"):
+        assert key in card
+    assert "18%" in card and "37%" in card
+    assert "리셋 -" in card and "확인 불가" in card                 # 초기화 시각 없음 · 비율 없음
+    assert "&lt;models&gt;" in card and "<models>" not in card
+    assert "prov-login" not in card and "prov-logout" not in card
+    assert "마지막 정상" not in card
+    assert "조회 중" in render_providers(tmp_path, [agy_view(refreshing=True)])["agy"]
+
+
+def test_agy_card_failures(tmp_path):
+    for code, label in (("agy_missing", "미설치"), ("agy_login", "로그인 필요"),
+                        ("agy_timeout", "시간 초과"), ("agy_format", "형식 오류"), ("agy_failed", "조회 실패")):
+        err = {"code": code, "message": "m-" + code, "at": int(time.time())}
+        old = render_providers(tmp_path, [agy_view(usage_error=err)])["agy"]
+        assert label in old and "m-" + code in old
+        assert "18%" in old and "마지막 정상 값" in old and "2시간 전" in old
+        assert ("<code>agy login</code>" in old) is (code == "agy_login")
+        new = render_providers(tmp_path, [agy_view(usage_error=err, usage=None, usage_at=None)])["agy"]
+        assert label in new and "마지막 정상 값" not in new
