@@ -256,7 +256,7 @@ function sparkline(label){
   if(!d5 && !d7) return '';
   var yw = (2+(1-WARN_AT/100)*30).toFixed(1), yc = (2+(1-CRIT_AT/100)*30).toFixed(1);
   var rng = HIST_HOURS>=168 ? '7d' : HIST_HOURS+'h';
-  return '<div class="spark" title="'+esc('최근 '+rng+' 사용률 - 해록 7d · 회색 5h · 가로선 임계 '+WARN_AT+'/'+CRIT_AT+'%')+'">'
+  return '<div class="spark" title="'+esc('최근 '+rng+' 사용률 - 하늘 7d · 연보라 5h · 가로선 임계 '+WARN_AT+'/'+CRIT_AT+'%')+'">'
     + '<svg viewBox="0 0 240 34" preserveAspectRatio="none" aria-hidden="true" data-sk="a:'+esc(label)+'" data-sig="'+esc(rng+'|'+pts.length+'|'+pts[pts.length-1].join(','))+'">'
     + '<line class="gc" x1="0" y1="'+yc+'" x2="240" y2="'+yc+'"/>'
     + '<line class="gw" x1="0" y1="'+yw+'" x2="240" y2="'+yw+'"/>'
@@ -283,7 +283,7 @@ function renderTop(){
   var rb = el('btn-refresh');
   rb.disabled = !!S.refreshing;
   rb.innerHTML = S.refreshing ? '<span class="spin"></span> 갱신 중' : '전체 갱신';
-  el('cards-hint').innerHTML = '<code>cct usage --all</code> · 사용률 '+WARN_AT+'% 이상 주의, '+CRIT_AT+'% 이상 위험';
+  el('cards-hint').innerHTML = '<code>cct usage --all</code> · 사용률 '+WARN_AT+'% 이상 ▲ 주의, '+CRIT_AT+'% 이상 ■ 위험';
 }
 
 // 활성 계정 2x2 타일. 큰 숫자는 대화 중인 statusline 값이 우선이고, 없으면 활성 계정의 마지막 프로브다.
@@ -405,7 +405,7 @@ function accountCard(a, dups, rec){
   var isRec = rec && rec.label===a.label && !a.isActive;
   var bad = a.token && (a.state==='no_response' || a.state==='parse_error' || (a.check && a.check.res==='invalid'));
   var top = headroom(a);
-  var cls = 'acct t c2' + (a.isActive?' is-active':'') + ((!a.token||!a.ok)?' is-dim':'');
+  var cls = 'acct t c2' + (a.isActive?' is-active':'');
   var badges = '';
   if(a.isActive) badges += '<span class="badge acc"><i class="dot on"></i>활성</span>';
   if(a.isDefault) badges += '<span class="badge">기본</span>';
@@ -1433,7 +1433,7 @@ function modelColor(m){
 // ── 어디서 썼나 (세션 훅의 접속 출처 + 테일넷 기기 이름) ───────────────────
 // 막대 폭은 기준 창(5h 또는 7d) 사용률 눈금(0-100%) 그대로다. 출처 몫 합 + 그 외 = 그 창의 최고 사용률.
 var ORIGIN_LOCAL = 'Mac 직접', ORIGIN_UNKNOWN = 'Mac (출처 기록 전)';
-var ORIGIN_PALETTE = ['#E8A87C', '#9CC5A1', '#C3A6E0', '#E6C27A', '#7FB2E5'];
+var ORIGIN_PALETTE = ['#E8A87C', '#6FA04F', '#A07CC8', '#45B0A8', '#4E7FB8'];
 function originColor(o){
   o = String(o).replace(/ · 원격$/, '');   // 장부의 원격 출처는 같은 기기의 세션과 같은 색
   if(o === ORIGIN_LOCAL) return 'var(--accent)';
@@ -1657,7 +1657,7 @@ function tile(k, v, bar, d){
 function utilTile(name, w, withDate){
   if(!w || w.u===null || w.u===undefined) return tile(name, '-', '', '미확인');
   var p = Math.round(w.u*100);
-  return tile(name, p+'<small>%</small>',
+  return tile(name+'<i class="st '+toneOf(p)+'"></i>', p+'<small>%</small>',
     '<div class="dt-bar"><i style="width:'+Math.min(100,p)+'%;background:var(--'+toneOf(p)+')"></i></div>',
     w.r ? '초기화 '+clock(w.r, withDate)+' · '+remaining(w.r)+' 남음' : '초기화 -');
 }
@@ -1955,7 +1955,7 @@ function renderDetail(){
     + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
     + hbars(DET.models, function(r){ return modelName(r.model); }, function(r){ return modelColor(r.model); }) + '</div></section>'
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
-    + hbars(DET.projects, function(r){ return r.project; }, function(){ return 'var(--accent)'; }) + '</div></section></div>'
+    + hbars(DET.projects, function(r){ return r.project; }, function(){ return 'var(--bar)'; }) + '</div></section></div>'
     + '<section class="panel"><div class="p-head"><h3>분석</h3><span class="hint">최근 '+DET_DAYS+'일 · 추정치</span></div><div class="p-body dt-cards">'+detInsights()+'</div></section>'
     + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+' · ' : '세션 기록 없음 (훅 미설치) · ')
     + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기·도구 포함)이 계정별로 나뉩니다. 웹·앱 등 프록시 밖 사용은 사용률 선과 외부 추정으로만 보입니다.</p>';
