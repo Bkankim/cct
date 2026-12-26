@@ -622,20 +622,25 @@ function startProvPoll(){
   }, 3e3);
 }
 // agy 조회는 서버가 뒤에서 돌린다 - 끝날 때까지만 상태를 짧게 다시 읽는다(최대 40초).
-var agyPoll = null, agyManual = false;
+var agyPoll = null, agyManual = null;      // 수동 갱신 중이면 누를 때의 agyStamp()
 function agyView(){ return S ? S.providers.filter(function(p){ return provKind(p)==='agy'; })[0] : null; }
+// 마지막 성공·실패 시각. 값이 바뀌어야 이번 조회의 결과가 온 것이다.
+function agyStamp(){ var p = agyView() || {}; return (p.usage_at||0)+'/'+((p.usage_error && p.usage_error.at)||0); }
 function agyRefresh(btn){
   // 몇 초가 걸리므로 act() 의 전역 busy 를 잡지 않는다 - 다른 버튼은 그대로 쓸 수 있다.
-  btn.disabled = true; agyManual = true;
+  btn.disabled = true; agyManual = agyStamp();
   return api('/api/providers/refresh', {provider: 'agy', force: true})
     .then(function(){ return load(true); }).then(startAgyPoll)
-    .catch(function(e){ agyManual = false; btn.disabled = false; toast('사용량 갱신 실패: '+e.message, true); });
+    .catch(function(e){ agyManual = null; btn.disabled = false; toast('사용량 갱신 실패: '+e.message, true); });
 }
 function agyPollEnd(){
   clearInterval(agyPoll); agyPoll = null;
   var p = agyView(), err = p && p.usage_error;
-  if(agyManual) toast(err ? '사용량 갱신 실패: '+err.message : '사용량 갱신 완료', !!err);
-  agyManual = false;
+  if(agyManual!==null){
+    if(agyManual===agyStamp()) toast('사용량 갱신 결과를 확인하지 못했습니다', true);
+    else toast(err ? '사용량 갱신 실패: '+err.message : '사용량 갱신 완료', !!err);
+  }
+  agyManual = null;
 }
 function startAgyPoll(){
   var ticks = 0;

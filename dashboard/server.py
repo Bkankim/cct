@@ -2760,6 +2760,7 @@ class App:
         self.state = state
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
         self.agy = agy                        # AgyUsage | None (로컬 agy CLI 로 읽는 사용량)
+        self._agy_logged: str | None = None   # 마지막으로 로그에 남긴 agy 오류 코드
         if agy is not None:
             agy.on_done = self._agy_done
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
@@ -3932,6 +3933,11 @@ class App:
         return self._ok()
 
     def _agy_done(self, error, ms: int) -> None:
+        code = error.code if error else None
+        # 미설치·로그인 안 됨은 자동 조회마다 되풀이된다. 처음 한 번만 남겨 다른 기록이 밀리지 않게 한다.
+        if code in ("agy_missing", "agy_login") and code == self._agy_logged:
+            return
+        self._agy_logged = code
         self.state.log_add("provider usage %s" % pv.AGY_ID, 1 if error else 0, ms)
 
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
@@ -3942,7 +3948,7 @@ class App:
         """
         pid = body.get("provider")
         if self.agy is not None and pid in (None, pv.AGY_ID):
-            self.agy.refresh(force=bool(body.get("force", True)))
+            self.agy.refresh(force=body.get("force") is True)   # 빈 요청으로 60초 간격을 건너뛰지 못한다
             if pid is not None:
                 return self._ok()
         if self.providers is None:

@@ -1147,6 +1147,16 @@ def test_agy_failure_on_card_and_no_login_route(client, app, tmp_path):
     assert code == 400
 
 
+def test_agy_repeated_login_error_logged_once_and_empty_post_keeps_cooldown(client, app, tmp_path):
+    app.agy = fake_agy(tmp_path, 'echo "$1" >> "%s/calls"\nexit 1\n' % tmp_path)
+    app.agy.on_done = app._agy_done
+    for body in ({"provider": "agy", "force": True}, {"provider": "agy", "force": True}, {"provider": "agy"}, {}):
+        client.post("/api/providers/refresh", body)
+        wait_agy(app)
+    assert (tmp_path / "calls").read_text().split().count("usage") == 2     # force 를 안 준 요청은 60초 간격을 지킨다
+    assert [x["cmd"] for x in app.state.log_view()].count("provider usage agy") == 1
+
+
 def test_sigterm_does_not_orphan_running_agy(tmp_path):
     exe = tmp_path / "agy"
     exe.write_text('#!/bin/sh\necho $$ > "%s/pid"\nexec sleep 30\n' % tmp_path)
