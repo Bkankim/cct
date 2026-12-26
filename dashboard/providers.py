@@ -960,6 +960,7 @@ class AgyUsage:
         self._closed = False
 
     def view(self) -> dict:
+        running = self._run is not None     # 저장값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가지 않게
         rec = self.store.get(AGY_ID)
         err = rec.get("usage_error")
         blocked = isinstance(err, dict) and err.get("code") in ("agy_missing", "agy_login")
@@ -968,7 +969,7 @@ class AgyUsage:
             "connected": bool(rec.get("usage")) and not blocked,
             "login_pending": False, "login_error": None,
             "usage": rec.get("usage"), "usage_at": rec.get("usage_at"), "usage_error": err,
-            "refreshing": self._run is not None,
+            "refreshing": running,
         }
 
     def refresh(self, force: bool = False, wait: bool = False) -> None:
@@ -1013,26 +1014,34 @@ class AgyUsage:
         except Exception as exc:
             log.warning("agy 상태 저장 실패: %s", type(exc).__name__)
         finally:
-            with self._lock:
-                self._run = None
             if self.on_done is not None and not self._closed:
                 try:
                     self.on_done(run.error, int((time.monotonic() - t0) * 1000))
                 except Exception as exc:
                     log.warning("agy 후처리 실패: %s", type(exc).__name__)
+            with self._lock:
+                self._run = None
             run.done.set()
 
     def _fetch(self) -> dict:
         exe = self.exe or find_agy()
         if not exe or not os.path.isfile(exe):
             raise ProviderError("agy_missing", "agy 미설치 - Antigravity CLI 를 찾지 못했습니다")
-        rc, out = self._exec([exe, "usage", "--json"], self.usage_timeout)
-        if rc == 0:
-            return parse_agy_usage(out)
-        # 실패했을 때만 로그인 여부를 따로 묻는다(0 로그인, 1 로그인 안 됨).
-        if self._exec([exe, "login", "--status"], self.login_timeout)[0] == 1:
-            raise ProviderError("agy_login", "agy login 필요 - 이 서버의 사용자로 로그인되어 있지 않습니다")
-        raise ProviderError("agy_failed", "agy usage 실패 (종료 코드 %d)" % rc)
+        try:
+            rc, out = self._exec([exe, "usage", "--json"], self.usage_timeout)
+            if rc == 0:
+                return parse_agy_usage(out)
+            raise ProviderError("agy_failed", "agy usage 실패 (종료 코드 %d)" % rc)
+        except ProviderError as exc:
+            # 실패했을 때만 로그인 여부를 따로 묻는다(0 로그인, 1 로그인 안 됨).
+            try:
+                signed_out = self._exec([exe, "login", "--status"], self.login_timeout)[0] == 1
+            except ProviderError:
+                signed_out = False          # 확인도 실패하면 처음 원인을 보인다
+            if signed_out:
+                raise ProviderError(
+                    "agy_login", "agy login 필요 - 이 서버의 사용자로 로그인되어 있지 않습니다") from None
+            raise exc
 
     def _exec(self, cmd: list[str], timeout: float) -> tuple[int, str]:
         """(종료 코드, stdout). 파이프 대신 임시 파일을 써서 agy 가 남긴 자식이 있어도 안 막힌다."""

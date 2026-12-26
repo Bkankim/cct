@@ -5,10 +5,10 @@
 - **Dashboard: an Antigravity card.** The providers row shows Google Antigravity quota for both model
   groups (5h and 7d used percent, reset times). The server runs the installed, unmodified CLI
   (`agy usage --json`) and never reads its token files or keychain entries; usage only, no login,
-  account switching or proxy link. Automatic refreshes run in the background, share one run and have a
+  account switching or proxy link. Reads run in the background, share one run and have a
   20 s limit. Not installed, login needed, timeout and unexpected output are shown separately, and the
   last good values stay visible with their time. `--agy` sets the binary path (default: `PATH`, then
-  `~/.local/bin/agy`); `--no-providers` turns the card off too.
+  `~/.local/bin/agy`); `--no-providers` turns the card off too. The server now also cleans up on SIGTERM.
 - **Dashboard: a second GPT card.** The providers row now has two GPT cards (`openai`, `openai-2`), each
   linked by OAuth to its own ChatGPT account, so two accounts' usage shows side by side (usage only; no
   Codex CLI switching or proxy link). The existing providers file loads into the first card unchanged.

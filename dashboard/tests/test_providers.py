@@ -736,6 +736,8 @@ def test_agy_refresh_stores_usage_only(tmp_path):
     ("echo 'user@example.com' >&2; exit 1", "exit 1", "agy_login"),
     ("echo 'user@example.com' >&2; exit 3", "exit 0", "agy_failed"),
     ("echo 'user@example.com'", "exit 0", "agy_format"),
+    ("echo 'user@example.com'", "exit 1", "agy_login"),
+    ("exec sleep 30", "exit 1", "agy_login"),
     ("exec sleep 30", "exit 0", "agy_timeout"),
 ])
 def test_agy_failures_are_distinct_and_keep_last_good(tmp_path, caplog, usage, login, code):
@@ -743,7 +745,7 @@ def test_agy_failures_are_distinct_and_keep_last_good(tmp_path, caplog, usage, l
     agy.refresh(force=True, wait=True)
     good = agy.view()
     make_agy(tmp_path, usage, login)
-    agy.usage_timeout = 0.5 if code == "agy_timeout" else 10
+    agy.usage_timeout = 0.5 if "sleep" in usage else 10
     with pytest.raises(pv.ProviderError) as e:
         agy.refresh(force=True, wait=True)
     v = agy.view()

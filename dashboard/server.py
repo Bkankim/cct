@@ -33,6 +33,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -3873,8 +3874,7 @@ class App:
     def _provider_err(self, exc) -> tuple[int, dict]:
         http = {"unknown_provider": 400, "not_connected": 400,
                 "no_refresh": 401, "port_busy": 409,
-                "duplicate_account": 409,
-                "agy_missing": 409, "agy_login": 409, "agy_timeout": 504}.get(exc.code, 502)
+                "duplicate_account": 409}.get(exc.code, 502)
         return self._err(http, "provider_%s" % exc.code, exc.message)
 
     def _require_provider(self, body: dict) -> tuple[str | None, tuple | None]:
@@ -3937,15 +3937,12 @@ class App:
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
         """연결된 프로바이더의 사용량 재조회. 메타데이터 조회만이라 사용량을 소비하지 않는다.
 
-        agy 는 몇 초가 걸리므로 전체 갱신에서는 시작만 시키고 기다리지 않는다(화면은 state 의
-        refreshing 을 보고 다시 읽는다). agy 만 지정한 수동 갱신은 다른 칸처럼 끝까지 기다린다.
+        agy 는 몇 초가 걸리므로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
+        다시 읽고, 결과와 오류는 그 칸의 usage·usage_error 로 받는다.
         """
         pid = body.get("provider")
         if self.agy is not None and pid in (None, pv.AGY_ID):
-            try:
-                self.agy.refresh(force=bool(body.get("force", True)), wait=pid is not None)
-            except pv.ProviderError as exc:
-                return self._provider_err(exc)
+            self.agy.refresh(force=bool(body.get("force", True)))
             if pid is not None:
                 return self._ok()
         if self.providers is None:
@@ -4529,7 +4526,7 @@ def main(argv: list[str] | None = None) -> int:
             # 같은 파일을 쓰므로 저장소 객체도 하나를 나눠 쓴다(따로 열면 서로의 쓰기를 덮는다).
             store = pv.ProviderStore(args.providers_file)
             providers = pv.ProviderManager(store)
-            agy = pv.AgyUsage(store, exe=os.path.expanduser(args.agy) if args.agy else None)
+            agy = pv.AgyUsage(store, exe=os.path.abspath(os.path.expanduser(args.agy)) if args.agy else None)
     app = App(
         cct=cct,
         state=state,
@@ -4559,6 +4556,8 @@ def main(argv: list[str] | None = None) -> int:
     app.start_scheduler()
     print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동갱신=%s분"
           % (args.bind, app.port, args.fake, state.path, state.auto_min()), file=sys.stderr)
+    # launchd 가 내릴 때(SIGTERM)도 아래 정리를 거친다 - 조회 중인 agy 를 남기지 않는다.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -567,7 +567,7 @@ function agyCard(p){
     + note + '<div class="ac-metrics'+(err && groups.length ? ' old' : '')+'">'+body+'</div>'
     + '<div class="ac-meta"><span class="mi">'+(err ? '마지막 정상' : '확인')+' <b>'+(p.usage_at?ago(ms(p.usage_at)):'미확인')+'</b></span>'
     + (err && err.at ? '<span class="mi">실패 <b>'+ago(ms(err.at))+'</b></span>' : '') + '</div>'
-    + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬 agy usage 실행 - 몇 초 걸리고 사용량 소비 0">갱신</button></div></article>';
+    + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬 agy usage 실행 - 몇 초 걸리고 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div></article>';
 }
 function provCard(p){
   if(provKind(p)==='agy') return agyCard(p);
@@ -621,24 +621,39 @@ function startProvPoll(){
     if(!busy) load(true).catch(function(){});
   }, 3e3);
 }
-// agy 자동 갱신은 서버가 뒤에서 돌린다 - 끝날 때까지만 상태를 짧게 다시 읽는다(최대 40초).
-var agyPoll = null;
+// agy 조회는 서버가 뒤에서 돌린다 - 끝날 때까지만 상태를 짧게 다시 읽는다(최대 40초).
+var agyPoll = null, agyManual = false;
+function agyView(){ return S ? S.providers.filter(function(p){ return provKind(p)==='agy'; })[0] : null; }
+function agyRefresh(btn){
+  // 몇 초가 걸리므로 act() 의 전역 busy 를 잡지 않는다 - 다른 버튼은 그대로 쓸 수 있다.
+  btn.disabled = true; agyManual = true;
+  return api('/api/providers/refresh', {provider: 'agy', force: true})
+    .then(function(){ return load(true); }).then(startAgyPoll)
+    .catch(function(e){ agyManual = false; btn.disabled = false; toast('사용량 갱신 실패: '+e.message, true); });
+}
+function agyPollEnd(){
+  clearInterval(agyPoll); agyPoll = null;
+  var p = agyView(), err = p && p.usage_error;
+  if(agyManual) toast(err ? '사용량 갱신 실패: '+err.message : '사용량 갱신 완료', !!err);
+  agyManual = false;
+}
 function startAgyPoll(){
   var ticks = 0;
   clearInterval(agyPoll);
   agyPoll = setInterval(function(){
-    var on = S && S.providers.some(function(p){ return p.refreshing; });
-    if(!on || ++ticks>20){ clearInterval(agyPoll); agyPoll = null; return; }
+    var p = agyView();
+    if(!(p && p.refreshing) || ++ticks>20) return agyPollEnd();
     if(!busy) load(true).catch(function(){});
   }, 2e3);
 }
 function provAutoRefresh(){
   if(!S || S.server.fake) return;
-  var stale = S.providers.some(function(p){
-    return (p.connected || provKind(p)==='agy') && (!p.usage_at || Date.now()-ms(p.usage_at) > PROV_STALE_MS);
-  });
-  if(!stale) return;
-  api('/api/providers/refresh', {force:false}).catch(function(){})   // 한 칸이 실패해도 agy 는 돌고 있다
+  function old(p){ return !p.usage_at || Date.now()-ms(p.usage_at) > PROV_STALE_MS; }
+  var others = S.providers.some(function(p){ return p.connected && provKind(p)!=='agy' && old(p); });
+  var agy = agyView();
+  // agy 만 낡았으면(미설치·로그인 안 됨이면 늘 그렇다) GPT·Grok 은 다시 부르지 않는다.
+  if(!others && !(agy && old(agy))) return;
+  api('/api/providers/refresh', others ? {force:false} : {provider:'agy', force:false}).catch(function(){})   // 한 칸이 실패해도 agy 는 돌고 있다
     .then(function(){ return load(true); }).then(startAgyPoll).catch(function(){});
 }
 
@@ -1273,12 +1288,8 @@ document.addEventListener('click', function(e){
   }
   if(a==='prov-refresh'){
     var pid2 = b.getAttribute('data-p');
-    return act(b, '사용량 갱신', function(){
-      return api('/api/providers/refresh', {provider: pid2, force: true}).catch(function(e){
-        function fail(){ throw e; }
-        return load(true).then(fail, fail);      // 실패 표시와 마지막 정상 값을 카드에 바로 보인다
-      });
-    });
+    if(pid2==='agy') return agyRefresh(b);
+    return act(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); });
   }
   if(a==='prov-cancel'){
     // 진행 중 로그인만 끝낸다(미연결 칸이라 지울 토큰이 없다). 같은 콜백 포트를 쓰는 다른 칸이 풀린다.
