@@ -505,12 +505,13 @@ function hiddenStrip(list, open){
     + '</ul><p class="hint write-hint">편집 모드에서 다시 보이게 할 수 있습니다 (⋯ → 편집 모드).</p></details>';
 }
 
-// ── 프로바이더(GPT·Grok) - OAuth 온보딩 카드 + 사용률 미터 ───────────
+// ── 프로바이더(GPT·Grok·agy) - OAuth 온보딩 카드 + 사용률 미터 ───────────
 // 사용량 조회는 메타데이터 GET 이라 소비 0. 로고는 인라인 SVG(외부 리소스 없음).
 var PROV_LOGOS = {
   claude: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.583.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
   openai: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.8956zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997z"/></svg>',
-  xai: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m3.005 8.858 8.783 12.544h3.904L6.908 8.858zM6.905 15.825 3 21.402h3.907l1.951-2.788zM16.585 2l-6.75 9.64 1.953 2.79L20.492 2zM17.292 7.965v13.437h3.2V3.395z"/></svg>'
+  xai: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m3.005 8.858 8.783 12.544h3.904L6.908 8.858zM6.905 15.825 3 21.402h3.907l1.951-2.788zM16.585 2l-6.75 9.64 1.953 2.79L20.492 2zM17.292 7.965v13.437h3.2V3.395z"/></svg>',
+  agy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 20C7.5 18 8.5 4 12 4s4.5 14 8.5 16"/></svg>'
 };
 var PROV_STALE_MS = 15*M;      // usage_at 이 이보다 오래되면 자동 재조회
 function provWin(w){
@@ -540,7 +541,36 @@ function provJoinCard(p){
     + '<span class="pnote">브라우저 OAuth 로그인 · 토큰은 이 기기(mode 600)에만 저장 · 비공식 조회라 정책 변경 시 끊길 수 있음</span>'
     + '</div></article>';
 }
+// agy 칸 - 로컬 CLI 가 준 두 묶음(5h·7d)을 보인다. OAuth 연결·해제가 없다.
+function agyMetric(p, g, key, withDate){
+  var w = (g.windows||{})[key], v = provWin(w);
+  return v ? metric(key, v, withDate, 'p:'+p.id+':'+g.id+':'+key) : naMetric(key, w ? '확인 불가' : '미지원', false);
+}
+function agyCard(p){
+  var err = p.usage_error || null, groups = (p.usage && p.usage.groups) || [];
+  var label = err ? ({agy_missing:'미설치', agy_login:'로그인 필요', agy_timeout:'시간 초과', agy_format:'형식 오류'}[err.code] || '조회 실패') : '';
+  var badges = p.refreshing ? '<span class="badge"><span class="spin" aria-hidden="true"></span>조회 중</span>' : '';
+  if(err) badges += '<span class="badge '+(err.code==='agy_missing' ? '' : err.code==='agy_login' ? 'warn' : 'bad')+'">'+label+'</span>';
+  var note = '';
+  if(err){
+    note = esc(err.message||'')
+      + (err.code==='agy_login' ? '<br>맥 화면의 터미널에서 <code>agy login</code> 을 실행하세요. SSH 접속에서 한 로그인은 서버에 안 보일 수 있습니다.' : '')
+      + (groups.length ? '<br>아래는 마지막 정상 값입니다 ('+clock(ms(p.usage_at), true)+').' : '');
+    note = '<div class="ac-note'+(err.code==='agy_missing' || err.code==='agy_login' ? '' : ' bad')+'">'+note+'</div>';
+  }
+  var body = groups.map(function(g){
+    return '<h3 class="mg">'+esc(g.name)+'</h3>' + agyMetric(p, g, '5h', false) + agyMetric(p, g, '7d', true);
+  }).join('');
+  if(!groups.length) body = naMetric('5h', label || '미확인', !!err) + naMetric('7d', label || '미확인', !!err);
+  return '<article class="acct prov t c2"><div class="ac-head">'+provLogo('agy')
+    + '<span class="lbl">'+esc(p.name)+'</span><span class="ac-badges">'+badges+'</span></div>'
+    + note + '<div class="ac-metrics'+(err && groups.length ? ' old' : '')+'">'+body+'</div>'
+    + '<div class="ac-meta"><span class="mi">'+(err ? '마지막 정상' : '확인')+' <b>'+(p.usage_at?ago(ms(p.usage_at)):'미확인')+'</b></span>'
+    + (err && err.at ? '<span class="mi">실패 <b>'+ago(ms(err.at))+'</b></span>' : '') + '</div>'
+    + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬 agy usage 실행 - 몇 초 걸리고 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div></article>';
+}
 function provCard(p){
+  if(provKind(p)==='agy') return agyCard(p);
   if(!p.connected) return provJoinCard(p);
   var u = p.usage || null, w = (u && u.windows) || {};
   var badges = '';
@@ -576,7 +606,7 @@ function renderProviders(){
   if(!host) return;
   var P = S.providers || [];
   host.innerHTML = P.length ? P.map(provCard).join('')
-    : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok 카드가 표시됩니다.</span></div>';
+    : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>';
 }
 var provPoll = null;
 function startProvPoll(){
@@ -591,13 +621,45 @@ function startProvPoll(){
     if(!busy) load(true).catch(function(){});
   }, 3e3);
 }
+// agy 조회는 서버가 뒤에서 돌린다 - 끝날 때까지만 상태를 짧게 다시 읽는다(최대 40초).
+var agyPoll = null, agyManual = null;      // 수동 갱신 중이면 누를 때의 agyStamp()
+function agyView(){ return S ? S.providers.filter(function(p){ return provKind(p)==='agy'; })[0] : null; }
+// 마지막 성공·실패 시각. 값이 바뀌어야 이번 조회의 결과가 온 것이다.
+function agyStamp(){ var p = agyView() || {}; return (p.usage_at||0)+'/'+((p.usage_error && p.usage_error.at)||0); }
+function agyRefresh(btn){
+  // 몇 초가 걸리므로 act() 의 전역 busy 를 잡지 않는다 - 다른 버튼은 그대로 쓸 수 있다.
+  btn.disabled = true; agyManual = agyStamp();
+  return api('/api/providers/refresh', {provider: 'agy', force: true})
+    .then(function(){ return load(true); }).then(startAgyPoll)
+    .catch(function(e){ agyManual = null; btn.disabled = false; toast('사용량 갱신 실패: '+e.message, true); });
+}
+function agyPollEnd(){
+  clearInterval(agyPoll); agyPoll = null;
+  var p = agyView(), err = p && p.usage_error;
+  if(agyManual!==null){
+    if(agyManual===agyStamp()) toast('사용량 갱신 결과를 확인하지 못했습니다', true);
+    else toast(err ? '사용량 갱신 실패: '+err.message : '사용량 갱신 완료', !!err);
+  }
+  agyManual = null;
+}
+function startAgyPoll(){
+  var ticks = 0;
+  clearInterval(agyPoll);
+  agyPoll = setInterval(function(){
+    var p = agyView();
+    if(!(p && p.refreshing) || ++ticks>20) return agyPollEnd();
+    if(!busy) load(true).catch(function(){});
+  }, 2e3);
+}
 function provAutoRefresh(){
   if(!S || S.server.fake) return;
-  var stale = S.providers.some(function(p){
-    return p.connected && (!p.usage_at || Date.now()-ms(p.usage_at) > PROV_STALE_MS);
-  });
-  if(!stale) return;
-  api('/api/providers/refresh', {force:false}).then(function(){ return load(true); }).catch(function(){});
+  function old(p){ return !p.usage_at || Date.now()-ms(p.usage_at) > PROV_STALE_MS; }
+  var others = S.providers.some(function(p){ return p.connected && provKind(p)!=='agy' && old(p); });
+  var agy = agyView();
+  // agy 만 낡았으면(미설치·로그인 안 됨이면 늘 그렇다) GPT·Grok 은 다시 부르지 않는다.
+  if(!others && !(agy && old(agy))) return;
+  api('/api/providers/refresh', others ? {force:false} : {provider:'agy', force:false}).catch(function(){})   // 한 칸이 실패해도 agy 는 돌고 있다
+    .then(function(){ return load(true); }).then(startAgyPoll).catch(function(){});
 }
 
 function renderTimeline(){
@@ -1231,6 +1293,7 @@ document.addEventListener('click', function(e){
   }
   if(a==='prov-refresh'){
     var pid2 = b.getAttribute('data-p');
+    if(pid2==='agy') return agyRefresh(b);
     return act(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); });
   }
   if(a==='prov-cancel'){

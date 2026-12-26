@@ -33,6 +33,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -2743,7 +2744,7 @@ class App:
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
                  tokens_enabled: bool = True, services_dir: str | Path | None = None,
                  proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
-                 device_names: DeviceNames | None = None):
+                 device_names: DeviceNames | None = None, agy=None):
         self.cct = cct
         self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
@@ -2758,6 +2759,10 @@ class App:
         self._split: tuple[float, dict] | None = None
         self.state = state
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
+        self.agy = agy                        # AgyUsage | None (로컬 agy CLI 로 읽는 사용량)
+        self._agy_logged: str | None = None   # 마지막으로 로그에 남긴 agy 오류 코드
+        if agy is not None:
+            agy.on_done = self._agy_done
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
@@ -2793,6 +2798,8 @@ class App:
         self._pool.shutdown(wait=False, cancel_futures=True)
         if self.providers is not None:
             self.providers.close()
+        if self.agy is not None:
+            self.agy.close()
         self.db.close()
 
     def _compute_next(self, base: int) -> int | None:
@@ -2996,7 +3003,8 @@ class App:
             "refreshing": self.refreshing,
             "settings": self.state.settings_view(),
             "alerts": self.state.alerts_view(labels=[e["label"] for e in entries]),
-            "providers": self.providers.view() if self.providers is not None else [],
+            "providers": (self.providers.view() if self.providers is not None else [])
+                         + ([self.agy.view()] if self.agy is not None else []),
             "log": self.state.log_view(),
         }
 
@@ -3863,7 +3871,7 @@ class App:
         return 200, {"ok": True, "started": started,
                      "scanning": self.scanner.scanning}
 
-    # -- 프로바이더(GPT·Grok) - 토큰 값은 어떤 응답·로그에도 싣지 않는다
+    # -- 프로바이더(GPT·Grok·agy) - 토큰 값은 어떤 응답·로그에도 싣지 않는다
     def _provider_err(self, exc) -> tuple[int, dict]:
         http = {"unknown_provider": 400, "not_connected": 400,
                 "no_refresh": 401, "port_busy": 409,
@@ -3924,11 +3932,27 @@ class App:
         self.state.log_add("provider logout %s" % pid, 0, 0)
         return self._ok()
 
+    def _agy_done(self, error, ms: int) -> None:
+        code = error.code if error else None
+        # 미설치·로그인 안 됨은 자동 조회마다 되풀이된다. 처음 한 번만 남겨 다른 기록이 밀리지 않게 한다.
+        if code in ("agy_missing", "agy_login") and code == self._agy_logged:
+            return
+        self._agy_logged = code
+        self.state.log_add("provider usage %s" % pv.AGY_ID, 1 if error else 0, ms)
+
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
-        """연결된 프로바이더의 사용량 재조회. 메타데이터 GET 만이라 사용량을 소비하지 않는다."""
+        """연결된 프로바이더의 사용량 재조회. 메타데이터 조회만이라 사용량을 소비하지 않는다.
+
+        agy 는 몇 초가 걸리므로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
+        다시 읽고, 결과와 오류는 그 칸의 usage·usage_error 로 받는다.
+        """
+        pid = body.get("provider")
+        if self.agy is not None and pid in (None, pv.AGY_ID):
+            self.agy.refresh(force=body.get("force") is True)   # 빈 요청으로 60초 간격을 건너뛰지 못한다
+            if pid is not None:
+                return self._ok()
         if self.providers is None:
             return self._err(503, "providers_off", "프로바이더 추적이 꺼져 있습니다")
-        pid = body.get("provider")
         if pid is not None and (not isinstance(pid, str) or pid not in pv.PROVIDER_IDS):
             return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
         t0 = time.monotonic()
@@ -4444,7 +4468,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--providers-file", default=pv.DEFAULT_STORE,
                    help="GPT·Grok 자격증명·사용량 캐시 (기본 %s)" % pv.DEFAULT_STORE)
     p.add_argument("--no-providers", action="store_true",
-                   help="GPT·Grok 프로바이더 추적 비활성화")
+                   help="프로바이더 추적 비활성화 (GPT·Grok·agy)")
+    p.add_argument("--agy", default=None,
+                   help="agy 실행 파일 경로 (기본: PATH, 그다음 ~/.local/bin/agy 등에서 찾음)")
     p.add_argument("--fake", action="store_true",
                    help="cct 호출을 픽스처로 대체 (실프로브 0회)")
     p.add_argument("--fixtures", default=str(here / "tests" / "fixtures"),
@@ -4494,13 +4520,19 @@ def main(argv: list[str] | None = None) -> int:
         seed_fake_sessions(db, cct, fake_sessions, fake_ledger)   # type: ignore[arg-type]
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
-        providers = None if args.no_providers else pv.FakeProviderManager(fixtures)
+        providers = agy = None
+        if not args.no_providers:
+            providers, agy = pv.FakeProviderManager(fixtures), pv.FakeAgyUsage(fixtures)
     else:
         scanner = None if args.no_tokens else TokenScanner(db, args.projects_dir,
                                                            services_dir=args.services_dir)
         notifier = notify_macos
-        providers = None if args.no_providers else \
-            pv.ProviderManager(pv.ProviderStore(args.providers_file))
+        providers = agy = None
+        if not args.no_providers:
+            # 같은 파일을 쓰므로 저장소 객체도 하나를 나눠 쓴다(따로 열면 서로의 쓰기를 덮는다).
+            store = pv.ProviderStore(args.providers_file)
+            providers = pv.ProviderManager(store)
+            agy = pv.AgyUsage(store, exe=os.path.abspath(os.path.expanduser(args.agy)) if args.agy else None)
     app = App(
         cct=cct,
         state=state,
@@ -4512,6 +4544,7 @@ def main(argv: list[str] | None = None) -> int:
         scanner=scanner,
         notifier=notifier,
         providers=providers,
+        agy=agy,
         sessions_file=fake_sessions if args.fake else args.sessions_file,
         token_log=fake_ledger if args.fake else args.token_log,
         tokens_enabled=args.fake or not args.no_tokens,
@@ -4529,6 +4562,8 @@ def main(argv: list[str] | None = None) -> int:
     app.start_scheduler()
     print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동갱신=%s분"
           % (args.bind, app.port, args.fake, state.path, state.auto_min()), file=sys.stderr)
+    # launchd 가 내릴 때(SIGTERM)도 아래 정리를 거친다 - 조회 중인 agy 를 남기지 않는다.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -10,6 +10,9 @@ import datetime
 import importlib.util
 import json
 import os
+import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -1088,6 +1091,119 @@ def test_providers_code_route(client, app):
     assert code == 200
     provs = {x["id"]: x for x in body["state"]["providers"]}
     assert provs["xai"]["connected"] is True
+
+
+def fake_agy(tmp_path, body):
+    exe = tmp_path / "agy"
+    exe.write_text("#!/bin/sh\n" + body)
+    exe.chmod(0o755)
+    return srv.pv.AgyUsage(srv.pv.ProviderStore(tmp_path / "prov.json"), exe=str(exe))
+
+
+AGY_OK = json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [
+    {"name": "Gemini Models", "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9}]}]}}})
+
+
+def wait_agy(app):
+    for _ in range(200):
+        if not app.agy.view()["refreshing"]:
+            return app.agy.view()
+        time.sleep(0.05)
+    pytest.fail("agy 조회가 끝나지 않았다")
+
+
+def test_agy_route_does_not_block_state_or_other_cards(client, app, tmp_path):
+    app.providers = srv.pv.FakeProviderManager(FIXTURES)
+    app.agy = fake_agy(tmp_path, "while [ ! -e '%s/go' ]; do sleep 0.05; done\necho '%s'\n" % (tmp_path, AGY_OK))
+    app.agy.on_done = app._agy_done
+    code, body = client.post("/api/providers/refresh", {"force": False})     # 자동 갱신은 시작만 시킨다
+    assert code == 200
+    provs = {x["id"]: x for x in body["state"]["providers"]}
+    assert provs["agy"]["refreshing"] is True and provs["openai"]["connected"] is True
+    code, body = client.get("/api/state")                                    # 조회 중에도 화면은 열린다
+    assert code == 200 and body["providers"][-1]["refreshing"] is True
+    code, body = client.post("/api/providers/refresh", {"provider": "agy", "force": True})
+    assert code == 200 and body["state"]["providers"][-1]["refreshing"] is True   # 수동 갱신도 기다리지 않는다
+    (tmp_path / "go").touch()
+    wait_agy(app)
+    code, body = client.get("/api/state")
+    card = body["providers"][-1]
+    assert card["usage"]["groups"][0]["windows"]["5h"]["used_pct"] == 10
+    assert "provider usage agy" in [x["cmd"] for x in app.state.log_view()]
+
+
+def test_agy_failure_on_card_and_no_login_route(client, app, tmp_path):
+    app.providers = srv.pv.FakeProviderManager(FIXTURES)
+    app.agy = fake_agy(tmp_path, "exit 1\n")
+    code, body = client.post("/api/providers/refresh", {"provider": "agy"})
+    assert code == 200
+    err = wait_agy(app)["usage_error"]
+    assert err["code"] == "agy_login" and "agy login" in err["message"]
+    for path in ("/api/providers/login", "/api/providers/logout"):           # 로그인·해제는 범위 밖
+        code, body = client.post(path, {"provider": "agy"})
+        assert code == 400
+    app.agy = None
+    code, body = client.post("/api/providers/refresh", {"provider": "agy"})
+    assert code == 400
+
+
+def test_agy_repeated_login_error_logged_once_and_empty_post_keeps_cooldown(client, app, tmp_path):
+    app.agy = fake_agy(tmp_path, 'echo "$1" >> "%s/calls"\nexit 1\n' % tmp_path)
+    app.agy.on_done = app._agy_done
+    for body in ({"provider": "agy", "force": True}, {"provider": "agy", "force": True}, {"provider": "agy"}, {}):
+        client.post("/api/providers/refresh", body)
+        wait_agy(app)
+    assert (tmp_path / "calls").read_text().split().count("usage") == 2     # force 를 안 준 요청은 60초 간격을 지킨다
+    assert [x["cmd"] for x in app.state.log_view()].count("provider usage agy") == 1
+
+
+def test_sigterm_does_not_orphan_running_agy(tmp_path):
+    exe = tmp_path / "agy"
+    exe.write_text('#!/bin/sh\necho $$ > "%s/pid"\nexec sleep 30\n' % tmp_path)
+    exe.chmod(0o755)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    # 실지갑·실기록을 읽지 않게 HOME 을 비우고 토큰 스캔을 끈다. --agy 는 상대 경로로 준다.
+    proc = subprocess.Popen(
+        [sys.executable, str(SERVER_PY), "--port", str(port), "--no-tokens", "--agy", "./agy"],
+        cwd=tmp_path, env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        req = urllib.request.Request("http://127.0.0.1:%d/api/providers/refresh" % port,
+                                     data=b'{"provider": "agy"}', headers={"Content-Type": "application/json"})
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(req, timeout=5).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        pid_file = tmp_path / "pid"
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        proc.terminate()
+        assert proc.wait(10) == 0
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        pytest.fail("서버가 내려간 뒤에도 agy 가 남았다")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_agy_fake_card(client, app):
+    app.agy = srv.pv.FakeAgyUsage(FIXTURES)
+    code, body = client.get("/api/state")
+    card = body["providers"][-1]
+    assert card["id"] == "agy" and len(card["usage"]["groups"]) == 2
+    assert card["usage"]["groups"][0]["windows"]["5h"]["reset_at"] > time.time()
 
 
 # ---------------------------------------------------------------- 계정별 상세 (0.4.0)

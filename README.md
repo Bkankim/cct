@@ -171,7 +171,7 @@ cct proxy state                    # 전역 계정·버전·기기별 적용 상
 
 ## 대시보드 (선택)
 
-`dashboard/`에 지갑 상태를 한 화면에서 보는 로컬 웹 대시보드가 있다. 계정별 5h/7d/7f 사용률과 리셋 시각, 갈아탈 계정 추천, `cct doctor` 진단, 로컬 토큰·비용 집계, GPT·Grok 구독 사용량을 보여준다. 빌드 도구·외부 리소스 없이 바닐라 HTML/CSS/JS와 표준 라이브러리 파이썬 서버로만 돈다.
+`dashboard/`에 지갑 상태를 한 화면에서 보는 로컬 웹 대시보드가 있다. 계정별 5h/7d/7f 사용률과 리셋 시각, 갈아탈 계정 추천, `cct doctor` 진단, 로컬 토큰·비용 집계, GPT·Grok·Antigravity 구독 사용량을 보여준다. 빌드 도구·외부 리소스 없이 바닐라 HTML/CSS/JS와 표준 라이브러리 파이썬 서버로만 돈다.
 
 ```sh
 uv run --script dashboard/server.py --port 8790          # 실지갑
@@ -197,7 +197,7 @@ uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(실�
 
 같은 세션ID가 `cct-sessions.jsonl`에도 있으면 그쪽(사람 기록)이 이긴다. 서비스 기록은 "기록 시작 시점"을 앞당기지 않는다. 어느 단계든 심링크는 따라가지 않는다. 한계: 계정 상세는 조회 범위 하루 전 이후에 시작한 서비스 세션만 본다(서비스 세션은 호출 하나라 짧다는 전제). `cct rename` 뒤 옛 라벨로 적힌 줄은 따라가지 않는다(`cct-sessions.jsonl`도 같다).
 
-기본은 `127.0.0.1` 바인드와 읽기 우선이고, 토큰 값은 화면·응답·로그 어디에도 나오지 않는다. 사용률 조회는 실제 API 호출이라 사용량을 조금 소비한다. 화면 구성, 프로브 비용, 상시 실행, GPT·Grok 연동과 고지는 [dashboard/README.md](dashboard/README.md)에 있다.
+기본은 `127.0.0.1` 바인드와 읽기 우선이고, 토큰 값은 화면·응답·로그 어디에도 나오지 않는다. 사용률 조회는 실제 API 호출이라 사용량을 조금 소비한다. 화면 구성, 프로브 비용, 상시 실행, GPT·Grok·Antigravity 연동과 고지는 [dashboard/README.md](dashboard/README.md)에 있다.
 
 <details>
 <summary>400px 모바일 · 편집 모드 화면</summary>
