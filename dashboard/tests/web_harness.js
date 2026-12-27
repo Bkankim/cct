@@ -90,6 +90,20 @@ if(process.argv[4] === 'split'){
   process.stdout.write(JSON.stringify(state.map(c => T.splitBar(c[0], c[1], c[2], '', c[3]))));
   process.exit(0);
 }
+// 비용 숫자: state = {cases: [[tok, tok30], ...], now}
+if(process.argv[4] === 'cost'){
+  process.stdout.write(JSON.stringify(state.cases.map(c => T.costNums(c[0], c[1], state.now))));
+  process.exit(0);
+}
+// 놓을 자리: 카드 셋(활성, b, c)을 가로로 놓고 c 를 끌어 활성 카드 앞쪽(왼쪽 끝)에 둔다
+if(process.argv[4] === 'drop'){
+  const mk = (id, left, active) => ({ id, classList: { contains: k => active && k === 'is-active' },
+    getBoundingClientRect: () => ({ left, right: left+100, top: left, bottom: left+100, width: 100, height: 100 }) });
+  const items = [mk('a', 0, state.active), mk('b', 110, false), mk('c', 220, false)];
+  const spot = T.cardDropSpot(items, items[2], 1, 1);
+  process.stdout.write(JSON.stringify(spot.ref && spot.ref.id));
+  process.exit(0);
+}
 // 진단 한 줄: state = [[{lv, msg}, ...], ...]
 if(process.argv[4] === 'diag'){
   process.stdout.write(JSON.stringify(state.map(d => T.diagLine(d))));

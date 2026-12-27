@@ -212,6 +212,33 @@ def test_diag_line_only_when_there_is_a_problem(tmp_path):
     assert "결과를 받지 못했습니다" in empty              # 결과 없음은 정상이 아니다
 
 
+def test_blocked_badge_survives_invalid_check(tmp_path):
+    a = account("x", {"7d": {"utilization": 1.0, "reset": int(time.time()) + 9999, "status": "rejected"}})
+    a["check"] = {"result": "invalid", "at": a["usage_at"] + 5}
+    html = render_cards(tmp_path, [a])["x"]
+    assert "7d 차단" in html and "토큰 무효" in html
+
+
+def test_cost_numbers_do_not_follow_chart_period(tmp_path):
+    now = int(time.time())
+    def day(back, cost):
+        return {"date": time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)), "cost": cost, "entries": 1}
+    d30 = {"days": [day(0, 1), day(1, 2), day(8, 4), day(29, 8)]}
+    d60 = {"days": d30["days"] + [day(45, 100)]}
+    old = {"days": [day(20, 5)]}
+    cases = [[d30, None], [{"days": [day(0, 1), day(1, 2)]}, d30], [d60, None], [{"days": []}, old], [{"days": []}, None]]
+    got = run_mode(tmp_path, {"cases": cases, "now": now * 1000}, "cost")
+    nums = [g and [g[k]["cost"] for k in ("today", "yest", "w7", "prev7", "w30")] for g in got]
+    assert nums[0] == nums[1] == nums[2] == [1, 2, 3, 4, 15]
+    assert nums[3] == [0, 0, 0, 0, 5]                     # 7일 응답이 비어도 30일 숫자는 남는다
+    assert nums[4] is None
+
+
+def test_cards_cannot_drop_before_active(tmp_path):
+    assert run_mode(tmp_path, {"active": True}, "drop") == "b"
+    assert run_mode(tmp_path, {"active": False}, "drop") == "a"
+
+
 def test_provider_disconnect_lives_in_menu(tmp_path):
     p = {"id": "openai", "kind": "openai", "name": "GPT", "vendor": "x", "connected": True, "usage": None}
     html = render_providers(tmp_path, [p])["openai"]

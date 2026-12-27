@@ -313,11 +313,12 @@ function accountCard(a, dups, noActive){
   var rej = [['5h',a.w5],['7d',a.w7],['7f',a.wf]].filter(function(p){ return p[1] && p[1].s==='rejected'; })
                                                  .map(function(p){ return p[0]; });
   if(!a.token) badges += '<span class="badge">미등록</span>';
-  else if(fail) badges += '<span class="badge bad">'+fail+'</span>';
+  else if(a.state==='no_response' || a.state==='parse_error') badges += '<span class="badge bad">'+fail+'</span>';
   else if(!a.probeAt || !hasWin(a)) badges += '<span class="badge">미확인</span>';
   else if(rej.length) badges += '<span class="badge bad">'+rej.join('/')+' 차단</span>';
   else if(top>=CRIT_AT/100) badges += '<span class="badge bad">'+pct(top)+' 소진</span>';
   else if(top>=WARN_AT/100) badges += '<span class="badge warn">'+pct(top)+' 사용</span>';
+  if(fail==='토큰 무효') badges += '<span class="badge bad">토큰 무효</span>';   // 차단·소진 배지를 가리지 않게 따로 붙인다
   var k = fpKey(a);
   if(k && dups[k].length>1){
     var others = dups[k].filter(function(l){ return l!==a.label; });
@@ -499,9 +500,12 @@ function provCard(p){
     + '<span class="ac-badges">'+badges+'</span>'+menu+'</div>'
     + '<div class="ac-metrics">'+body+'</div>'+meta+act+'</article>';
 }
+var PROV_SKIPPED = false;
 function renderProviders(){
   var host = el('providers');
-  if(!host || host.querySelector('details[open]')) return;   // 더보기 메뉴를 연 동안엔 다시 그리지 않는다
+  if(!host) return;
+  PROV_SKIPPED = !!host.querySelector('details[open]');   // 더보기 메뉴를 연 동안엔 미루고, 닫으면 그린다
+  if(PROV_SKIPPED) return;
   var P = S.providers || [];
   host.innerHTML = P.length ? P.map(provCard).join('')
     : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>';
@@ -746,6 +750,14 @@ function renderTokMeta(){
     sc.textContent = TOK.scanned_at ? '스캔 '+ago(ms(TOK.scanned_at)) : '';
   }
 }
+// 숫자 셋은 차트 기간과 상관없이 오늘·7일·30일이다. 30일 기록이 하나도 없으면 null.
+function costNums(tok, tok30, nowT){
+  var days = ((tok30 || tok).days || []), by = {};
+  if(!days.length) return null;
+  days.forEach(function(d){ by[d.date] = d; });
+  return {today: sumDays(by, nowT, 0, 1), yest: sumDays(by, nowT, 1, 1), w7: sumDays(by, nowT, 0, 7),
+          prev7: sumDays(by, nowT, 7, 7), w30: sumDays(by, nowT, 0, 30)};
+}
 function renderTok(){
   var host = el('tok-body'), hostM = el('tok-models');
   renderTokMeta();
@@ -753,8 +765,9 @@ function renderTok(){
     host.innerHTML = hostM.innerHTML = '<p class="hint">불러오는 중…</p>';
     renderTokKpis(null, '불러오는 중'); return;
   }
-  var T = TOK.total || zeroDay(), days = TOK.days || [];
-  if(TOK.scanning && !T.entries){
+  var T = TOK.total || zeroDay(), days = TOK.days || [], nowT = Date.now();
+  var nums = costNums(TOK, TOK30, nowT);
+  if(TOK.scanning && !T.entries && !nums){
     var pr = TOK.progress || {};
     host.innerHTML = '<div class="tok-note"><span class="spin"></span> 첫 스캔 중 ('+(pr.done||0)+'/'+(pr.total||0)+') - JSONL 파일을 읽고 있습니다</div>';
     hostM.innerHTML = '<p class="hint">첫 스캔이 끝나면 표시됩니다</p>';
@@ -764,16 +777,11 @@ function renderTok(){
     host.innerHTML = '<p class="hint">'+(TOK.error ? '스캔 오류: '+esc(TOK.error)
       : '집계된 사용 기록이 없습니다. 재스캔으로 ~/.claude/projects 를 읽어 보세요.')+'</p>';
     hostM.innerHTML = '<p class="hint">집계 없음</p>';
-    renderTokKpis(null, TOK.error ? '스캔 오류' : '집계 기록 없음'); return;
+    renderTokKpis(nums, TOK.error ? '스캔 오류' : '집계 기록 없음'); motion(); return;
   }
   var byDate = {}; days.forEach(function(d){ byDate[d.date] = d; });
-  var nowT = Date.now(), dw = TOK.days_window || TOK_DAYS;
-  // 숫자 셋은 차트 기간과 상관없이 오늘·7일·30일이다
-  var by30 = {}; ((TOK30 || TOK).days || []).forEach(function(d){ by30[d.date] = d; });
-  renderTokKpis({
-    today: by30[dstr(nowT)] || zeroDay(), yest: by30[dstr(nowT-86400e3)] || zeroDay(),
-    w7: sumDays(by30, nowT, 0, 7), prev7: sumDays(by30, nowT, 7, 7), w30: sumDays(by30, nowT, 0, 30)
-  });
+  var dw = TOK.days_window || TOK_DAYS;
+  renderTokKpis(nums, '집계 기록 없음');
   var maxC = 0; days.forEach(function(d){ if(d.cost>maxC) maxC = d.cost; });
   var bars = '';
   for(var j=dw-1;j>=0;j--){
@@ -824,7 +832,8 @@ function loadTok(){
   }).catch(function(){});
 }
 
-function menuOpen(){ return !!document.querySelector('#cards details[open]'); }
+// 숨긴 계정 줄은 세지 않는다 - 펼친 상태는 renderCards 가 유지하고, 펼쳐 둔 동안에도 카드는 갱신돼야 한다
+function menuOpen(){ return !!document.querySelector('#cards details.menu[open]'); }
 function render(skipCards){
   if(!S) return;
   renderTop(); syncSettings();
@@ -1926,6 +1935,9 @@ el('cards').addEventListener('click', function(e){
 window.addEventListener('hashchange', detRoute);
 window.addEventListener('resize', function(){ if(DET && DET_LABEL) detChart(); });
 
+// toggle 은 버블링하지 않아 캡처로 받는다
+el('providers').addEventListener('toggle', function(){ if(PROV_SKIPPED && S) renderProviders(); }, true);
+
 // 폴백 설정 창
 el('btn-fallback').addEventListener('click', function(){
   el('dlg-fallback').showModal();
@@ -1994,7 +2006,8 @@ if(window.__cctTest){
   window.__cctTest.servicesHtml = servicesHtml;
   window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.provCard = provCard;
-  window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst; window.__cctTest.cardMenu = cardMenu;
+  window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst;
+  window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
 }
