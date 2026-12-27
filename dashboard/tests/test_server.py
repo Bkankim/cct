@@ -229,8 +229,8 @@ def test_api_state_schema(client, app):
     code, body = client.get("/api/state")
     assert code == 200
     assert sorted(body) == ["accounts", "alerts", "budget", "doctor", "live", "log",
-                            "providers", "refresh_started_at", "refreshed_at", "refreshing",
-                            "server", "settings", "status"]
+                            "providers", "refresh_failed", "refresh_started_at", "refreshed_at",
+                            "refreshing", "refreshing_labels", "server", "settings", "status"]
     assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
                                        "plan_usd", "show_titles"]
     assert body["settings"]["alert_warn"] == 65
@@ -1138,6 +1138,67 @@ def test_refresh_starts_in_background_and_dedupes(client, app):
     state = wait_state(client, lambda st: not st["refreshing"])
     assert state["refreshed_at"] >= state["refresh_started_at"]
     assert state["budget"]["usage_probes"] == 6     # 수집은 한 번만 돌았다
+
+
+def test_refresh_state_names_running_labels(client, app):
+    app.fake_cct.delay = 0.3
+    client.get("/api/state")
+    _, out = client.post("/api/refresh", {"label": "main"})
+    assert out["state"]["refreshing_labels"] == ["main"]
+    state = wait_state(client, lambda st: not st["refreshing"])
+    assert state["refreshing_labels"] == [] and state["refresh_failed"] == []
+
+
+def test_failed_refresh_does_not_look_fresh(client, app, monkeypatch):
+    # 응답 없음도 예외도 실패다. 전부 실패하면 refreshed_at 을 올리지 않는다.
+    app.fake_cct.usage_lines["main"].update(state="no_response", windows=None)
+    _, out = refresh_and_wait(client, {"label": "main"})
+    assert out["state"]["refreshed_at"] is None
+    assert out["state"]["refresh_failed"] == ["main"]
+
+    real = app.cct.usage
+
+    def usage(label):
+        if label == "alt2":
+            raise RuntimeError("boom")
+        return real(label)
+    monkeypatch.setattr(app.cct, "usage", usage)
+    _, out = refresh_and_wait(client, {"label": "alt2"})
+    assert out["state"]["refreshed_at"] is None
+    assert out["state"]["refresh_failed"] == ["alt2", "main"]
+
+    # 하나라도 성공하면 완료 시각을 적고, 다시 성공한 라벨은 실패 목록에서 빠진다
+    app.fake_cct.usage_lines["main"].update(state="ok")
+    app._last_probe.clear()
+    _, out = refresh_and_wait(client, {"all": True})
+    assert out["state"]["refreshed_at"] is not None
+    assert out["state"]["refresh_failed"] == ["alt2", "team"]   # team 은 픽스처가 응답 없음이다
+
+
+def test_refresh_thread_start_failure_releases_lock(client, app, monkeypatch):
+    def no_thread(*a, **kw):
+        raise RuntimeError("can't start new thread")
+    with monkeypatch.context() as m:
+        m.setattr(srv.threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError):
+            app._start_refresh(["main"])
+    assert app.refreshing is False
+    code, out = refresh_and_wait(client, {"label": "main"})
+    assert code == 200 and out["started"] is True
+
+
+def test_state_never_pairs_old_usage_with_idle(app):
+    # 계정 값을 읽는 사이 수집이 끝나도 "옛 값 + 끝남"이 함께 나가지 않는다
+    app.snapshot()
+    app.refreshing = True
+    real = app.state.account
+
+    def account(label):
+        rec = real(label)
+        app.refreshing = False
+        return rec
+    app.state.account = account
+    assert app.build_state()["refreshing"] is True
 
 
 def test_providers_refresh_starts_in_background_and_dedupes(client, app, tmp_path):

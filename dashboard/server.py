@@ -2773,8 +2773,10 @@ class App:
         self.fake = bool(getattr(cct, "fake", False))
         self.started_at = now_i()
         self.refreshing = False
+        self.refreshing_labels: list[str] = []      # 지금 수집 중인 라벨
+        self._probe_failed: set[str] = set()        # 마지막 프로브가 실패한 라벨
         self.refresh_started_at: int | None = None
-        self.refreshed_at: int | None = None   # 마지막 수집 완료 시각 - 화면이 낡음을 보인다
+        self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
         self._refresh_lock = threading.Lock()
         self._snap_lock = threading.RLock()
         self._snap: tuple | None = None
@@ -2970,6 +2972,8 @@ class App:
 
     # -- 상태 조립(PLAN 4.3)
     def build_state(self) -> dict:
+        # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다
+        refreshing, running = self.refreshing, list(self.refreshing_labels)
         status, doctor, entries = self.snapshot()
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
@@ -3002,7 +3006,9 @@ class App:
             "accounts": accounts,
             "live": live,
             "budget": self.state.budget_view(auto, self.next_auto_at),
-            "refreshing": self.refreshing,
+            "refreshing": refreshing,
+            "refreshing_labels": running,
+            "refresh_failed": sorted(e["label"] for e in entries if e["label"] in self._probe_failed),
             "refresh_started_at": self.refresh_started_at,
             "refreshed_at": self.refreshed_at,
             "settings": self.state.settings_view(),
@@ -3115,9 +3121,18 @@ class App:
         """동기 실행 - 자동 갱신 스케줄러처럼 이미 뒤에서 도는 호출자용."""
         if not self._refresh_lock.acquire(blocking=False):
             return self._err(409, "busy", "이미 갱신이 진행 중입니다")
-        self.refreshing = True
-        self.refresh_started_at = now_i()
+        self._mark_refresh(labels)
         return self._run_refresh_locked(labels)
+
+    def _mark_refresh(self, labels: list[str]) -> None:
+        self.refreshing_labels = list(labels)
+        self.refresh_started_at = now_i()
+        self.refreshing = True
+
+    def _unmark_refresh(self) -> None:
+        self.refreshing = False
+        self.refreshing_labels = []
+        self._refresh_lock.release()
 
     def _start_refresh(self, labels: list[str]) -> bool:
         """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 돌고 있으면 새로 시작하지 않는다.
@@ -3127,29 +3142,37 @@ class App:
         """
         if not self._refresh_lock.acquire(blocking=False):
             return False
-        self.refreshing = True
-        self.refresh_started_at = now_i()
-        threading.Thread(target=self._run_refresh_locked, args=(labels,),
-                         name="manual-refresh", daemon=True).start()
+        self._mark_refresh(labels)
+        try:
+            threading.Thread(target=self._run_refresh_locked, args=(labels,),
+                             name="manual-refresh", daemon=True).start()
+        except BaseException:
+            self._unmark_refresh()
+            raise
         return True
 
     def _run_refresh_locked(self, labels: list[str]) -> tuple[int, dict]:
         try:
             futures = {label: self._pool.submit(self._probe_one, label) for label in labels}
-            done = []
+            done, any_ok = [], False
             for label, fut in futures.items():
                 try:
-                    fut.result()
+                    if fut.result().get("state") == "ok":
+                        self._probe_failed.discard(label)
+                        any_ok = True
+                    else:
+                        self._probe_failed.add(label)
                     done.append(label)
                 except Exception as exc:
+                    self._probe_failed.add(label)
                     log.warning("프로브 실패 %s: %s", label, type(exc).__name__)
                     self.state.log_add("cct usage --json %s" % label, 125, 0)
+            if any_ok:                      # 전부 실패했으면 낡은 값이 새것처럼 보이지 않게 둔다
+                self.refreshed_at = now_i()
             self.state.save()
             return 200, {"refreshed": done}
         finally:
-            self.refreshed_at = now_i()
-            self.refreshing = False
-            self._refresh_lock.release()
+            self._unmark_refresh()
 
     # -- API
     def api_state(self) -> tuple[int, dict]:
@@ -3303,6 +3326,7 @@ class App:
             return self._cct_err(r)
         self.state.drop_account(label)
         self._last_probe.pop(label, None)
+        self._probe_failed.discard(label)
         self.state.save()
         return self._ok({"label": label, "message": r.message})
 
@@ -3322,6 +3346,9 @@ class App:
         self.state.rename_account(old, new)
         if old in self._last_probe:
             self._last_probe[new] = self._last_probe.pop(old)
+        if old in self._probe_failed:
+            self._probe_failed.discard(old)
+            self._probe_failed.add(new)
         self.state.save()
         return self._ok({"old": old, "new": new, "message": r.message})
 
@@ -3990,7 +4017,8 @@ class App:
                 pid, force=bool(body.get("force", True)), on_done=done)
         except pv.ProviderError as exc:
             return self._provider_err(exc)
-        return self._ok({"started": started, "refreshing": True})
+        return self._ok({"started": started,
+                         "refreshing": any(p["refreshing"] for p in self.providers.view())})
 
     def _tokens_payload(self, days: int) -> dict:
         rows = self.db.tokens_report(days)

@@ -348,3 +348,133 @@ def test_agy_card_failures(tmp_path):
         assert ("<code>agy login</code>" in old) is (code == "agy_login")
         new = render_providers(tmp_path, [agy_view(usage_error=err, usage=None, usage_at=None)])["agy"]
         assert label in new and "마지막 정상 값" not in new
+
+
+# ---------------------------------------------------------------- 갱신 버튼 - 뒤에서 도는 수집의 결과 알림
+
+HARNESS_REFRESH = HERE / "web_refresh.js"
+
+
+def run_steps(tmp_path: Path, steps: list[dict]) -> dict:
+    p = tmp_path / "steps.json"
+    p.write_text(json.dumps(steps), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS_REFRESH), str(APP_JS), str(p)],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def st(running=(), failed=(), gpt=None, grok=None) -> dict:
+    """서버 상태. running = 수집 중인 라벨, failed = 마지막 조회가 실패한 라벨."""
+    def prov(pid, name, over):
+        return {"id": pid, "kind": pid, "name": name, "vendor": "v", "connected": True, "usage": None,
+                "usage_at": int(time.time()), "usage_error": None, "refreshing": False, **(over or {})}
+    return {"server": {"fake": True}, "status": {}, "settings": {},
+            "accounts": [account("a", {}), account("b", {})],
+            "refreshing": bool(running), "refreshing_labels": list(running),
+            "refresh_failed": list(failed),
+            "providers": [prov("openai", "GPT", gpt), prov("xai", "Grok", grok)]}
+
+
+def texts(out: dict) -> list[str]:
+    return [t["text"] for t in out["toasts"]]
+
+
+START = {"ok": True, "started": True, "refreshing": True}
+MERGED = {"ok": True, "started": False, "refreshing": True}
+ERR = {"usage_error": {"code": "http_401", "message": "HTTP 401", "at": 1}}
+
+
+@pytest.mark.parametrize("click", [{"act": "usage", "l": "b"}, {"id": "btn-refresh"}])
+def test_refresh_not_started_is_not_reported_done(tmp_path, click):
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(running=["a"]), "reply": {**START, "targets": ["a"]}, "click": {"act": "usage", "l": "a"}},
+        {"reply": MERGED, "click": click},
+        {"tick": 1}, {"state": st(), "tick": 2}])
+    assert "이미 다른 갱신이 진행 중" in texts(out)[0]
+    assert texts(out)[1:] == ["a 갱신 완료"]          # 앞선 a 는 끝까지 추적하고, 두 번째는 완료라 하지 않는다
+
+
+def test_refresh_not_started_reenables_button(tmp_path):
+    # 상세의 "지금 조회"는 카드와 달리 다시 그려지지 않을 수 있다
+    out = run_steps(tmp_path, [{"state": st(running=["a"])},
+                               {"reply": MERGED, "click": {"act": "usage", "l": "b"}}])
+    assert out["disabled"] is False
+
+
+def test_refresh_reports_failed_accounts(tmp_path):
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(running=["a", "b"]), "reply": {**START, "targets": ["a", "b"]}, "click": {"id": "btn-refresh"}},
+        {"tick": 1}, {"state": st(failed=["b"]), "tick": 2},
+        {"state": st(running=["b"]), "reply": {**START, "targets": ["b"]}, "click": {"act": "usage", "l": "b"}},
+        {"tick": 1}, {"state": st(failed=["b"]), "tick": 2}])
+    assert out["toasts"] == [{"text": "전체 갱신 일부 실패: b", "bad": True}, {"text": "b 갱신 실패: 사용량 응답을 받지 못했습니다", "bad": True}]
+
+
+@pytest.mark.parametrize("pid,name,key", [("openai", "GPT", "gpt"), ("xai", "Grok", "grok")])
+def test_provider_refresh_failure_is_reported(tmp_path, pid, name, key):
+    click = {"act": "prov-refresh", "p": pid}
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(**{key: {"refreshing": True}}), "reply": START, "click": click},
+        {"tick": 1}, {"state": st(**{key: ERR}), "tick": 2},
+        # 앞선 실패가 남아 있어도 이번 조회가 성공하면 완료다
+        {"state": st(**{key: {**ERR, "refreshing": True}}), "reply": START, "click": click},
+        {"tick": 1}, {"state": st(), "tick": 2}])
+    assert out["toasts"] == [{"text": name + " 사용량 갱신 실패: HTTP 401", "bad": True},
+                             {"text": name + " 사용량 갱신 완료", "bad": False}]
+
+
+def test_provider_disconnected_while_refreshing(tmp_path):
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(gpt={"refreshing": True}), "reply": START, "click": {"act": "prov-refresh", "p": "openai"}},
+        {"state": st(gpt={"connected": False}), "tick": 2}])
+    assert not any("완료" in t for t in texts(out))
+
+
+def test_overlapping_refreshes_are_all_tracked(tmp_path):
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(running=["a"]), "reply": {**START, "targets": ["a"]}, "click": {"act": "usage", "l": "a"}},
+        {"state": st(running=["a"], gpt={"refreshing": True}), "reply": START,
+         "click": {"act": "prov-refresh", "p": "openai"}},
+        {"tick": 1}, {"state": st(running=["a"]), "tick": 2}, {"state": st(), "tick": 2}])
+    assert texts(out) == ["GPT 사용량 갱신 완료", "a 갱신 완료"]
+
+
+def test_refreshes_finishing_together_share_one_toast(tmp_path):
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(running=["a"]), "reply": {**START, "targets": ["a"]}, "click": {"act": "usage", "l": "a"}},
+        {"state": st(running=["a"], gpt={"refreshing": True}), "reply": START,
+         "click": {"act": "prov-refresh", "p": "openai"}},
+        {"tick": 1}, {"state": st(gpt=ERR), "tick": 2}])
+    assert len(out["toasts"]) == 1 and out["toasts"][0]["bad"] is True
+    assert "a 갱신 완료" in texts(out)[0] and "GPT 사용량 갱신 실패: HTTP 401" in texts(out)[0]
+
+
+def test_auto_provider_refresh_keeps_account_tracking(tmp_path):
+    def live(**kw):
+        return {**st(**kw), "server": {}}
+    old = {"usage_at": 1}
+    out = run_steps(tmp_path, [
+        {"state": live()},
+        {"state": live(running=["a"], gpt=old), "reply": {**START, "targets": ["a"]},
+         "click": {"act": "usage", "l": "a"}},
+        {"state": live(running=["a"], gpt={**old, "refreshing": True}), "auto": True},
+        {"tick": 1}, {"state": live(running=["a"]), "tick": 2}, {"state": live(), "tick": 2}])
+    assert "/api/providers/refresh" in out["posts"]
+    assert texts(out) == ["a 갱신 완료"]
+
+
+def test_header_time_ignores_failed_probe(tmp_path):
+    state = st(failed=["b"])
+    state["refreshed_at"] = None
+    for acc, state_name, age in zip(state["accounts"], ("ok", "no_response"), (7200, 0)):
+        acc["usage"]["state"] = state_name
+        acc["usage_at"] = int(time.time()) - age
+    out = run_steps(tmp_path, [{"state": state}])
+    assert out["last"].startswith("2시간 전")

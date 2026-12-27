@@ -129,7 +129,6 @@ function toView(st){
     },
     budget: st.budget || {},
     refreshing: !!st.refreshing,
-    refreshedAt: ms(st.refreshed_at),   // 마지막 수집 완료 시각 - 낡은 값을 새것처럼 보이지 않게
     settings: st.settings || {},
     alerts: st.alerts ? {active: st.alerts.active || [], events: st.alerts.events || []}
                       : {active: [], events: []},
@@ -271,8 +270,8 @@ function renderTop(){
   var sv = S.server||{}, b = S.budget||{};
   el('conn').innerHTML = '<i class="dot '+(sv.fake?'fake':'live')+'"></i><span>'+(sv.fake?'픽스처 모드':'실계정 연결')
     + '</span><span class="bind">'+esc(sv.bind||'-')+(sv.version?' v'+esc(sv.version):'')+'</span>';
-  var probed = S.accounts.filter(function(a){ return a.probeAt; }).map(function(a){ return a.probeAt; });
-  if(S.refreshedAt) probed.push(S.refreshedAt);
+  // 실패한 조회도 시각(probeAt)은 남는다 - 값을 실제로 받은 시각만 "마지막 갱신"으로 보인다
+  var probed = S.accounts.filter(function(a){ return a.ok && a.probeAt; }).map(function(a){ return a.probeAt; });
   var last = probed.length ? Math.max.apply(null, probed) : null;
   var n = S.accounts.filter(function(a){ return a.token; }).length;
   var perDay = b.auto_min ? Math.round(n * (24*60/b.auto_min)) : 0;
@@ -654,30 +653,77 @@ function startAgyPoll(){
     if(!busy) load(true).catch(function(){});
   }, 2e3);
 }
-var refreshPoll = null, refreshLabel = null, refreshCheck = null;
-function startRefreshPoll(label, check){
-  refreshLabel = label; refreshCheck = check;
-  var ticks = 0;
-  clearInterval(refreshPoll);
-  refreshPoll = setInterval(function(){
-    if(!busy) load(true).catch(function(){});
-    if(refreshCheck && refreshCheck() && ++ticks <= 60) return;   // 최대 2분
-    clearInterval(refreshPoll); refreshPoll = null;
-    loadHist();
-    if(refreshLabel) toast(ticks > 60 ? refreshLabel+' 결과를 확인하지 못했습니다'
-                                      : refreshLabel+' 완료', ticks > 60);
-    refreshLabel = null; refreshCheck = null;
-  }, 2e3);
+// 뒤에서 도는 갱신마다 추적을 하나씩 둔다 - 겹쳐 시작해도 앞선 갱신의 결과를 잃지 않는다.
+// check(상태 원본)는 아직 도는 중이면 null, 끝났으면 {msg, bad}(msg 가 없으면 조용히 끝낸다)를 돌려준다.
+var watches = [], watchTimer = null, watchLoading = false;
+function watchRefresh(label, check, btn){
+  watches.push({label: label, check: check, btn: btn, ticks: 0});
+  if(!watchTimer) watchTimer = setInterval(watchTick, 2e3);
+}
+function watchTick(){
+  watches.forEach(function(w){ w.ticks++; });
+  if(busy || watchLoading) return watchSettle(null);
+  watchLoading = true;
+  // 이 요청에 대한 응답으로만 판정한다 - 시작 전에 보낸 요청의 늦은 응답을 완료로 읽지 않는다.
+  load(true).then(function(st){ watchLoading = false; watchSettle(st); },
+                  function(){ watchLoading = false; watchSettle(null); });
+}
+function watchSettle(st){
+  var msgs = [], bad = false, ended = false;
+  watches = watches.filter(function(w){
+    var r = st && w.check(st);
+    if(!r && w.ticks < 60) return true;          // 최대 2분
+    if(!r) r = w.label ? {msg: w.label+' 결과를 확인하지 못했습니다', bad: true} : {};
+    if(w.btn) w.btn.disabled = false;
+    if(r.msg){ msgs.push(r.msg); bad = bad || !!r.bad; }
+    ended = true;
+    return false;
+  });
+  if(!watches.length){ clearInterval(watchTimer); watchTimer = null; }
+  if(!ended) return;
+  renderTop();                                   // 헤더 버튼은 서버 상태를 다시 따른다
+  loadHist();
+  if(msgs.length) toast(msgs.join(' · '), bad);  // 토스트는 한 칸이라 함께 끝난 결과는 한 번에 보인다
 }
 // 갱신 버튼은 수집 완료를 기다리지 않는다 - act() 의 전역 busy 를 잡지 않아 다른 버튼도 쓸 수 있다.
-function refreshAct(btn, label, fn, check){
-  if(btn) btn.disabled = true;
+function refreshAct(btn, label, fn, makeCheck){
+  btn.disabled = true;
   return fn().then(function(res){
-    if(res && res.state){ RAW = res.state; S = toView(res.state); render(); }
-    startRefreshPoll(label, check);
+    var started = res.started !== false;
+    if(!started) btn.disabled = false;
+    RAW = res.state; S = toView(res.state); render();
+    if(!started) toast('이미 다른 갱신이 진행 중입니다 - '+label+'은 시작하지 않았습니다', true);
+    var check = makeCheck(res);
+    // 시작하지 않은 요청은 화면만 따라가고 결과는 알리지 않는다.
+    watchRefresh(started ? label : null, started ? check : function(st){ return check(st) && {}; }, started ? btn : null);
   }).catch(function(e){
-    if(btn) btn.disabled = false;
+    btn.disabled = false;
     toast(label+' 실패: '+e.message, true);
+  });
+}
+function accountsRefresh(btn, label, body){
+  return refreshAct(btn, label, function(){ return api('/api/refresh', body); }, function(res){
+    var targets = res.targets || [];
+    return function(st){
+      var run = st.refreshing_labels || [];
+      if(res.started===false ? st.refreshing : targets.some(function(l){ return run.indexOf(l)>=0; })) return null;
+      var failed = (st.refresh_failed || []).filter(function(l){ return targets.indexOf(l)>=0; });
+      if(!failed.length) return {msg: label+' 완료'};
+      return {msg: label+(failed.length<targets.length ? ' 일부 실패: ' : ' 실패: ')+(body.label ? '사용량 응답을 받지 못했습니다' : failed.join(', ')), bad: true};
+    };
+  });
+}
+function providerRefresh(btn, pid){
+  function find(list){ return (list || []).filter(function(p){ return p.id===pid; })[0]; }
+  var label = ((find(S && S.providers) || {}).name || pid)+' 사용량 갱신';
+  return refreshAct(btn, label, function(){ return api('/api/providers/refresh', {provider: pid, force: true}); }, function(){
+    return function(st){
+      var p = find(st.providers);
+      if(p && p.refreshing) return null;
+      if(!p || !p.connected) return {msg: label+' 중단: 연결이 해제되었습니다', bad: true};
+      // 성공하면 usage_error 가 비므로, 남아 있으면 이번 조회의 실패다.
+      return p.usage_error ? {msg: label+' 실패: '+p.usage_error.message, bad: true} : {msg: label+' 완료'};
+    };
   });
 }
 function provAutoRefresh(){
@@ -689,8 +735,8 @@ function provAutoRefresh(){
   if(!others && !(agy && old(agy))) return;
   api('/api/providers/refresh', others ? {force:false} : {provider:'agy', force:false}).catch(function(){})   // 한 칸이 실패해도 agy 는 돌고 있다
     .then(function(){ return load(true); })
-    .then(function(){ startRefreshPoll(null, function(){
-      return S && S.providers.some(function(p){ return p.refreshing; }); }); })
+    .then(function(){ watchRefresh(null, function(st){
+      return (st.providers || []).some(function(p){ return p.refreshing; }) ? null : {}; }); })
     .catch(function(){});
 }
 
@@ -1326,9 +1372,7 @@ document.addEventListener('click', function(e){
   if(a==='prov-refresh'){
     var pid2 = b.getAttribute('data-p');
     if(pid2==='agy') return agyRefresh(b);
-    return refreshAct(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); },
-      function(){ var p = S && S.providers.filter(function(x){ return x.id === pid2; })[0];
-                  return !!(p && p.refreshing); });
+    return providerRefresh(b, pid2);
   }
   if(a==='prov-cancel'){
     // 진행 중 로그인만 끝낸다(미연결 칸이라 지울 토큰이 없다). 같은 콜백 포트를 쓰는 다른 칸이 풀린다.
@@ -1342,8 +1386,7 @@ document.addEventListener('click', function(e){
   }
   if(a==='copy'){ copy('cct '+l); return; }
   if(a==='fb-force'){ if(writeOn()) openSwitch(l); return; }
-  if(a==='usage') return refreshAct(b, l+' 갱신', function(){ return api('/api/refresh', {label:l}); },
-    function(){ return !!(S && S.refreshing); });
+  if(a==='usage') return accountsRefresh(b, l+' 갱신', {label:l});
   if(a==='check') return act(b, l+' 점검', function(){ return api('/api/check', {label:l}); });
   if(a==='use') return switchTo(b, l, '/api/use');
   if(a==='rename'){
@@ -1410,8 +1453,7 @@ document.addEventListener('submit', function(e){
   act(btn, l+' 등록', function(){ return api('/api/add', body); }).then(function(){ body.token=null; el('add-label').value=''; });
 });
 el('btn-refresh').addEventListener('click', function(){
-  refreshAct(this, '전체 갱신', function(){ return api('/api/refresh', {all:true}); },
-    function(){ return !!(S && S.refreshing); });
+  accountsRefresh(this, '전체 갱신', {all:true});
 });
 el('btn-off').addEventListener('click', function(){
   closeMenus(null);
