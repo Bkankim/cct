@@ -618,3 +618,77 @@ def test_scan_progress_shows_when_period_is_empty(tmp_path):
     assert "$5" in busy["kpi-30d"]                        # 30일 숫자는 남는다
     assert "첫 스캔 중 (1/4)" in first["tok-body"] and "$" not in first["kpi-30d"]
     assert "집계된 사용 기록이 없습니다" in idle["tok-body"]
+
+
+# ---------------------------------------------------------------- 추정 단가 표시
+
+EST = {"estimated_from": "claude-opus-5"}
+
+
+def tok_reply(back: int, model: str, **extra) -> dict:
+    row = {"model": model, "entries": 1, "input": 10, "output": 5, "cache_create": 0, "cache_read": 0,
+           "cost": 5, "unknown": 0, **extra}
+    day = {**{k: v for k, v in row.items() if k not in ("model", "estimated_from")}, "models": [row],
+           "date": time.strftime("%Y-%m-%d", time.localtime(time.time() - back * 86400))}
+    return {"enabled": True, "scanning": False, "days": [day], "models": [row], "total": day}
+
+
+EMPTY_TOK = {"enabled": True, "scanning": False, "days": [], "models": [], "total": {"entries": 0}}
+
+
+def test_cost_area_names_estimated_models(tmp_path):
+    est = tok_reply(0, "claude-opus-5-7", **EST)
+    got = run_steps(tmp_path, [{"state": st(), "open": "", "tok": {"30": est}}, {"snap": "s"}])["snaps"]["s"]
+    assert got["cost-est-hidden"] is False
+    assert "추정 단가 포함" in got["cost-est"] and "Opus 5.7(Opus 5 단가로 계산)" in got["cost-est"]
+    assert "추정 · Opus 5 단가" in got["tok-models"]       # 툴팁이 아니라 글자로 - 터치에서도 보인다
+    assert "추정 단가 포함" in got["tok-body"]              # 그날 막대의 설명
+
+
+def test_estimate_names_are_escaped(tmp_path):
+    bad = tok_reply(0, "claude-x<img>", estimated_from="claude-y<img>")
+    got = run_steps(tmp_path, [{"state": st(), "open": "", "tok": {"30": bad}}, {"snap": "s"}])["snaps"]["s"]
+    assert "추정" in got["cost-est"] and "추정" in got["tok-models"]
+    assert "<img" not in got["cost-est"] + got["tok-models"]
+
+
+def test_estimate_outside_chart_period_still_marks_30d_number(tmp_path):
+    # 그래프를 7일로 좁혀도 30일 숫자에는 추정 금액이 들어 있다
+    old = tok_reply(20, "claude-opus-5-7", **EST)
+    for week in (EMPTY_TOK, tok_reply(0, "claude-opus-5-6")):
+        got = run_steps(tmp_path, [{"state": st(), "open": "", "tok": {"30": old, "7": week}},
+                                   {"days": 7, "snap": "s"}])["snaps"]["s"]
+        assert got["cost-est-hidden"] is False and "Opus 5.7" in got["cost-est"]
+        assert "추정" not in got["tok-models"]
+
+
+def test_no_estimate_leaves_cost_area_unchanged(tmp_path):
+    got = run_steps(tmp_path, [{"state": st(), "open": "", "tok": {"30": tok_reply(0, "claude-opus-5-6")}},
+                               {"snap": "s"}])["snaps"]["s"]
+    assert got["cost-est-hidden"] is True and got["cost-est"] == ""
+    assert "추정" not in got["tok-models"] + got["tok-body"]
+
+
+@pytest.mark.parametrize("estimated", [True, False])
+def test_account_detail_marks_estimates(tmp_path, estimated):
+    model = "claude-opus-5-7" if estimated else "claude-opus-5-6"
+    extra = EST if estimated else {}
+    use = {"requests": 1, "input": 10, "output": 5, "cache_create": 0, "cache_read": 0, "cost": 5.0}
+    now = int(time.time())
+    acct = {"ok": True, "label": "a", "days": 7, "summary": {**use, "sessions": 1},
+            "sessions": [{**use, "session": "s1", "project": "p", "origin": "o", "via": None, "start": now - 60,
+                          "end": now, "models": {model: 1}, "limit_errors": 0, "branch": None, "title": None}],
+            "models": [{**use, "model": model, **extra}], "projects": [], "origins": [], "limits": [],
+            "show_titles": False, "history": [], "windows": [], "window_kind": "5h", "window_sec": 18000,
+            "insights": {"external_share": None, "cache_read_share": None, "limit_hits": 0},
+            "ext_attr": {}, "tracking_since": now - 60, "bucket_sec": 900, "buckets": [],
+            "plan": {"usd": None, "month_cost": 5.0, "multiple": None},
+            "estimated": {model: EST["estimated_from"]} if estimated else {},
+            "requests": [{**use, "at": now, "model": model, **extra}]}
+    got = run_steps(tmp_path, [{"state": st(), "open": "", "acct": acct}, {"row": "s1", "snap": "s"}])["snaps"]["s"]["detail"]
+    assert "이번 달 API 환산" in got and "캐시 쓰기" in got      # 상세와 요청 목록이 실제로 그려졌다
+    if estimated:
+        assert "추정 단가 포함: Opus 5.7(Opus 5 단가로 계산)" in got
+        assert got.count("추정 · Opus 5 단가") == 2             # 모델별 막대와 요청 줄
+    else:
+        assert "추정 단가" not in got and "추정 · " not in got

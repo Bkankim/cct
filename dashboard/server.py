@@ -344,10 +344,10 @@ def read_live(path: str | Path, fake: bool = False) -> dict:
 
 # ---------------------------------------------------------------- 히스토리·토큰 저장소
 
-# 모델 단가 (USD / MTok). 최장 프리픽스 매칭이라 파생 ID 를 포괄한다
-# (claude-opus-4-5-20251101 -> claude-opus-4-5, claude-sonnet-4-6 -> claude-sonnet-4).
-# 세대가 바뀌면 단가도 바뀌므로 새 모델은 꼭 자기 항목을 둔다 - 없으면 짧은 프리픽스
-# (claude-opus-5-5 -> claude-opus-5)의 옛 단가로 조용히 계산된다.
+# 모델 단가 (USD / MTok). 날짜 같은 꼬리를 떼고 최장 프리픽스로 찾는다(price_match)
+# (claude-opus-4-5-20251101 -> claude-opus-4-5).
+# 세대가 바뀌면 단가도 바뀌므로 새 모델은 값이 옛 항목과 같아도 꼭 자기 항목을 둔다 - 없으면 짧은
+# 프리픽스(claude-opus-5-7 -> claude-opus-5)의 옛 단가로 계산되고 화면에 "추정"으로 표시된다(estimated_from).
 # 캐시 쓰기는 5m(1.25x input)/1h(2x input)를 분리 과금한다 - 실측상 cache write 의
 # 85~100% 가 1h 라서 5m 단가 일괄 적용(ccusage/LiteLLM 방식)은 큰 과소평가가 된다.
 # long: 프롬프트(input+캐시 쓰기+캐시 읽기)가 over 토큰을 넘는 요청에 쓰는 단가(Haiku 5.5).
@@ -370,11 +370,14 @@ PRICING: dict[str, dict[str, Any]] = {
     "claude-opus-4-7": _p(5.0, 25.0, 0.5),
     "claude-opus-4-6": _p(5.0, 25.0, 0.5),
     "claude-opus-4-5": _p(5.0, 25.0, 0.5),
-    "claude-opus-4": _p(15.0, 75.0, 1.5),           # Opus 4 · 4.1 (retired)
+    "claude-opus-4-1": _p(15.0, 75.0, 1.5),
+    "claude-opus-4": _p(15.0, 75.0, 1.5),
     "claude-sonnet-5-6": _p(2.0, 10.0, 0.1),
     "claude-sonnet-5-5": _p(2.0, 10.0, 0.1),
     "claude-sonnet-5": _p(2.0, 10.0, 0.2),
-    "claude-sonnet-4": _p(3.0, 15.0, 0.3),          # Sonnet 4 · 4.5 · 4.6
+    "claude-sonnet-4-6": _p(3.0, 15.0, 0.3),
+    "claude-sonnet-4-5": _p(3.0, 15.0, 0.3),
+    "claude-sonnet-4": _p(3.0, 15.0, 0.3),
     "claude-haiku-5-5": {**_p(0.1, 0.5, 0.01), "long": {"over": 100_000, **_p(0.5, 2.5, 0.05)}},
     "claude-haiku-4-5": _p(1.0, 5.0, 0.1),
 }
@@ -406,22 +409,45 @@ def pricing_version() -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
-def price_for(model: str) -> dict[str, float] | None:
-    """모델 ID 에 맞는 단가를 찾는다(가장 긴 프리픽스 우선)."""
-    best = None
-    for prefix, price in PRICING.items():
-        if model.startswith(prefix) and (best is None or len(prefix) > len(best[0])):
-            best = (prefix, price)
-    return best[1] if best else None
+# 모델 ID 끝에 이것이 붙어도 같은 버전이다: -0 별칭, 날짜(-20251001, @20251001), -latest, [1m]
+SAME_VERSION_RE = re.compile(r"(-0)?([-@]\d{8}|-latest)?(\[1m\])?$")
+
+
+def price_match(model: str) -> tuple[str | None, bool]:
+    """(단가표 항목 이름, 추정 여부). 가장 긴 프리픽스가 이기고, 이름이 항목과 똑같지 않으면 추정이다.
+
+    같은 버전 표기는 먼저 떼어 낸다 - claude-fable-5-20260301 이 claude-fable-5-2 에 걸리지 않게.
+    """
+    name = SAME_VERSION_RE.sub("", model)
+    key = max((k for k in PRICING if name.startswith(k)), key=len, default=None)
+    return key, key is not None and key != name
+
+
+def estimated_from(model: str) -> str | None:
+    """자기 항목이 없어 다른 버전의 단가로 계산한 모델이면 그 항목 이름, 아니면(정확·단가 미상) None.
+
+    저장하지 않고 읽을 때 판정한다 - 단가표에 항목을 더하면 표시도 함께 사라진다.
+    """
+    key, estimated = price_match(model)
+    return key if estimated else None
+
+
+def mark_estimate(row: dict) -> dict:
+    """추정 단가 모델의 행에만 estimated_from 을 붙인다."""
+    src = estimated_from(row["model"] or "")
+    if src:
+        row["estimated_from"] = src
+    return row
 
 
 def entry_cost(model: str, tokens: dict[str, int], cost_usd: Any) -> float | None:
     """엔트리 1건의 비용(USD). 로그의 costUSD 를 우선하고, 없으면 단가표로 계산한다."""
     if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool):
         return float(cost_usd)
-    price = price_for(model)
-    if price is None:
+    key, _ = price_match(model)
+    if key is None:
         return None
+    price = PRICING[key]
     long = price.get("long")
     if isinstance(long, dict):
         prompt = sum(tokens.get(k, 0) for k in ("input", "cache_5m", "cache_1h", "cache_read"))
@@ -3618,9 +3644,10 @@ class App:
             got = prox[rid][0] if rid in prox else (label_at(marks[session], at) if session in marks else None)
             if got != label:
                 continue
-            reqs.append({"at": at, "model": model, "input": int(i or 0),
-                         "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
-                         "cache_read": int(cr or 0), "cost": float(cost or 0.0)})
+            reqs.append(mark_estimate({
+                "at": at, "model": model, "input": int(i or 0),
+                "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
+                "cache_read": int(cr or 0), "cost": float(cost or 0.0)}))
         return {"ok": True, "label": label, "session": session, "requests": reqs}
 
     def _account_payload(self, label: str, days: int) -> dict:
@@ -3664,6 +3691,7 @@ class App:
             return svc or mac
 
         msgs, win_msgs = [], []
+        month_models: set[str] = set()
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
              cost, rid) in rows:
@@ -3673,6 +3701,7 @@ class App:
                 continue
             if at >= month0:
                 month_cost += float(cost or 0.0)
+                month_models.add(model or "")
             if at < win_floor:
                 continue
             m = {"at": at, "session": sid, "project": project or "-",
@@ -3696,6 +3725,7 @@ class App:
             cost = entry_cost(model or "", tokens, None) or 0.0
             if at >= month0:
                 month_cost += cost
+                month_models.add(model or "")
             if at < win_floor:
                 continue
             dev = device or "?"
@@ -3782,6 +3812,9 @@ class App:
         insights = account_insights(windows, summary, history, now_i(), tracking_since, ledger,
                                     local_known)
         windows = [w for w in windows if w["reset"] > since]
+        # 화면의 금액(이번 달, 조회 기간, 표에 남은 창)에 든 모델만 추정 여부를 알린다
+        shown_from = min([since] + [w["reset"] - dur for w in windows])
+        shown_models = month_models | {m["model"] or "" for m in win_msgs if m["at"] >= shown_from}
         insights["limit_hits"] = sum(1 for w in windows if w["hit_at"] is not None)
         buckets: dict[int, dict] = {}
         for m in msgs:
@@ -3796,7 +3829,8 @@ class App:
         by_cost = lambda rows: sorted(rows, key=lambda x: -x["cost"])
         return {"ok": True, "label": label, "days": days, "summary": summary,
                 "sessions": sorted(sessions.values(), key=lambda x: -x["start"]),
-                "models": by_cost(models.values()),
+                "models": by_cost(mark_estimate(m) for m in models.values()),
+                "estimated": {m: src for m in sorted(shown_models) if (src := estimated_from(m))},
                 "projects": by_cost(projects.values()), "limits": limits,
                 "origins": by_cost(by_origin.values()), "show_titles": show_titles,
                 "history": [list(h) for h in history if h[0] >= since], "windows": windows,
@@ -4047,10 +4081,11 @@ class App:
 
         for date, model, entries, i, o, c5m, c1h, cr, cost, unknown in rows:
             # 표시 계약은 cache_create(쓰기 총량) 하나 - 5m/1h 는 과금에서만 갈린다.
-            row = {"model": model, "entries": int(entries or 0), "input": int(i or 0),
-                   "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
-                   "cache_read": int(cr or 0), "cost": float(cost or 0.0),
-                   "unknown": int(unknown or 0)}
+            row = mark_estimate({
+                "model": model, "entries": int(entries or 0), "input": int(i or 0),
+                "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
+                "cache_read": int(cr or 0), "cost": float(cost or 0.0),
+                "unknown": int(unknown or 0)})
             day = days_map.setdefault(date, {"date": date, "entries": 0, "input": 0,
                                              "output": 0, "cache_create": 0,
                                              "cache_read": 0, "cost": 0.0, "unknown": 0,
@@ -4078,7 +4113,7 @@ class App:
             "progress": dict(scanner.progress) if scanner else {"done": 0, "total": 0},
             "error": scanner.error if scanner else None,
             "days": sorted(days_map.values(), key=lambda d: d["date"], reverse=True),
-            "models": sorted(models.values(), key=lambda m: -m["cost"]),
+            "models": sorted(map(mark_estimate, models.values()), key=lambda m: -m["cost"]),
             "total": total,
         }
 
