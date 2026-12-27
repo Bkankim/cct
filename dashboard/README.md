@@ -51,6 +51,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.bkan.cct-dash.plist
 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg --https=8444 http://127.0.0.1:8790
 ```
 
+기본 라벨이 `main` 이 아니면 plist 의 `EnvironmentVariables` 에 `<key>CCT_DEFAULT_LABEL</key><string>라벨</string>` 을 더한다. 서버는 자기 환경 변수 가운데 이것만 cct 에 넘긴다. 빠지면 진단에 `default: unresolved label` 실패가 계속 보인다.
+
 로그는 `~/Library/Logs/cct-dash.log`. 내릴 때는 아래 두 줄이다.
 
 ```sh

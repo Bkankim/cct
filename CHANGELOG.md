@@ -16,6 +16,9 @@
   checked 2026-12-27). Without their own entries they were silently priced as Opus 5 and Sonnet 5, so Opus 5.6
   was too high on every token type and Sonnet 5.6 on cache reads. On the next start, stored usage is re-priced
   in place, each row at its own model's price; other models' prices are unchanged.
+- **Dashboard: `CCT_DEFAULT_LABEL` reaches cct.** The server passes this one variable from its own environment to
+  cct, so installs whose default label is not `main` no longer get a permanent `default: unresolved label`
+  failure in diagnostics. Set it in the launchd plist's `EnvironmentVariables`. Nothing else is inherited.
 - **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards)
   start collection in the background and return at once, like the Antigravity card already did; other buttons
   stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,
