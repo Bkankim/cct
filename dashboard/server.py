@@ -1866,12 +1866,15 @@ class Cct:
     def base_env(self) -> dict:
         # 서버 자신의 env(특히 ANTHROPIC_*, CLAUDE_*)를 상속시키지 않는다.
         # ~/.local/bin 은 cct check 가 claude 바이너리를 찾는 데 필요하다.
+        # 예외는 기본 라벨 하나다 - 없으면 cct 가 main 으로 보고 doctor 가 늘 실패한다. 형식은 cct 가 검사한다.
+        default_label = os.environ.get("CCT_DEFAULT_LABEL")
         return {
             "HOME": self.home,
             "PATH": "/opt/homebrew/bin:/usr/bin:/bin:" + self.home + "/.local/bin",
             "LC_ALL": "C",
             "TERM": "dumb",
             "CCT_STICKY": "0",
+            **({"CCT_DEFAULT_LABEL": default_label} if default_label else {}),
             **({"CCT_SERVICES_DIR": self.services_dir} if self.services_dir else {}),
             **self._proxy_env(),
         }

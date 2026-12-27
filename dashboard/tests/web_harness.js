@@ -90,7 +90,31 @@ if(process.argv[4] === 'split'){
   process.stdout.write(JSON.stringify(state.map(c => T.splitBar(c[0], c[1], c[2], '', c[3]))));
   process.exit(0);
 }
+// 비용 숫자: state = {cases: [[tok, tok30], ...], now}
+if(process.argv[4] === 'cost'){
+  process.stdout.write(JSON.stringify(state.cases.map(c => T.costNums(c[0], c[1], state.now))));
+  process.exit(0);
+}
+// 놓을 자리: 카드 셋(활성, b, c)을 가로로 놓고 c 를 끌어 활성 카드 앞쪽(왼쪽 끝)에 둔다
+if(process.argv[4] === 'drop'){
+  const mk = (id, left, active) => ({ id, classList: { contains: k => active && k === 'is-active' },
+    getBoundingClientRect: () => ({ left, right: left+100, top: left, bottom: left+100, width: 100, height: 100 }) });
+  const items = [mk('a', 0, state.active), mk('b', 110, false), mk('c', 220, false)];
+  const spot = T.cardDropSpot(items, items[2], 1, 1);
+  process.stdout.write(JSON.stringify(spot.ref && spot.ref.id));
+  process.exit(0);
+}
+// 진단 한 줄: state = [[{lv, msg}, ...], ...]
+if(process.argv[4] === 'diag'){
+  process.stdout.write(JSON.stringify(state.map(d => T.diagLine(d))));
+  process.exit(0);
+}
 const v = T.toView(state);
+// 화면에 놓이는 순서: 활성 먼저, 나머지는 저장한 카드 순서. saved 는 저장 순서 그대로여야 한다
+if(process.argv[4] === 'order'){
+  process.stdout.write(JSON.stringify({ shown: T.activeFirst(v.accounts).map(a => a.label), saved: v.accounts.map(a => a.label) }));
+  process.exit(0);
+}
 // 숨김 모드: {hidden: 숨김 라벨, strip: 접힌 줄 HTML, menus: {라벨: ⋯ 메뉴 HTML}}
 if(process.argv[4] === 'hidden'){
   const hid = v.accounts.filter(a => a.hidden);
@@ -106,5 +130,5 @@ v.accounts.forEach(a => {
   if(k) (dups[k] = dups[k] || []).push(a.label);
 });
 const out = {};
-v.accounts.forEach(a => { out[a.label] = T.accountCard(a, dups, null); });
+v.accounts.forEach(a => { out[a.label] = T.accountCard(a, dups, !v.accounts.some(x => x.isActive)); });
 process.stdout.write(JSON.stringify(out));

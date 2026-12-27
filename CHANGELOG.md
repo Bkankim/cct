@@ -2,10 +2,23 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
+  Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
+  tile and strip, the server address and version, and the footer. The server still evaluates alerts and
+  sends macOS notifications. The active account's card always comes first (the saved card order is unchanged)
+  and stands out more. Today, 7-day and 30-day cost sit in one block with the daily chart, and the period
+  picker no longer changes those three numbers. Diagnostics appear as one expandable line only when `cct doctor`
+  reports a problem or returns nothing. The per-model token table, the run log and probe counts are folded.
+  Org and token-check status moved to the account detail page; an invalid token still shows on the card, and
+  the hidden-accounts row shows failed probes. Disconnecting a provider is now in the card's menu.
+  The four provider cards sit in one row on wide screens and drop to two columns, then one, before text is cut off.
 - **Dashboard: prices for Opus 5.6 and Sonnet 5.6** (https://platform.claude.com/docs/en/about-claude/pricing,
   checked 2026-12-27). Without their own entries they were silently priced as Opus 5 and Sonnet 5, so Opus 5.6
   was too high on every token type and Sonnet 5.6 on cache reads. On the next start, stored usage is re-priced
   in place, each row at its own model's price; other models' prices are unchanged.
+- **Dashboard: `CCT_DEFAULT_LABEL` reaches cct.** The server passes this one variable from its own environment to
+  cct, so installs whose default label is not `main` no longer get a permanent `default: unresolved label`
+  failure in diagnostics. Set it in the launchd plist's `EnvironmentVariables`. Nothing else is inherited.
 - **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards)
   start collection in the background and return at once, like the Antigravity card already did; other buttons
   stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,

@@ -579,7 +579,8 @@ def test_bad_json_body_does_not_echo_payload(client):
 
 # ---------------------------------------------------------------- 실경로 계약(프로세스 미실행)
 
-def test_build_env_is_clean():
+def test_build_env_is_clean(monkeypatch):
+    monkeypatch.delenv("CCT_DEFAULT_LABEL", raising=False)
     cct = srv.Cct("/tmp/cct.sh", home="/tmp/fixture-home")
     env = cct.build_env()
     assert sorted(env) == ["CCT_STICKY", "HOME", "LC_ALL", "PATH", "TERM"]
@@ -587,6 +588,21 @@ def test_build_env_is_clean():
     assert env["PATH"].endswith("/tmp/fixture-home/.local/bin")   # cct check 가 claude 를 찾는 경로
     assert "CCT_STICKY" not in cct.build_env({"CCT_STICKY": None})
     assert cct.build_env({"CCT_STICKY": "1"})["CCT_STICKY"] == "1"
+
+
+def test_base_env_passes_only_default_label(monkeypatch):
+    # 기본 라벨이 main 이 아닌 설치에서 doctor 가 늘 "default: unresolved label" 로 실패하지 않게 한다
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CCT_SKIP_PERMS"):
+        monkeypatch.setenv(key, "x")
+    cct = srv.Cct("/tmp/cct.sh", home="/tmp/fixture-home")
+    monkeypatch.setenv("CCT_DEFAULT_LABEL", "alt4")
+    env = cct.base_env()
+    assert env["CCT_DEFAULT_LABEL"] == "alt4"
+    assert sorted(env) == ["CCT_DEFAULT_LABEL", "CCT_STICKY", "HOME", "LC_ALL", "PATH", "TERM"]
+    monkeypatch.setenv("CCT_DEFAULT_LABEL", "")
+    assert "CCT_DEFAULT_LABEL" not in cct.base_env()
+    monkeypatch.delenv("CCT_DEFAULT_LABEL")
+    assert "CCT_DEFAULT_LABEL" not in cct.base_env()
 
 
 def test_real_add_uses_zsh_f_and_stdin_only(monkeypatch):

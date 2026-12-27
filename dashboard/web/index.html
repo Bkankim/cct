@@ -12,10 +12,8 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<!-- Bento 그리드 (2026-10-23)
-     상단 바 → 히어로 타일(활성·비용·알림·추천·리셋 임박·진단 요약) → 계정 타일 → 프로바이더
-     → 리셋 타임라인·일별 비용 → 모델 표·진단 → 실행 로그(접힘).
-     데이터 계약(/api/state)과 액션 엔드포인트는 그대로다. -->
+<!-- Bento 그리드 (2026-10-23), 메인 정리 (2026-12-27)
+     상단 바 → (문제가 있을 때만) 진단 한 줄 → 계정 타일 → 프로바이더 → 비용 → 접힌 상세(모델별 토큰, 실행 로그). -->
 <div class="app" id="main">
 
   <header class="topbar">
@@ -48,7 +46,7 @@
           <div class="mi setrow"><span>macOS 알림</span><select id="sel-notify" title="임계 교차·프로브 실패 시 macOS 알림">
             <option value="off">끔</option><option value="crit">위험만</option><option value="warn">주의부터</option>
           </select></div>
-          <p class="note">임계는 카드 색·배지·알림 스트립·macOS 알림이 함께 씁니다. 입력을 벗어나면 저장됩니다.</p>
+          <p class="note">임계는 카드 색·배지·macOS 알림이 함께 씁니다. 입력을 벗어나면 저장됩니다.</p>
         </div>
       </details>
     </div>
@@ -56,22 +54,12 @@
 
   <div class="alert" id="err" hidden></div>
 
-  <!-- 히어로 - 타일마다 한 가지 정보. 크기로 위계를 만든다 -->
-  <section class="bento hero" aria-label="요약">
-    <article class="t c2 r2 activebar none" id="activebar">
-      <div class="cap"><span>활성 계정</span></div>
-      <div class="ab-name">불러오는 중</div>
-    </article>
-    <article class="t kpi" id="kpi-today"><div class="cap"><span>오늘 비용</span></div><div class="big">-</div></article>
-    <article class="t kpi" id="kpi-7d"><div class="cap"><span>최근 7일</span></div><div class="big">-</div></article>
-    <article class="t kpi" id="kpi-all"><div class="cap"><span>전체</span></div><div class="big">-</div></article>
-    <article class="t kpi" id="kpi-alerts"><div class="cap"><span>알림</span></div><div class="big">-</div></article>
-    <article class="t c2 kpi" id="kpi-rec"><div class="cap"><span>추천 전환</span></div></article>
-    <article class="t kpi" id="kpi-reset"><div class="cap"><span>리셋 임박</span></div><div class="big">-</div></article>
-    <article class="t kpi" id="kpi-diag"><div class="cap"><span>진단</span></div><div class="big">-</div></article>
-  </section>
-
-  <section class="t c6 alertstrip" id="alertstrip" hidden></section>
+  <!-- 진단 - 문제가 있을 때만 보인다 -->
+  <details class="logblock diagline" id="diag" hidden>
+    <summary><span class="dl-row" id="diag-line"></span></summary>
+    <div class="diag" id="doctor"></div>
+    <div class="kvline" id="wallet-meta"></div>
+  </details>
 
   <section class="block">
     <div class="block-head">
@@ -101,49 +89,39 @@
     <div class="bento" id="providers"></div>
   </section>
 
-  <section class="bento">
-    <div class="t c3 panel">
-      <div class="p-head"><h3>리셋 타임라인</h3><span class="hint">다음 24시간 · 점선 = 지금</span></div>
-      <div class="p-body">
-        <div id="timeline"><p class="hint">불러오는 중…</p></div>
-        <div class="legend" id="tl-legend"></div>
+  <section class="block">
+    <div class="block-head">
+      <div class="bh-left"><h2>비용</h2><span class="hint">API 환산</span></div>
+      <div class="tok-ctl">
+        <span class="hint" id="tok-scanned"></span>
+        <label class="selwrap" for="sel-tok-days">기간
+          <select id="sel-tok-days" title="일별 그래프와 모델별 토큰 표의 기간">
+            <option value="7">7일</option><option value="30" selected>30일</option><option value="60">60일</option>
+          </select>
+        </label>
+        <button class="btn sm" id="btn-tok-scan" title="~/.claude/projects JSONL 을 다시 읽어 집계합니다 - 디스크 읽기만">재스캔</button>
       </div>
     </div>
-    <div class="t c3 panel tok">
-      <div class="p-head">
-        <h3>일별 비용</h3>
-        <div class="tok-ctl">
-          <span class="hint" id="tok-scanned"></span>
-          <label class="selwrap" for="sel-tok-days">기간
-            <select id="sel-tok-days">
-              <option value="7">7일</option><option value="30" selected>30일</option><option value="60">60일</option>
-            </select>
-          </label>
-          <button class="btn sm" id="btn-tok-scan" title="~/.claude/projects JSONL 을 다시 읽어 집계합니다 - 디스크 읽기만">재스캔</button>
-        </div>
+    <div class="t cost">
+      <div class="cost-nums">
+        <div class="kpi" id="kpi-today"><div class="cap"><span>오늘</span></div><div class="big na">-</div></div>
+        <div class="kpi" id="kpi-7d"><div class="cap"><span>최근 7일</span></div><div class="big na">-</div></div>
+        <div class="kpi" id="kpi-30d"><div class="cap"><span>최근 30일</span></div><div class="big na">-</div></div>
       </div>
-      <div class="p-body" id="tok-body"><p class="hint">불러오는 중…</p></div>
-    </div>
-    <div class="t c4 panel">
-      <div class="p-head"><h3>모델별 토큰</h3><span class="hint">~/.claude/projects JSONL 로컬 집계 · 프로브 0회</span></div>
-      <div class="p-body" id="tok-models"><p class="hint">불러오는 중…</p></div>
-    </div>
-    <div class="t c2 panel">
-      <div class="p-head"><h3>진단</h3><span class="hint" id="diag-sum">-</span></div>
-      <div class="p-body"><div class="diag" id="doctor"><p class="hint">불러오는 중…</p></div></div>
-      <div class="kvline" id="wallet-meta"></div>
+      <div class="cost-chart" id="tok-body"><p class="hint">불러오는 중…</p></div>
     </div>
   </section>
 
-  <details class="logblock" id="logblock">
-    <summary>실행 로그 <span class="hint">서버가 실행한 cct 명령 · 토큰 값은 기록하지 않음</span></summary>
-    <ul class="loglist" id="log"></ul>
+  <details class="logblock">
+    <summary>모델별 토큰 <span class="hint">~/.claude/projects JSONL 로컬 집계 · 프로브 0회</span></summary>
+    <div class="p-body" id="tok-models"><p class="hint">불러오는 중…</p></div>
   </details>
 
-  <footer>
-    <span>로컬 지갑을 읽는 읽기 우선 대시보드 · usage 프로브는 실제 사용량을 소비합니다</span>
-    <span>빌드 없음 · 외부 리소스 없음</span>
-  </footer>
+  <details class="logblock" id="logblock">
+    <summary>실행 로그와 프로브 횟수 <span class="hint">서버가 실행한 cct 명령 · 토큰 값은 기록하지 않음</span></summary>
+    <p class="hint probe-info" id="probe-info" title="usage 프로브는 실제 요청이라 사용량을 소비합니다"></p>
+    <ul class="loglist" id="log"></ul>
+  </details>
 </div>
 <!-- 계정 상세 (#/account/<라벨>) - 카드를 누르면 열린다. /api/account 만 읽는다(프로브 0회). -->
 <div class="app" id="detail" hidden></div>
@@ -168,7 +146,7 @@
 <!-- 카드 순서 - 대시보드 화면의 카드 배치만 바꾼다. 폴백 순서(429 때 전환 순서)와는 별개다. -->
 <dialog class="dlg" id="dlg-order" aria-labelledby="co-title" closedby="any">
   <h1 id="co-title">카드 순서</h1>
-  <p class="hint">대시보드에 카드가 놓이는 순서만 바꿉니다. 폴백 순서와 지갑은 그대로입니다.</p>
+  <p class="hint">대시보드에 카드가 놓이는 순서만 바꿉니다. 폴백 순서와 지갑은 그대로입니다. 활성 계정은 이 순서와 상관없이 맨 앞에 보입니다.</p>
   <ol class="fb-list" id="co-list"></ol>
   <p class="visually-hidden" id="co-status" role="status"></p>
   <div class="dlg-act">

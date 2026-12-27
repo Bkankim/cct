@@ -153,6 +153,99 @@ def test_hidden_accounts_fold_into_strip(tmp_path):
     assert 'data-act="hide"' not in out["menus"]["cur"]
 
 
+def run_mode(tmp_path: Path, data, mode: str):
+    p = tmp_path / (mode + ".json")
+    p.write_text(json.dumps(data), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), mode],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_card_hides_org_and_check_but_flags_problems(tmp_path):
+    reset = int(time.time()) + 4 * 86400
+    win = {"5h": None, "7d": {"utilization": 0.1, "reset": reset, "status": "allowed"}}
+    good, dup, bad, recovered = (account(n, win) for n in ("good", "dup", "bad", "recovered"))
+    good["check"] = {"result": "valid", "at": good["usage_at"]}
+    bad["usage"]["org"], recovered["usage"]["org"] = "a1a1a1a1", "b2b2b2b2"
+    bad["check"] = {"result": "invalid", "at": bad["usage_at"] + 5}
+    recovered["check"] = {"result": "invalid", "at": recovered["usage_at"] - 60}
+    cards = render_cards(tmp_path, [good, dup, bad, recovered])
+    assert "f0f0f0f0" not in cards["good"] and "check" not in cards["good"].split("ac-meta")[1]
+    assert "중복 dup" in cards["good"]
+    assert "토큰 무효" in cards["bad"]
+    assert "토큰 무효" not in cards["recovered"]      # 점검 뒤 조회가 성공했으면 지난 일이다
+    assert "추천" not in "".join(cards.values())
+
+
+def test_hidden_strip_shows_probe_failure(tmp_path):
+    ok, bad = account("fine", {"5h": None, "7d": None}), account("broken", {})
+    bad["usage"].update(state="no_response", windows=None)
+    state = {"server": {}, "status": {}, "accounts": [ok, bad], "settings": {"hidden": ["fine", "broken"]}}
+    strip = run_mode(tmp_path, state, "hidden")["strip"]
+    assert "조회 실패 1" in strip.split("</summary>")[0]      # 접힌 줄에서도 보인다
+    assert "무효" in strip.split("broken</a>")[1] and strip.count("무효") == 1
+
+
+def test_active_card_first_without_touching_saved_order(tmp_path):
+    accs = [account(n, {}) for n in ("a", "b", "c")]
+    accs[2]["active"] = True
+    state = {"server": {}, "status": {}, "accounts": accs, "settings": {"card_order": ["b", "a", "c"]}}
+    assert run_mode(tmp_path, state, "order") == {"shown": ["c", "b", "a"], "saved": ["b", "a", "c"]}
+
+
+def test_default_card_says_it_runs_when_no_active(tmp_path):
+    a, b = account("a", {}), account("b", {})
+    a["default"] = True
+    assert "활성 없음" in render_cards(tmp_path, [a, b])["a"]
+    b["active"] = True
+    assert "활성 없음" not in render_cards(tmp_path, [a, b])["a"]
+
+
+def test_diag_line_only_when_there_is_a_problem(tmp_path):
+    ok = {"lv": "PASS", "msg": "wallet: ok"}
+    warn, fail = {"lv": "WARN", "msg": "lock: busy"}, {"lv": "FAIL", "msg": "mode: <644>"}
+    clean, w, both, empty = run_mode(tmp_path, [[ok], [ok, warn], [warn, fail], []], "diag")
+    assert clean == ""
+    assert "진단 경고 1" in w and "lock: busy" in w
+    assert "진단 실패 1" in both and "진단 경고 1" in both and "mode: &lt;644&gt; 외 1건" in both
+    assert "결과를 받지 못했습니다" in empty              # 결과 없음은 정상이 아니다
+
+
+def test_blocked_badge_survives_invalid_check(tmp_path):
+    a = account("x", {"7d": {"utilization": 1.0, "reset": int(time.time()) + 9999, "status": "rejected"}})
+    a["check"] = {"result": "invalid", "at": a["usage_at"] + 5}
+    html = render_cards(tmp_path, [a])["x"]
+    assert "7d 차단" in html and "토큰 무효" in html
+
+
+def test_cost_numbers_do_not_follow_chart_period(tmp_path):
+    now = int(time.time())
+    def day(back, cost):
+        return {"date": time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)), "cost": cost, "entries": 1}
+    d30 = {"days": [day(0, 1), day(1, 2), day(8, 4), day(29, 8)]}
+    d60 = {"days": d30["days"] + [day(45, 100)]}
+    old = {"days": [day(20, 5)]}
+    cases = [[d30, None], [{"days": [day(0, 1), day(1, 2)]}, d30], [d60, None], [{"days": []}, old], [{"days": []}, None]]
+    got = run_mode(tmp_path, {"cases": cases, "now": now * 1000}, "cost")
+    nums = [g and [g[k]["cost"] for k in ("today", "yest", "w7", "prev7", "w30")] for g in got]
+    assert nums[0] == nums[1] == nums[2] == [1, 2, 3, 4, 15]
+    assert nums[3] == [0, 0, 0, 0, 5]                     # 7일 응답이 비어도 30일 숫자는 남는다
+    assert nums[4] is None
+
+
+def test_cards_cannot_drop_before_active(tmp_path):
+    assert run_mode(tmp_path, {"active": True}, "drop") == "b"
+    assert run_mode(tmp_path, {"active": False}, "drop") == "a"
+
+
+def test_provider_disconnect_lives_in_menu(tmp_path):
+    p = {"id": "openai", "kind": "openai", "name": "GPT", "vendor": "x", "connected": True, "usage": None}
+    html = render_providers(tmp_path, [p])["openai"]
+    menu = html[html.index("<details"):html.index("</details>")]
+    assert html.count('data-act="prov-logout"') == 1 and 'data-act="prov-logout"' in menu
+
+
 def test_card_order_puts_saved_labels_first(tmp_path):
     accts = [account(x, {}) for x in ("a1", "b2", "c3", "d4")]
     state = {"server": {}, "status": {}, "accounts": accts,
@@ -493,3 +586,35 @@ def test_header_time_ignores_failed_probe(tmp_path):
         acc["usage_at"] = int(time.time()) - age
     out = run_steps(tmp_path, [{"state": state}])
     assert out["last"].startswith("2시간 전")
+
+
+def test_auto_refresh_skips_only_open_menus(tmp_path):
+    def named(label, gpt):
+        s = st(gpt={"name": gpt})
+        s["accounts"] = [account(label, {})]
+        return s
+    snaps = run_steps(tmp_path, [
+        {"state": named("one", "P1"), "open": ""},
+        {"state": named("two", "P2"), "open": "strip", "poll": True, "snap": "strip"},
+        {"state": named("three", "P3"), "open": "menu", "poll": True, "snap": "menu"},
+        {"state": named("four", "P4"), "open": "prov", "poll": True, "snap": "prov"},
+        {"open": "", "toggle": True, "snap": "closed"}])["snaps"]
+    assert "two" in snaps["strip"]["cards"]               # 숨긴 계정 줄을 펼쳐 둬도 카드는 갱신된다
+    assert "two" in snaps["menu"]["cards"] and "three" not in snaps["menu"]["cards"]
+    assert "P3" in snaps["prov"]["providers"] and "P4" not in snaps["prov"]["providers"]
+    assert "P4" in snaps["closed"]["providers"]           # 미룬 갱신은 메뉴를 닫을 때 그린다
+
+
+def test_scan_progress_shows_when_period_is_empty(tmp_path):
+    day = {"date": time.strftime("%Y-%m-%d", time.localtime(time.time() - 20 * 86400)), "cost": 5, "entries": 1}
+    def tok(days, scanning):
+        return {"enabled": True, "scanning": scanning, "progress": {"done": 1, "total": 4}, "days": days,
+                "total": {"entries": len(days)}, "models": []}
+    def shown(days30, scanning):
+        t = {"7": tok([], scanning), "30": tok(days30, scanning)}
+        return run_steps(tmp_path, [{"state": st(), "open": "", "tok": t}, {"days": 7, "snap": "s"}])["snaps"]["s"]
+    busy, first, idle = shown([day], True), shown([], True), shown([day], False)
+    assert "스캔 중 (1/4)" in busy["tok-body"] and "첫 스캔" not in busy["tok-body"]
+    assert "$5" in busy["kpi-30d"]                        # 30일 숫자는 남는다
+    assert "첫 스캔 중 (1/4)" in first["tok-body"] and "$" not in first["kpi-30d"]
+    assert "집계된 사용 기록이 없습니다" in idle["tok-body"]
