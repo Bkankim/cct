@@ -336,6 +336,14 @@ body.write .acct.add{display:flex}
 @keyframes sp{to{transform:rotate(360deg)}}
 
 /* ── 프로바이더(GPT·Grok·agy) 타일 - 계정 타일과 같은 골격, 온보딩만 전용 레이아웃 ── */
+/* 넓으면 한 줄, 좁아지면 줄인다. 310px 은 [창][사용률][바][리셋] 한 줄이 잘리지 않는 폭이다.
+   네 칸은 3+1 로 갈리지 않게 4 → 2 → 1 열로, 다섯 칸부터는 한 줄 세 칸까지만 놓는다. */
+#providers{--prov-min:310px;grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--prov-min)),1fr))}
+#providers>*{grid-column:auto}
+#providers>.empty{grid-column:1/-1}
+#providers>.prov:only-child{max-width:460px}
+@media (min-width:1270px){#providers:has(>:nth-child(5)){--prov-min:400px}}
+@media (min-width:664px) and (max-width:1309px){#providers:has(>:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}}
 .plogo{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;color:var(--fg-2);flex:none}
 .plogo svg{width:16px;height:16px}
 .plogo.p-claude{color:#D97757} /* Claude 브랜드 원색 - 강조색과 분리 */

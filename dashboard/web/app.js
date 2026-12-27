@@ -424,7 +424,7 @@ function provJoinCard(p){
   if(p.login_pending){
     body = '<span class="hint">브라우저에서 로그인 진행 중 - 완료하면 이 카드가 사용량으로 바뀝니다</span>'
       + '<form class="prov-code" data-p="'+esc(p.id)+'">'
-      + '<input type="text" placeholder="리다이렉트가 안 되면 화면의 코드 붙여넣기" autocomplete="off">'
+      + '<input type="text" placeholder="화면에 코드가 나오면 붙여넣기" autocomplete="off">'
       + '<button class="btn sm" type="submit">확인</button></form>'
       + '<button class="btn sm ghost" data-act="prov-login" data-p="'+esc(p.id)+'">다시 시도</button>'
       + '<button class="btn sm ghost" data-act="prov-cancel" data-p="'+esc(p.id)+'">취소</button>';

@@ -2128,6 +2128,16 @@ def test_fallback_accepts_existing_legacy_reserved_label(client, app):
 
 
 @pytest.mark.parametrize("model,tokens,usd", [
+    ("claude-opus-5-6", {"input": 10**6}, 4.0),
+    ("claude-opus-5-6", {"output": 10**6}, 20.0),
+    ("claude-opus-5-6", {"cache_5m": 10**6}, 5.0),
+    ("claude-opus-5-6", {"cache_1h": 10**6}, 8.0),
+    ("claude-opus-5-6", {"cache_read": 10**6}, 0.2),
+    ("claude-sonnet-5-6", {"input": 10**6}, 2.0),
+    ("claude-sonnet-5-6", {"output": 10**6}, 10.0),
+    ("claude-sonnet-5-6", {"cache_5m": 10**6}, 2.5),
+    ("claude-sonnet-5-6", {"cache_1h": 10**6}, 4.0),
+    ("claude-sonnet-5-6", {"cache_read": 10**6}, 0.1),
     ("claude-opus-5-5", {"input": 10**6}, 4.0),          # 5.5 는 5 와 단가가 다르다 - 자기 항목이 이겨야 한다
     ("claude-opus-5-20260101", {"input": 10**6}, 5.0),
     ("claude-sonnet-5-5", {"cache_read": 10**6}, 0.1),
