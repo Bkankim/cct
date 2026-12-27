@@ -127,6 +127,8 @@ input[type=checkbox]{accent-color:var(--accent);width:14px;height:14px;margin:0}
 .cost .big{font-size:40px}
 .cost-chart{min-width:0}
 .cost-chart>.hint{margin:0}
+#cost-est{grid-column:1/-1;margin:0}
+.est{display:block;font:400 11px/1.4 var(--font);color:var(--fg-dim);white-space:normal}
 .delta{display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 7px 0 5px;border-radius:var(--r-pill);font:600 11px/1 var(--font)}
 .delta.up{background:var(--warn-tint);color:var(--warn)}
 .delta.down{background:var(--ok-tint);color:var(--ok)}

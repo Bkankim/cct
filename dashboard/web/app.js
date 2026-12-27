@@ -758,9 +758,24 @@ function costNums(tok, tok30, nowT){
   return {today: sumDays(by, nowT, 0, 1), yest: sumDays(by, nowT, 1, 1), w7: sumDays(by, nowT, 0, 7),
           prev7: sumDays(by, nowT, 7, 7), w30: sumDays(by, nowT, 0, 30)};
 }
+// 단가표에 자기 항목이 없어 옛 버전 단가로 계산한 모델(서버의 estimated_from). 금액은 합계에 그대로 들어 있다.
+// est: {모델: 단가를 빌린 모델}. 툴팁은 터치에서 안 보이므로 글자로 적는다.
+function estLine(est){
+  var seen = {};
+  Object.keys(est).forEach(function(m){ seen[modelName(m)+'('+modelName(est[m])+' 단가로 계산)'] = 1; });
+  var names = Object.keys(seen);
+  return names.length ? '추정 단가 포함: '+esc(names.join(', ')) : '';
+}
+function estTag(row){ return row.estimated_from ? '<span class="est">추정 · '+esc(modelName(row.estimated_from))+' 단가</span>' : ''; }
+function renderCostEst(){
+  var est = {};                            // 숫자 셋은 30일, 그래프는 고른 기간 - 둘 중 어디에 있어도 알린다
+  [TOK, TOK30].forEach(function(t){ ((t && t.models) || []).forEach(function(m){ if(m.estimated_from) est[m.model] = m.estimated_from; }); });
+  var p = el('cost-est'), line = estLine(est);
+  p.innerHTML = line; p.hidden = !line;
+}
 function renderTok(){
   var host = el('tok-body'), hostM = el('tok-models');
-  renderTokMeta();
+  renderTokMeta(); renderCostEst();
   if(!TOK){
     host.innerHTML = hostM.innerHTML = '<p class="hint">불러오는 중…</p>';
     renderTokKpis(null, '불러오는 중'); return;
@@ -791,10 +806,11 @@ function renderTok(){
     // 높이는 차트 높이 대비 % - 미디어쿼리로 차트가 낮아져도 넘치지 않는다
     var hp = (maxC>0 && cost>0) ? Math.max(1.5, Math.round(cost/maxC*1000)/10) : 0.8;
     bars += '<i class="'+(j===0?'now':'')+(cost>0?'':' zero')+'" data-bk="t:'+ds+'" data-bp="height" style="height:'+hp+'%" title="'
-      + esc(ds+' · '+usd(cost)+' · '+fmtTok(tk)+' tok'+(dv&&dv.unknown ? ' · 단가 미상 '+dv.unknown+'건' : ''))+'"></i>';
+      + esc(ds+' · '+usd(cost)+' · '+fmtTok(tk)+' tok'+(dv&&dv.unknown ? ' · 단가 미상 '+dv.unknown+'건' : '')
+        +(dv&&(dv.models||[]).some(function(m){ return m.estimated_from; }) ? ' · 추정 단가 포함' : ''))+'"></i>';
   }
   var cells = function(m, name){
-    return '<td class="tm" title="'+esc(name)+'">'+esc(name)+'</td>'
+    return '<td class="tm" title="'+esc(name)+'">'+esc(name)+estTag(m)+'</td>'
       + '<td>'+fmtTok(m.input)+'</td><td>'+fmtTok(m.output)+'</td>'
       + '<td class="cc">'+fmtTok(m.cache_create)+'</td><td class="cc">'+fmtTok(m.cache_read)+'</td>'
       + '<td class="cx">'+fmtTok((m.cache_create||0)+(m.cache_read||0))+'</td>'
@@ -1819,7 +1835,7 @@ function reqTable(sid){
   if(!r) return '<p class="hint">불러오는 중…</p>';
   if(!r.length) return '<p class="hint">요청 없음</p>';
   return '<table class="tok-table"><thead><tr><th>시각</th><th>모델</th><th>입력</th><th>캐시 쓰기</th><th>캐시 읽기</th><th>출력</th><th>API 환산</th></tr></thead><tbody>'
-    + r.map(function(q){ return '<tr><td class="tm">'+mdhm(q.at*1000)+'</td><td>'+esc(modelName(q.model))+'</td><td>'+fmtTok(q.input)+'</td><td>'+fmtTok(q.cache_create)
+    + r.map(function(q){ return '<tr><td class="tm">'+mdhm(q.at*1000)+'</td><td>'+esc(modelName(q.model))+estTag(q)+'</td><td>'+fmtTok(q.input)+'</td><td>'+fmtTok(q.cache_create)
       +'</td><td>'+fmtTok(q.cache_read)+'</td><td>'+fmtTok(q.output)+'</td><td class="tc">'+usd(q.cost)+'</td></tr>'; }).join('')
     + '</tbody></table>';
 }
@@ -1846,7 +1862,7 @@ function hbars(rows, key, colorOf){
   if(!rows.length) return '<p class="hint">데이터 없음</p>';
   var max = Math.max.apply(null, rows.map(function(r){ return r.cost; })) || 1;
   return rows.slice(0, 8).map(function(r){
-    return '<div class="dt-hb"><span class="lbl">'+esc(key(r))+'</span><div class="dt-bar big"><i style="width:'+(r.cost/max*100)+'%;background:'+colorOf(r)+'"></i></div><span class="val">'+usd(r.cost)+'</span></div>';
+    return '<div class="dt-hb"><span class="lbl">'+esc(key(r))+estTag(r)+'</span><div class="dt-bar big"><i style="width:'+(r.cost/max*100)+'%;background:'+colorOf(r)+'"></i></div><span class="val">'+usd(r.cost)+'</span></div>';
   }).join('');
 }
 function detInsights(){
@@ -1863,9 +1879,10 @@ function renderDetail(){
   if(host.contains(document.activeElement) && document.activeElement.tagName==='INPUT') return;   // 입력 중엔 다시 그리지 않는다
   var a = acc(DET_LABEL);
   if(!DET){ host.innerHTML = detHead(a)+'<p class="hint dt-loading">불러오는 중…</p>'; return; }
+  var est = estLine(DET.estimated || {});
   var seg = '<span class="dt-seg"><button class="btn sm'+(DET_RANGE===24?' on':'')+'" data-range="24">24시간</button>'
           + '<button class="btn sm'+(DET_RANGE===168?' on':'')+'" data-range="168">7일</button></span>';
-  host.innerHTML = detHead(a) + detTiles(a) + detOrigin()
+  host.innerHTML = detHead(a) + detTiles(a) + (est ? '<p class="hint dt-foot">'+est+'</p>' : '') + detOrigin()
     + '<section class="panel"><div class="p-head"><h3>사용률 · 토큰 타임라인</h3><span class="hint">선 = '+detWinName()+' 사용률(조회 시점) · 막대 = 이 맥에서 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분) · 빗금 = 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
     + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'

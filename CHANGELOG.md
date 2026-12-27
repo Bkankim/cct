@@ -16,6 +16,13 @@
   checked 2026-12-27). Without their own entries they were silently priced as Opus 5 and Sonnet 5, so Opus 5.6
   was too high on every token type and Sonnet 5.6 on cache reads. On the next start, stored usage is re-priced
   in place, each row at its own model's price; other models' prices are unchanged.
+- **Dashboard: estimated prices are labelled.** A model without its own price entry is still priced at the closest
+  older version and still counted in every total, but the cost block and the account detail page now name it and
+  the price used, and its rows in the model table, model bars and request list say so. IDs that only add a date,
+  `-0`, `-latest` or `[1m]` are the same version and are not labelled. With no estimates the screen is unchanged.
+  Adding the price entry re-prices stored usage on the next start and removes the label. Opus 4.1 and Sonnet
+  4.5/4.6 got their own entries (same prices as before). Also fixed: a dated `claude-fable-5-2026...` ID was
+  priced as Fable 5.2.
 - **Dashboard: `CCT_DEFAULT_LABEL` reaches cct.** The server passes this one variable from its own environment to
   cct, so installs whose default label is not `main` no longer get a permanent `default: unresolved label`
   failure in diagnostics. Set it in the launchd plist's `EnvironmentVariables`. Nothing else is inherited.

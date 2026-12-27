@@ -6,6 +6,8 @@
 //   click: {id} 또는 {act, l, p}, tick: 2초 타이머를 몇 번 돌릴지, auto: 10분 주기 자동 조회를 한 번,
 //   tok: {기간: /api/tokens 응답}, open: 열려 있는 details('menu'|'strip'|'prov'|''), poll: 30초 자동 갱신을 한 번,
 //   days: 비용 기간 선택, toggle: 프로바이더 메뉴 toggle 이벤트, snap: 이 이름으로 화면 조각의 HTML 을 out.snaps 에 남긴다,
+//   row: 상세 화면에서 누를 세션 ID,
+//   acct: /api/account 응답(첫 단계에 주면 계정 a 의 상세 화면으로 연다),
 //   hold: true 면 이후 GET /api/state 응답을 붙잡고, false 면 붙잡은 응답을 보낸다
 const fs = require('fs');
 const vm = require('vm');
@@ -18,7 +20,7 @@ const stub = (() => {
   return p;
 })();
 const out = {toasts: [], posts: [], disabled: null, last: null, snaps: {}};
-let open = null, tok = null, provToggle = null, daysChange = null;   // open 이 null 이면 예전처럼 스텁이 답한다
+let open = null, tok = null, acct = null, provToggle = null, daysChange = null;   // open 이 null 이면 예전처럼 스텁이 답한다
 const clicks = {};                       // 요소 id(문서는 '') -> 클릭 처리기
 const els = {};
 function element(id){
@@ -63,6 +65,7 @@ const ctx = {
     }
     const td = /^\/api\/tokens\?days=(\d+)/.exec(path);
     if(td && tok) return reply(tok[td[1]], true);
+    if(acct && /^\/api\/account\?/.test(path)) return reply(/&session=/.test(path) ? {requests: acct.requests} : acct, true);
     if(path !== '/api/state') return new Promise(() => {});
     const r = JSON.parse(JSON.stringify(state));
     return hold ? new Promise(res => held.push(() => res(reply(r, true)))) : reply(r, true);
@@ -79,7 +82,8 @@ const flush = async () => { for(let i = 0; i < 40; i++) await new Promise(r => s
 (async () => {
   const steps = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
   const first = steps.shift();
-  state = first.state; tok = first.tok || null;
+  state = first.state; tok = first.tok || null; acct = first.acct || null;
+  if(acct) ctx.location.hash = '#/account/a';
   if('open' in first) open = first.open;
   vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx, {filename: 'app.js'});
   await flush();
@@ -97,6 +101,10 @@ const flush = async () => { for(let i = 0; i < 40; i++) await new Promise(r => s
       await flush();
       out.disabled = !!btn.disabled;
     }
+    if(step.row){                            // 상세의 세션 행을 눌러 요청 목록을 편다
+      const row = {getAttribute: () => step.row};
+      clicks.detail({target: {closest: sel => sel === 'tr.dt-row' ? row : null}}); await flush();
+    }
     if(step.poll){ [...timers.values()].filter(t => t.every === 30e3).forEach(t => t.fn()); await flush(); }
     if(step.days){ daysChange.call({value: String(step.days)}); await flush(); }
     if(step.toggle){ provToggle(); await flush(); }
@@ -105,8 +113,8 @@ const flush = async () => { for(let i = 0; i < 40; i++) await new Promise(r => s
       [...timers.values()].filter(t => t.every === 2e3).forEach(t => t.fn());
       await flush();
     }
-    if(step.snap) out.snaps[step.snap] = Object.fromEntries(['cards', 'providers', 'tok-body', 'kpi-30d'].map(
-      id => [id, String(element(id).innerHTML)]));
+    if(step.snap) out.snaps[step.snap] = Object.fromEntries(['cards', 'providers', 'tok-body', 'tok-models', 'cost-est', 'kpi-30d', 'detail'].map(
+      id => [id, String(element(id).innerHTML)]).concat([['cost-est-hidden', element('cost-est').hidden === true]]));
   }
   out.last = (/마지막 갱신 <b>([^<]*)/.exec(element('tmeta').innerHTML) || [])[1];
   process.stdout.write(JSON.stringify(out));

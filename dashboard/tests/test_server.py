@@ -1884,7 +1884,8 @@ def test_account_session_requests(client, app, tmp_path, pricing):
     assert body["requests"] == [{"at": t0 + 60, "model": "claude-known-1", "input": 10,
                                  "output": 5, "cache_create": 100, "cache_read": 1000,
                                  "cost": pytest.approx((10 * 3 + 5 * 15 + 100 * 3.75
-                                                        + 1000 * 0.3) / 1e6)}]
+                                                        + 1000 * 0.3) / 1e6),
+                                 "estimated_from": "claude-known"}]
     code, body = client.get("/api/account?label=main&session=bad/../x")
     assert code == 400
 
@@ -2158,6 +2159,7 @@ def test_fallback_accepts_existing_legacy_reserved_label(client, app):
     ("claude-opus-5-20260101", {"input": 10**6}, 5.0),
     ("claude-sonnet-5-5", {"cache_read": 10**6}, 0.1),
     ("claude-fable-5-2", {"output": 10**6}, 40.0),
+    ("claude-fable-5-20260301", {"output": 10**6}, 50.0),   # 날짜 앞자리를 5.2 의 2 로 읽지 않는다
     ("claude-opus-4-8", {"output": 10**6}, 25.0),
     ("claude-opus-4-1-20250805", {"input": 10**6}, 15.0),
     ("claude-haiku-5-5", {"input": 50_000, "cache_read": 40_000}, 0.0054),   # 10만 이하 기본 단가
@@ -2165,6 +2167,123 @@ def test_fallback_accepts_existing_legacy_reserved_label(client, app):
 ])
 def test_pricing_table_current_models(model, tokens, usd):
     assert srv.entry_cost(model, tokens, None) == pytest.approx(usd)
+
+
+@pytest.mark.parametrize("model,source", [
+    ("claude-opus-5-7", "claude-opus-5"),                 # 새 버전이 옛 항목으로 떨어졌다
+    ("claude-opus-5-7-20270301", "claude-opus-5"),
+    ("claude-opus-5-7[1m]", "claude-opus-5"),
+    ("claude-opus-5-10", "claude-opus-5"),
+    ("claude-opus-50", "claude-opus-5"),
+    ("claude-sonnet-4-7", "claude-sonnet-4"),
+    ("claude-opus-5-mini", "claude-opus-5"),              # 같은 버전으로 확인되지 않는 이름
+    ("claude-opus-5-6", None),
+    ("claude-haiku-4-5-20251001", None),                  # 날짜
+    ("claude-haiku-4-5@20251001", None),
+    ("claude-opus-4-20250514", None),
+    ("claude-fable-5-20260301", None),
+    ("claude-fable-5-20", "claude-fable-5-2"),
+    ("claude-opus-4-0", None),                            # 별칭
+    ("claude-sonnet-5-latest", None),
+    ("claude-opus-5-6[1m]", None),
+    ("claude-opus-4-1-20250805", None),                   # 공식 가격표에 자기 줄이 있는 옛 모델
+    ("claude-sonnet-4-5-20250929", None),
+    ("claude-sonnet-4-6", None),
+    ("claude-nova-1", None), ("gpt-6", None), ("", None),  # 단가 미상은 추정이 아니다
+])
+def test_estimated_from(model, source):
+    assert srv.estimated_from(model) == source
+
+
+def test_tokens_payload_marks_estimates_and_keeps_them_in_total(app):
+    today = datetime.date.today().isoformat()
+    tok = {"input": 10**6}
+    app.db.add_entries([(m, today, m, 10**6, 0, 0, 0, 0, srv.entry_cost(m, tok, None))
+                        for m in ("claude-opus-5-7", "claude-opus-5-6", "claude-nova-1")])
+    body = app._tokens_payload(30)
+    assert body["total"]["cost"] == pytest.approx(5.0 + 4.0)      # 옛 단가 금액도 합계에 남는다
+    assert body["total"]["unknown"] == 1
+    for rows in (body["models"], body["days"][0]["models"]):
+        assert {r["model"]: r.get("estimated_from") for r in rows} == {
+            "claude-opus-5-7": "claude-opus-5", "claude-opus-5-6": None, "claude-nova-1": None}
+
+
+def test_adding_price_entry_recosts_history_and_clears_estimate(app, tmp_path, monkeypatch):
+    today = datetime.date.today().isoformat()
+    model = "claude-opus-5-7"
+    app.db.add_entries([("x", today, model, 10**6, 0, 0, 0, 0, srv.entry_cost(model, {"input": 10**6}, None))])
+    app.db.meta_set("pricing_version", srv.pricing_version())
+    before = app._tokens_payload(30)
+    assert before["total"]["cost"] == pytest.approx(5.0)
+    assert before["models"][0]["estimated_from"] == "claude-opus-5"
+    monkeypatch.setitem(srv.PRICING, model, srv._p(3.0, 15.0, 0.1))
+    srv.TokenScanner(app.db, tmp_path / "none")                    # 다음 기동
+    after = app._tokens_payload(30)
+    assert after["total"]["cost"] == pytest.approx(3.0)
+    assert "estimated_from" not in after["models"][0]
+
+
+def test_account_marks_estimates(client, app, tmp_path):
+    now = srv.now_i()
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "s.jsonl", [
+        entry(iso(now - 60), "claude-opus-5-7", mid="a", rid="1", sessionId="s", cwd="/w/a"),
+        entry(iso(now - 50), "claude-opus-5-6", mid="b", rid="2", sessionId="s", cwd="/w/a")])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": now - 3600, "session_id": "s", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    scan_into(app, root)
+    want = {"claude-opus-5-7": "claude-opus-5", "claude-opus-5-6": None}
+    _, body = client.get("/api/account?label=main&days=7")
+    assert body["estimated"] == {"claude-opus-5-7": "claude-opus-5"}
+    assert {m["model"]: m.get("estimated_from") for m in body["models"]} == want
+    _, body = client.get("/api/account?label=main&days=7&session=s")
+    assert {r["model"]: r.get("estimated_from") for r in body["requests"]} == want
+
+
+def test_account_estimate_covers_month_cost_outside_days(client, app, tmp_path, monkeypatch):
+    # 이번 달 금액은 조회 기간보다 길 수 있다 - 기간 밖 추정 모델도 알린다
+    now = month_start_epoch() + 25 * 86400
+    monkeypatch.setattr(srv, "now_i", lambda: now)
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "s.jsonl", [
+        entry(iso(now - 20 * 86400), "claude-opus-5-7", mid="a", rid="1", sessionId="s", cwd="/w/a")])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": now - 21 * 86400, "session_id": "s", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    scan_into(app, root)
+    _, body = client.get("/api/account?label=main&days=1")
+    assert body["models"] == [] and body["plan"]["month_cost"] > 0
+    assert body["estimated"] == {"claude-opus-5-7": "claude-opus-5"}
+
+
+def test_account_estimate_covers_proxy_only_month_cost(client, app, tmp_path, monkeypatch):
+    now = month_start_epoch() + 25 * 86400
+    monkeypatch.setattr(srv, "now_i", lambda: now)
+    log = tmp_path / "proxy.jsonl"
+    write_proxy_log(log, [{"ts": now - 20 * 86400, "label": "main", "rid": "r", "device": "pc-one",
+                           "model": "claude-opus-5-7", "status": 200, "in": 1000, "out": 100}])
+    assert srv.proxy_ingest(app.db, log) == 1
+    _, body = client.get("/api/account?label=main&days=1")
+    assert body["models"] == [] and body["plan"]["month_cost"] > 0
+    assert body["estimated"] == {"claude-opus-5-7": "claude-opus-5"}
+
+
+@pytest.mark.parametrize("reset_after,shown", [(300, False), (900, True)])
+def test_account_estimate_only_for_amounts_on_screen(client, app, tmp_path, monkeypatch, reset_after, shown):
+    # 지난달 요청이라 그 창이 표에 남을 때만 화면의 금액에 든다(조회 시작 = 월초 + 600초)
+    ms = month_start_epoch()
+    monkeypatch.setattr(srv, "now_i", lambda: ms + 600 + 86400)
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "s.jsonl", [
+        entry(iso(ms - 1800), "claude-opus-5-7", mid="a", rid="1", sessionId="s", cwd="/w/a")])
+    write_sessions(tmp_path / "s.jsonl", [{"ts": ms - 3600, "session_id": "s", "label": "main", "source": "startup"}])
+    app.sessions_file = tmp_path / "s.jsonl"
+    scan_into(app, root)
+    app.db.record_usage("main", {"state": "ok", "windows": {
+        "5h": {"utilization": 0.2, "reset": ms + reset_after}}}, at=ms - 60)
+    _, body = client.get("/api/account?label=main&days=1")
+    assert body["plan"]["month_cost"] == 0 and body["models"] == []
+    assert any(w["cost"] > 0 for w in body["windows"]) is shown
+    assert body["estimated"] == ({"claude-opus-5-7": "claude-opus-5"} if shown else {})
 
 
 # ---------------------------------------------------------------- 외부 서비스 기록 폴더
