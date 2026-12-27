@@ -2,6 +2,10 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: prices for Opus 5.6 and Sonnet 5.6** (https://platform.claude.com/docs/en/about-claude/pricing,
+  checked 2026-12-27). Without their own entries they were silently priced as Opus 5 and Sonnet 5, so Opus 5.6
+  was too high on every token type and Sonnet 5.6 on cache reads. On the next start, stored usage is re-priced
+  in place, each row at its own model's price; other models' prices are unchanged.
 - **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards)
   start collection in the background and return at once, like the Antigravity card already did; other buttons
   stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,
