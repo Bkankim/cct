@@ -767,11 +767,11 @@ function renderTok(){
   }
   var T = TOK.total || zeroDay(), days = TOK.days || [], nowT = Date.now();
   var nums = costNums(TOK, TOK30, nowT);
-  if(TOK.scanning && !T.entries && !nums){
+  if(TOK.scanning && !T.entries){          // 고른 기간이 비어도 30일 숫자가 있으면 숫자는 남긴다
     var pr = TOK.progress || {};
-    host.innerHTML = '<div class="tok-note"><span class="spin"></span> 첫 스캔 중 ('+(pr.done||0)+'/'+(pr.total||0)+') - JSONL 파일을 읽고 있습니다</div>';
-    hostM.innerHTML = '<p class="hint">첫 스캔이 끝나면 표시됩니다</p>';
-    renderTokKpis(null, '첫 스캔 중'); return;
+    host.innerHTML = '<div class="tok-note"><span class="spin"></span> '+(nums ? '스캔 중' : '첫 스캔 중')+' ('+(pr.done||0)+'/'+(pr.total||0)+') - JSONL 파일을 읽고 있습니다</div>';
+    hostM.innerHTML = '<p class="hint">스캔이 끝나면 표시됩니다</p>';
+    renderTokKpis(nums, '첫 스캔 중'); motion(); return;
   }
   if(!days.length){
     host.innerHTML = '<p class="hint">'+(TOK.error ? '스캔 오류: '+esc(TOK.error)

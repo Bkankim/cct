@@ -343,7 +343,8 @@ body.write .acct.add{display:flex}
 #providers>.empty{grid-column:1/-1}
 #providers>.prov:only-child{max-width:460px}
 @media (min-width:1270px){#providers:has(>:nth-child(5)){--prov-min:400px}}
-@media (min-width:664px) and (max-width:1309px){#providers:has(>:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* 1325 = 네 칸 1276 + 여백 32 + 자리를 차지하는 스크롤바 약 17. 미디어 쿼리 폭에는 스크롤바가 들어간다 */
+@media (min-width:664px) and (max-width:1324px){#providers:has(>:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}}
 .plogo{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;color:var(--fg-2);flex:none}
 .plogo svg{width:16px;height:16px}
 .plogo.p-claude{color:#D97757} /* Claude 브랜드 원색 - 강조색과 분리 */
@@ -356,7 +357,7 @@ body.write .acct.add{display:flex}
 .prov-join .pname{font:600 15px/1.2 var(--font);color:var(--fg)}
 .prov-join .pvendor{font-size:11.5px;color:var(--fg-dim);margin-top:-4px}
 .prov-join .btn{margin-top:6px}
-.prov-join .perr{font-size:11.5px;color:var(--bad);line-height:1.45}
+.prov-join .perr{font-size:11.5px;color:var(--bad);line-height:1.45;overflow-wrap:anywhere}
 .prov-code{display:flex;gap:6px;width:100%;max-width:300px}
 .prov-code input{flex:1;min-width:0;height:26px;font:400 11.5px/1 var(--mono)}
 .prov-code input:focus{border-color:var(--line-strong);outline:none}

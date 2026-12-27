@@ -586,3 +586,35 @@ def test_header_time_ignores_failed_probe(tmp_path):
         acc["usage_at"] = int(time.time()) - age
     out = run_steps(tmp_path, [{"state": state}])
     assert out["last"].startswith("2시간 전")
+
+
+def test_auto_refresh_skips_only_open_menus(tmp_path):
+    def named(label, gpt):
+        s = st(gpt={"name": gpt})
+        s["accounts"] = [account(label, {})]
+        return s
+    snaps = run_steps(tmp_path, [
+        {"state": named("one", "P1"), "open": ""},
+        {"state": named("two", "P2"), "open": "strip", "poll": True, "snap": "strip"},
+        {"state": named("three", "P3"), "open": "menu", "poll": True, "snap": "menu"},
+        {"state": named("four", "P4"), "open": "prov", "poll": True, "snap": "prov"},
+        {"open": "", "toggle": True, "snap": "closed"}])["snaps"]
+    assert "two" in snaps["strip"]["cards"]               # 숨긴 계정 줄을 펼쳐 둬도 카드는 갱신된다
+    assert "two" in snaps["menu"]["cards"] and "three" not in snaps["menu"]["cards"]
+    assert "P3" in snaps["prov"]["providers"] and "P4" not in snaps["prov"]["providers"]
+    assert "P4" in snaps["closed"]["providers"]           # 미룬 갱신은 메뉴를 닫을 때 그린다
+
+
+def test_scan_progress_shows_when_period_is_empty(tmp_path):
+    day = {"date": time.strftime("%Y-%m-%d", time.localtime(time.time() - 20 * 86400)), "cost": 5, "entries": 1}
+    def tok(days, scanning):
+        return {"enabled": True, "scanning": scanning, "progress": {"done": 1, "total": 4}, "days": days,
+                "total": {"entries": len(days)}, "models": []}
+    def shown(days30, scanning):
+        t = {"7": tok([], scanning), "30": tok(days30, scanning)}
+        return run_steps(tmp_path, [{"state": st(), "open": "", "tok": t}, {"days": 7, "snap": "s"}])["snaps"]["s"]
+    busy, first, idle = shown([day], True), shown([], True), shown([day], False)
+    assert "스캔 중 (1/4)" in busy["tok-body"] and "첫 스캔" not in busy["tok-body"]
+    assert "$5" in busy["kpi-30d"]                        # 30일 숫자는 남는다
+    assert "첫 스캔 중 (1/4)" in first["tok-body"] and "$" not in first["kpi-30d"]
+    assert "집계된 사용 기록이 없습니다" in idle["tok-body"]
