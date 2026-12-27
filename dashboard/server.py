@@ -2773,6 +2773,8 @@ class App:
         self.fake = bool(getattr(cct, "fake", False))
         self.started_at = now_i()
         self.refreshing = False
+        self.refresh_started_at: int | None = None
+        self.refreshed_at: int | None = None   # 마지막 수집 완료 시각 - 화면이 낡음을 보인다
         self._refresh_lock = threading.Lock()
         self._snap_lock = threading.RLock()
         self._snap: tuple | None = None
@@ -3001,6 +3003,8 @@ class App:
             "live": live,
             "budget": self.state.budget_view(auto, self.next_auto_at),
             "refreshing": self.refreshing,
+            "refresh_started_at": self.refresh_started_at,
+            "refreshed_at": self.refreshed_at,
             "settings": self.state.settings_view(),
             "alerts": self.state.alerts_view(labels=[e["label"] for e in entries]),
             "providers": (self.providers.view() if self.providers is not None else [])
@@ -3108,9 +3112,28 @@ class App:
                     log.warning("알림 발송 실패")
 
     def _run_refresh(self, labels: list[str]) -> tuple[int, dict]:
+        """동기 실행 - 자동 갱신 스케줄러처럼 이미 뒤에서 도는 호출자용."""
         if not self._refresh_lock.acquire(blocking=False):
             return self._err(409, "busy", "이미 갱신이 진행 중입니다")
         self.refreshing = True
+        self.refresh_started_at = now_i()
+        return self._run_refresh_locked(labels)
+
+    def _start_refresh(self, labels: list[str]) -> bool:
+        """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 돌고 있으면 새로 시작하지 않는다.
+
+        갱신 버튼이 수집 완료를 기다리지 않는 것이 핵심이다. 화면은 state 의
+        refreshing 을 폴링하고, 완료 시각은 refreshed_at 으로 받는다.
+        """
+        if not self._refresh_lock.acquire(blocking=False):
+            return False
+        self.refreshing = True
+        self.refresh_started_at = now_i()
+        threading.Thread(target=self._run_refresh_locked, args=(labels,),
+                         name="manual-refresh", daemon=True).start()
+        return True
+
+    def _run_refresh_locked(self, labels: list[str]) -> tuple[int, dict]:
         try:
             futures = {label: self._pool.submit(self._probe_one, label) for label in labels}
             done = []
@@ -3124,6 +3147,7 @@ class App:
             self.state.save()
             return 200, {"refreshed": done}
         finally:
+            self.refreshed_at = now_i()
             self.refreshing = False
             self._refresh_lock.release()
 
@@ -3155,13 +3179,15 @@ class App:
         now = time.time()
         fresh = [l for l in targets if (now - self._last_probe.get(l, 0.0)) < COOLDOWN_SEC]
         targets = [l for l in targets if l not in fresh]
+        if self.refreshing:
+            # 이미 수집 중이면 중복으로 시작하지 않고 그 상태를 바로 돌려준다.
+            return self._ok({"started": False, "refreshing": True, "skipped": fresh})
         if not targets:
             return self._err(429, "too_soon",
                              "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(fresh)))
-        code, payload = self._run_refresh(targets)
-        if code != 200:
-            return code, payload
-        return self._ok({"refreshed": payload["refreshed"], "skipped": fresh})
+        started = self._start_refresh(targets)
+        return self._ok({"started": started, "refreshing": True,
+                         "targets": targets, "skipped": fresh})
 
     def api_check(self, body: dict) -> tuple[int, dict]:
         label, err = self._require_label(body)
@@ -3943,28 +3969,28 @@ class App:
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
         """연결된 프로바이더의 사용량 재조회. 메타데이터 조회만이라 사용량을 소비하지 않는다.
 
-        agy 는 몇 초가 걸리므로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
+        agy 와 마찬가지로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
         다시 읽고, 결과와 오류는 그 칸의 usage·usage_error 로 받는다.
         """
         pid = body.get("provider")
         if self.agy is not None and pid in (None, pv.AGY_ID):
             self.agy.refresh(force=body.get("force") is True)   # 빈 요청으로 60초 간격을 건너뛰지 못한다
             if pid is not None:
-                return self._ok()
+                return self._ok({"started": True, "refreshing": True})
         if self.providers is None:
             return self._err(503, "providers_off", "프로바이더 추적이 꺼져 있습니다")
         if pid is not None and (not isinstance(pid, str) or pid not in pv.PROVIDER_IDS):
             return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
-        t0 = time.monotonic()
+
+        def done(error, ms: int) -> None:
+            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms)
+
         try:
-            self.providers.refresh_usage(pid, force=bool(body.get("force", True)))
+            started = self.providers.start_refresh_usage(
+                pid, force=bool(body.get("force", True)), on_done=done)
         except pv.ProviderError as exc:
-            self.state.log_add("provider usage %s" % (pid or "all"), 1,
-                               int((time.monotonic() - t0) * 1000))
             return self._provider_err(exc)
-        self.state.log_add("provider usage %s" % (pid or "all"), 0,
-                           int((time.monotonic() - t0) * 1000))
-        return self._ok()
+        return self._ok({"started": started, "refreshing": True})
 
     def _tokens_payload(self, days: int) -> dict:
         rows = self.db.tokens_report(days)

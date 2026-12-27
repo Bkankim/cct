@@ -622,6 +622,7 @@ class ProviderManager:
         self._sessions: dict[str, LoginSession] = {}
         self._lock = threading.Lock()
         self._last_fetch: dict[str, float] = {}
+        self._refreshing: set[str] = set()   # 조회 중인 칸 - 화면이 폴링으로 완료를 본다
 
     # -- 조회
     def view(self) -> list[dict]:
@@ -637,6 +638,7 @@ class ProviderManager:
                 "name": self._name(pid),
                 "vendor": spec.get("vendor", ""),
                 "connected": connected,
+                "refreshing": pid in self._refreshing,
                 "login_pending": bool(session and session.alive),
                 "login_error": session.error if session and session.done.is_set() else None,
             }
@@ -738,26 +740,66 @@ class ProviderManager:
         if first is not None:
             raise first
 
+    def start_refresh_usage(self, provider: str | None = None, force: bool = False,
+                            on_done=None) -> bool:
+        """사용량 조회를 뒤에서 시작만 하고 바로 돌아온다(agy 와 같은 방식).
+
+        이미 조회 중인 칸은 새로 실행하지 않는다. 시작했으면 True, 이미 돌고 있거나
+        연결된 칸이 없으면 False. 명시한 칸이 미연결이면 동기로 거절한다.
+        결과와 오류는 칸의 usage·usage_error 로 받는다.
+        """
+        if provider is not None:
+            spec = self._spec(provider)
+            if not self.store.get(provider).get("access"):
+                raise ProviderError("not_connected",
+                                    "%s 는 연결되어 있지 않습니다" % spec["name"])
+            targets = [provider]
+        else:
+            targets = [p for p in self.slots if self.store.get(p).get("access")]
+        if not targets or all(p in self._refreshing for p in targets):
+            return False
+
+        def run() -> None:
+            t0 = time.monotonic()
+            error = None
+            try:
+                self.refresh_usage(provider, force=force)
+            except ProviderError as exc:
+                error = exc               # 칸마다 usage_error 로 이미 기록됐다
+            if on_done is not None:
+                on_done(error, int((time.monotonic() - t0) * 1000))
+
+        threading.Thread(target=run, name="provider-refresh", daemon=True).start()
+        return True
+
     def _refresh_one(self, provider: str, force: bool) -> None:
         spec = self._spec(provider)
         rec = self.store.get(provider)
         if not rec.get("access"):
             raise ProviderError("not_connected", "%s 는 연결되어 있지 않습니다" % spec["name"])
-        last = self._last_fetch.get(provider, 0.0)
-        if not force and time.monotonic() - last < USAGE_COOLDOWN_SEC:
-            return
-        self._last_fetch[provider] = time.monotonic()
+        with self._lock:
+            if provider in self._refreshing:
+                return                    # 같은 칸 중복 조회는 한 번으로 합친다
+            self._refreshing.add(provider)
         try:
-            cred = self._ensure_fresh(provider, spec, rec)
-            usage = self.fetchers[self._kind(provider)](cred)
-        except ProviderError as exc:
-            self.store.update(provider, usage_error={
-                "code": exc.code, "message": exc.message, "at": now_i()})
-            raise
-        fields: dict[str, Any] = {"usage": usage, "usage_at": now_i(), "usage_error": None}
-        if usage.get("email") and not rec.get("email"):
-            fields["email"] = usage["email"]
-        self.store.update(provider, **fields)
+            last = self._last_fetch.get(provider, 0.0)
+            if not force and time.monotonic() - last < USAGE_COOLDOWN_SEC:
+                return
+            self._last_fetch[provider] = time.monotonic()
+            try:
+                cred = self._ensure_fresh(provider, spec, rec)
+                usage = self.fetchers[self._kind(provider)](cred)
+            except ProviderError as exc:
+                self.store.update(provider, usage_error={
+                    "code": exc.code, "message": exc.message, "at": now_i()})
+                raise
+            fields: dict[str, Any] = {"usage": usage, "usage_at": now_i(), "usage_error": None}
+            if usage.get("email") and not rec.get("email"):
+                fields["email"] = usage["email"]
+            self.store.update(provider, **fields)
+        finally:
+            with self._lock:
+                self._refreshing.discard(provider)
 
     def _ensure_fresh(self, provider: str, spec: dict, rec: dict) -> dict:
         if rec.get("expires", 0) - REFRESH_SKEW_SEC > now_i():
@@ -811,7 +853,8 @@ class FakeProviderManager(ProviderManager):
             connected = self._connected.get(pid, False)
             item = {"id": pid, "kind": self._kind(pid), "name": self._name(pid),
                     "vendor": spec.get("vendor", ""),
-                    "connected": connected, "login_pending": False, "login_error": None}
+                    "connected": connected, "refreshing": False,
+                    "login_pending": False, "login_error": None}
             if connected:
                 item.update({
                     "email": fx.get("email"),
@@ -849,6 +892,12 @@ class FakeProviderManager(ProviderManager):
 
     def refresh_usage(self, provider: str | None = None, force: bool = False) -> None:
         return None
+
+    def start_refresh_usage(self, provider: str | None = None, force: bool = False,
+                            on_done=None) -> bool:
+        if provider is not None:
+            self._kind(provider)
+        return True                       # 픽스처는 이미 최신 값이다
 
     def close(self) -> None:
         return None

@@ -129,6 +129,7 @@ function toView(st){
     },
     budget: st.budget || {},
     refreshing: !!st.refreshing,
+    refreshedAt: ms(st.refreshed_at),   // 마지막 수집 완료 시각 - 낡은 값을 새것처럼 보이지 않게
     settings: st.settings || {},
     alerts: st.alerts ? {active: st.alerts.active || [], events: st.alerts.events || []}
                       : {active: [], events: []},
@@ -271,6 +272,7 @@ function renderTop(){
   el('conn').innerHTML = '<i class="dot '+(sv.fake?'fake':'live')+'"></i><span>'+(sv.fake?'픽스처 모드':'실계정 연결')
     + '</span><span class="bind">'+esc(sv.bind||'-')+(sv.version?' v'+esc(sv.version):'')+'</span>';
   var probed = S.accounts.filter(function(a){ return a.probeAt; }).map(function(a){ return a.probeAt; });
+  if(S.refreshedAt) probed.push(S.refreshedAt);
   var last = probed.length ? Math.max.apply(null, probed) : null;
   var n = S.accounts.filter(function(a){ return a.token; }).length;
   var perDay = b.auto_min ? Math.round(n * (24*60/b.auto_min)) : 0;
@@ -574,6 +576,7 @@ function provCard(p){
   if(!p.connected) return provJoinCard(p);
   var u = p.usage || null, w = (u && u.windows) || {};
   var badges = '';
+  if(p.refreshing) badges += '<span class="badge"><span class="spin" aria-hidden="true"></span>조회 중</span>';
   if(u && u.plan) badges += '<span class="badge acc">'+esc(u.plan)+'</span>';
   if(p.usage_error) badges += '<span class="badge bad" title="'+esc(p.usage_error.message||'')+'">조회 실패</span>';
   var body, gpt = provKind(p)==='openai';
@@ -593,7 +596,7 @@ function provCard(p){
     + (p.email ? '<span class="mi">계정 <b>'+esc(p.email)+'</b></span>' : '')
     + '</div>';
   var act = '<div class="ac-act">'
-    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터 조회만 - 사용량 소비 0">갱신</button>'
+    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터 조회만 - 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button>'
     + '<button class="btn sm ghost" data-act="prov-logout" data-p="'+esc(p.id)+'" data-n="'+esc(p.name)+'">연결 해제</button>'
     + '</div>';
   return '<article class="acct prov t c2"><div class="ac-head">'+provLogo(provKind(p))
@@ -651,6 +654,32 @@ function startAgyPoll(){
     if(!busy) load(true).catch(function(){});
   }, 2e3);
 }
+var refreshPoll = null, refreshLabel = null, refreshCheck = null;
+function startRefreshPoll(label, check){
+  refreshLabel = label; refreshCheck = check;
+  var ticks = 0;
+  clearInterval(refreshPoll);
+  refreshPoll = setInterval(function(){
+    if(!busy) load(true).catch(function(){});
+    if(refreshCheck && refreshCheck() && ++ticks <= 60) return;   // 최대 2분
+    clearInterval(refreshPoll); refreshPoll = null;
+    loadHist();
+    if(refreshLabel) toast(ticks > 60 ? refreshLabel+' 결과를 확인하지 못했습니다'
+                                      : refreshLabel+' 완료', ticks > 60);
+    refreshLabel = null; refreshCheck = null;
+  }, 2e3);
+}
+// 갱신 버튼은 수집 완료를 기다리지 않는다 - act() 의 전역 busy 를 잡지 않아 다른 버튼도 쓸 수 있다.
+function refreshAct(btn, label, fn, check){
+  if(btn) btn.disabled = true;
+  return fn().then(function(res){
+    if(res && res.state){ RAW = res.state; S = toView(res.state); render(); }
+    startRefreshPoll(label, check);
+  }).catch(function(e){
+    if(btn) btn.disabled = false;
+    toast(label+' 실패: '+e.message, true);
+  });
+}
 function provAutoRefresh(){
   if(!S || S.server.fake) return;
   function old(p){ return !p.usage_at || Date.now()-ms(p.usage_at) > PROV_STALE_MS; }
@@ -659,7 +688,10 @@ function provAutoRefresh(){
   // agy 만 낡았으면(미설치·로그인 안 됨이면 늘 그렇다) GPT·Grok 은 다시 부르지 않는다.
   if(!others && !(agy && old(agy))) return;
   api('/api/providers/refresh', others ? {force:false} : {provider:'agy', force:false}).catch(function(){})   // 한 칸이 실패해도 agy 는 돌고 있다
-    .then(function(){ return load(true); }).then(startAgyPoll).catch(function(){});
+    .then(function(){ return load(true); })
+    .then(function(){ startRefreshPoll(null, function(){
+      return S && S.providers.some(function(p){ return p.refreshing; }); }); })
+    .catch(function(){});
 }
 
 function renderTimeline(){
@@ -1294,7 +1326,9 @@ document.addEventListener('click', function(e){
   if(a==='prov-refresh'){
     var pid2 = b.getAttribute('data-p');
     if(pid2==='agy') return agyRefresh(b);
-    return act(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); });
+    return refreshAct(b, '사용량 갱신', function(){ return api('/api/providers/refresh', {provider: pid2, force: true}); },
+      function(){ var p = S && S.providers.filter(function(x){ return x.id === pid2; })[0];
+                  return !!(p && p.refreshing); });
   }
   if(a==='prov-cancel'){
     // 진행 중 로그인만 끝낸다(미연결 칸이라 지울 토큰이 없다). 같은 콜백 포트를 쓰는 다른 칸이 풀린다.
@@ -1308,7 +1342,8 @@ document.addEventListener('click', function(e){
   }
   if(a==='copy'){ copy('cct '+l); return; }
   if(a==='fb-force'){ if(writeOn()) openSwitch(l); return; }
-  if(a==='usage') return act(b, l+' 갱신', function(){ return api('/api/refresh', {label:l}); }).then(loadHist);
+  if(a==='usage') return refreshAct(b, l+' 갱신', function(){ return api('/api/refresh', {label:l}); },
+    function(){ return !!(S && S.refreshing); });
   if(a==='check') return act(b, l+' 점검', function(){ return api('/api/check', {label:l}); });
   if(a==='use') return switchTo(b, l, '/api/use');
   if(a==='rename'){
@@ -1375,7 +1410,8 @@ document.addEventListener('submit', function(e){
   act(btn, l+' 등록', function(){ return api('/api/add', body); }).then(function(){ body.token=null; el('add-label').value=''; });
 });
 el('btn-refresh').addEventListener('click', function(){
-  act(this, '전체 갱신', function(){ return api('/api/refresh', {all:true}); }).then(loadHist);
+  refreshAct(this, '전체 갱신', function(){ return api('/api/refresh', {all:true}); },
+    function(){ return !!(S && S.refreshing); });
 });
 el('btn-off').addEventListener('click', function(){
   closeMenus(null);

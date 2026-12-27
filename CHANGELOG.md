@@ -2,6 +2,7 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards) start collection in the background and return at once, like the Antigravity card already did; the page polls `state` and applies the result when it lands, and other buttons stay usable meanwhile. Pressing refresh again while a collection is running does not start a second one. `state` now carries `refresh_started_at` and `refreshed_at` (last completed collection), and the header shows that completion time so stale values never look fresh.
 - **Dashboard: new color roles.** Surfaces and text are neutral dark gray. The primary color (sky) marks the
   active account and main actions, the secondary color (lavender) data and the normal state (usage bars, cost
   bars, the 5h line), and yellow and red warning and critical. Charts that compare two series use sky for the
