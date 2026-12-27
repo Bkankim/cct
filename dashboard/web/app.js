@@ -1,18 +1,20 @@
 'use strict';
 // cct 대시보드 프론트 - /api/state 를 폴링해 렌더하고, 버튼은 실제 엔드포인트를 호출한다.
-// 표시 로직(추천 계정·중복 판정·게이지)은 클라이언트, 사실은 서버가 내려준다.
+// 표시 로직(중복 판정·게이지)은 클라이언트, 사실은 서버가 내려준다.
 // 2026-09-16 Beszel 계열 UI 리팩터링: API·뷰모델·액션 계약은 그대로, 렌더만 교체했다.
-// 2026-10-23 Bento 그리드: 히어로 타일(비용·알림·추천·리셋 임박·진단 요약)을 더하고, 모션은 값이 바뀐 요소에만 건다.
+// 2026-10-23 Bento 그리드: 모션은 값이 바뀐 요소에만 건다.
+// 2026-12-27 메인 정리: 계정 카드 → 프로바이더 → 비용 → 접힌 상세. 진단은 문제가 있을 때만 한 줄로 보인다.
 (function(){
 var M = 60e3, H = 3600e3, D = 86400e3;
 var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use','fallback','proxy'];
-var WARN_AT = 65, CRIT_AT = 90;   // 사용률 임계 기본값 - 서버 settings 가 단일 출처(색·배지·알림 공용)
+var WARN_AT = 65, CRIT_AT = 90;   // 사용률 임계 기본값 - 서버 settings 가 단일 출처(색·배지·macOS 알림 공용)
 var S = null;          // 뷰모델
 var RAW = null;        // 마지막 /api/state 원본
 var HIST = null;       // /api/history 시리즈 {라벨: [[at,u5,u7,uf],...]}
 var HIST_HOURS = 24;   // 스파크라인 범위(시간)
 var TOK = null;        // 마지막 /api/tokens 응답
-var TOK_DAYS = 30;     // 토큰 집계 기간(일)
+var TOK_DAYS = 30;     // 토큰 집계 기간(일) - 차트와 모델 표
+var TOK30 = null;      // 비용 숫자용 30일 응답 - 기간이 30일보다 짧을 때만 따로 받는다
 var tokTimer = null;   // 스캔 중 3초 폴링 타이머
 var busy = false;
 
@@ -25,7 +27,6 @@ function remaining(ts){ var diff=ts-Date.now(); if(diff<=0) return '지남'; var
 function resetText(ts, withDate){ if(!ts) return '리셋 -'; return remaining(ts)+' · '+clock(ts, withDate); }
 function ago(ts){ if(!ts) return '-'; var s=Math.round((Date.now()-ts)/1000); if(s<60) return s+'초 전'; if(s<3600) return Math.round(s/60)+'분 전'; return Math.round(s/3600)+'시간 전'; }
 function pct(u){ return (u===null||u===undefined) ? '-' : Math.round(u*100)+'%'; }
-function fmtDur(ms){ if(ms<M) return '방금'; var d=Math.floor(ms/D), h=Math.floor(ms%D/H), m=Math.floor(ms%H/M); if(d>0) return d+'d'+h+'h'; if(h>0) return h+'h'+m+'m'; return m+'m'; }
 function fmtTok(n){ n=n||0; if(n>=1e9) return (n>=1e10?Math.round(n/1e9):(n/1e9).toFixed(1))+'B'; if(n>=1e6) return (n>=1e7?Math.round(n/1e6):(n/1e6).toFixed(1))+'M'; if(n>=1e3) return (n>=1e4?Math.round(n/1e3):(n/1e3).toFixed(1))+'K'; return String(Math.round(n)); }
 function usd(v){ v=v||0; return '$'+(v>=100 ? v.toFixed(0) : v.toFixed(2)); }
 function dstr(ts){ var d=new Date(ts); return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()); }
@@ -37,9 +38,9 @@ function writeOn(){ return el('chk-write').checked; }
 
 // ── 모션 - 값이 바뀐 요소에만 재생한다 ─────────────────────────────
 // 렌더가 innerHTML 재빌드라 CSS 전환이 저절로 걸리지 않는다. 키별 직전 값을 기억해 두고
-// 달라진 요소에만 바 전환·카운트업·스파크 draw-on·배지 bump 를 건다. 60초 재렌더처럼
+// 달라진 요소에만 바 전환·카운트업·스파크 draw-on 을 건다. 60초 재렌더처럼
 // 값이 그대로면 아무것도 움직이지 않는다. 처음 보는 키는 0 에서 출발한다(늦게 오는 응답도 같은 연출).
-// 키는 영역 접두사(h: 히어로 · t: 토큰 · a: 계정 · p: 프로바이더)로 나눠 라벨과 겹치지 않게 한다.
+// 키는 영역 접두사(t: 토큰 · a: 계정 · p: 프로바이더)로 나눠 라벨과 겹치지 않게 한다.
 var PREV = {};
 var introDone = false, motionQ = false;
 function reduced(){ return !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches); }
@@ -90,12 +91,6 @@ function runMotion(){
     PREV[k] = sig;
     if(!calm && from!==sig) n.classList.add('draw');
   });
-  // 개수 배지: 늘었을 때만 bump
-  each(root, '[data-bump]', function(n){
-    var k = 'u:'+n.getAttribute('data-bump'), to = +n.getAttribute('data-nv'), from = PREV[k];
-    PREV[k] = to;
-    if(!calm && from!==undefined && to>from) n.classList.add('bump');
-  });
   // 첫 로드 1회 - 타일이 차례로 들어온다
   if(!introDone){
     introDone = true;
@@ -130,9 +125,6 @@ function toView(st){
     budget: st.budget || {},
     refreshing: !!st.refreshing,
     settings: st.settings || {},
-    alerts: st.alerts ? {active: st.alerts.active || [], events: st.alerts.events || []}
-                      : {active: [], events: []},
-    live: null,
     providers: st.providers || [],
     doctor: (st.doctor && st.doctor.items) || [],
     log: (st.log||[]).map(function(x){ return {at:ms(x.at), cmd:x.cmd, rc:x.rc, ms:x.ms}; }),
@@ -153,16 +145,7 @@ function toView(st){
     })
   };
   v.accounts = sortByCardOrder(v.accounts, v.settings.card_order);
-  if(st.live){
-    v.live = {
-      at: ms(st.live.at), stale: !!st.live.stale, label: st.live.label_guess || v.status.active,
-      known: !!st.live.label_guess,   // 세션 훅으로 라벨이 확인됐는지 - 아니면 위 label 은 활성 라벨 추정
-
-      model: st.live.model || '-', ctx: st.live.context_pct, cost: st.live.cost_usd,
-      fiveH: st.live.five_hour || null, sevenD: st.live.seven_day || null
-    };
-  }
-  // 임계값은 서버 설정이 단일 출처 - 미터 색·카드 배지·알림 스트립이 같은 값을 쓴다.
+  // 임계값은 서버 설정이 단일 출처 - 미터 색과 카드 배지가 같은 값을 쓴다.
   if(typeof v.settings.alert_warn === 'number') WARN_AT = v.settings.alert_warn;
   if(typeof v.settings.alert_crit === 'number') CRIT_AT = v.settings.alert_crit;
   // 미터 트랙의 임계 눈금도 같은 값을 따른다
@@ -181,8 +164,13 @@ function sortByCardOrder(list, order){
   }).map(function(x){ return x.a; });
 }
 
+// 활성 계정을 맨 앞에 둔다. 화면에서만 옮기고 저장한 카드 순서(S.accounts)는 그대로다 -
+// 전환할 때마다 저장 순서가 바뀌면 안 된다.
+function activeFirst(list){
+  return list.filter(function(a){ return a.isActive; }).concat(list.filter(function(a){ return !a.isActive; }));
+}
+
 // 병목 창 기준 점수: 정의된 모든 창(5h/7d/7f) 중 가장 높은 사용률.
-// 5h 만 보면 7d 가 97% 인 계정을 추천하는 오판이 나온다(실측).
 function headroom(a){
   var u = -1;
   [a.w5, a.w7, a.wf].forEach(function(w){
@@ -190,20 +178,6 @@ function headroom(a){
   });
   return u;
 }
-function recommend(){
-  var active = acc(S.status.active), ak = active ? fpKey(active) : null;
-  var c = S.accounts.filter(function(a){
-    if(a.hidden || !a.token || !a.ok || !a.w5 || !a.w7) return false;
-    if(a.w5.u===null || a.w7.u===null) return false;
-    // 어느 창이든 rejected 면 제외
-    if([a.w5,a.w7,a.wf].some(function(w){ return w && w.s==='rejected'; })) return false;
-    return true;
-  });
-  c = c.filter(function(a){ return !(ak && fpKey(a)===ak && a.label!==S.status.active); });
-  c.sort(function(x,y){ return (headroom(x)-headroom(y)) || (x.w5.u-y.w5.u); });
-  return c[0] || null;
-}
-
 // ── 렌더 조각 ─────────────────────────────────────────────────────
 // 사용률 임계값 3색: 65 미만 여유, 65~89 주의, 90 이상 위험.
 function fillClass(p, w){ if(w && w.s==='rejected') return 'c'; if(p>=CRIT_AT) return 'c'; if(p>=WARN_AT) return 'w'; return ''; }
@@ -269,17 +243,15 @@ function sparkline(label){
 function renderTop(){
   var sv = S.server||{}, b = S.budget||{};
   el('conn').innerHTML = '<i class="dot '+(sv.fake?'fake':'live')+'"></i><span>'+(sv.fake?'픽스처 모드':'실계정 연결')
-    + '</span><span class="bind">'+esc(sv.bind||'-')+(sv.version?' v'+esc(sv.version):'')+'</span>';
+    + '</span>';
   // 실패한 조회도 시각(probeAt)은 남는다 - 값을 실제로 받은 시각만 "마지막 갱신"으로 보인다
   var probed = S.accounts.filter(function(a){ return a.ok && a.probeAt; }).map(function(a){ return a.probeAt; });
   var last = probed.length ? Math.max.apply(null, probed) : null;
   var n = S.accounts.filter(function(a){ return a.token; }).length;
   var perDay = b.auto_min ? Math.round(n * (24*60/b.auto_min)) : 0;
-  el('tmeta').innerHTML =
-      '<span class="item">마지막 갱신 <b>'+(last ? ago(last)+' '+clock(last,false) : '없음')+'</b></span>'
-    + '<span class="item'+((b.usage_probes||0)+(b.check_probes||0) ? ' hot' : '')+'" title="usage 프로브는 실제 요청이라 사용량을 소비합니다">'
-    + '오늘 프로브 <b>'+((b.usage_probes||0)+(b.check_probes||0))+'회 · '+(b.est_tokens||0)+' tok</b></span>'
-    + '<span class="item">'+(b.auto_min ? '자동 '+b.auto_min+'분'+(perDay ? ' <b>하루 '+perDay+'회</b>' : ' <b>대상 없음</b>') : '자동 갱신 <b>끔</b>')+'</span>';
+  el('tmeta').innerHTML = '<span class="item">마지막 갱신 <b>'+(last ? ago(last)+' '+clock(last,false) : '없음')+'</b></span>';
+  el('probe-info').innerHTML = '오늘 프로브 <b>'+((b.usage_probes||0)+(b.check_probes||0))+'회 · '+(b.est_tokens||0)+' tok</b> · '
+    + (b.auto_min ? '자동 '+b.auto_min+'분'+(perDay ? ' <b>하루 '+perDay+'회</b>' : ' <b>대상 없음</b>') : '자동 갱신 <b>끔</b>');
   var sel = el('sel-auto'); if(String(b.auto_min) !== sel.value) sel.value = String(b.auto_min===undefined?0:b.auto_min);
   var rb = el('btn-refresh');
   rb.disabled = !!S.refreshing;
@@ -287,105 +259,30 @@ function renderTop(){
   el('cards-hint').innerHTML = '<code>cct usage --all</code> · 사용률 '+WARN_AT+'% 이상 ▲ 주의, '+CRIT_AT+'% 이상 ■ 위험';
 }
 
-// 활성 계정 2x2 타일. 큰 숫자는 대화 중인 statusline 값이 우선이고, 없으면 활성 계정의 마지막 프로브다.
-// statusline 이 stale 이거나 이 계정 세션으로 확인되지 않으면 숫자에 쓰지 않는다
-// (오래된 값이 더 최신 프로브를 덮지 않게). 세션 정보는 출처 라벨을 밝혀 그대로 보인다.
-function abBig(key, lw, w){
-  var u = null, r = null, src = '';
-  if(lw && lw.used_percentage!==undefined && lw.used_percentage!==null){ u = lw.used_percentage; r = lw.resets_at ? ms(lw.resets_at) : null; src = 'statusline'; }
-  else if(w && w.u!==null && w.u!==undefined){ u = w.u*100; r = w.r; src = '마지막 프로브'; }
-  if(u===null) return '<div class="k"><span class="kk">'+key+'</span><span class="big na">-</span><span class="sub">미확인</span></div>';
-  var p = Math.round(u), rej = w && w.s==='rejected';
-  return '<div class="k '+(rej ? 'bad' : toneOf(p))+'" title="'+esc(key+' '+p+'% · '+src+' 기준')+'"><span class="kk">'+key+(rej?' 차단':'')+'</span>'
-    + '<span class="big" data-nk="h:'+key+'" data-nv="'+p+'" data-nf="pct">'+p+'%</span>'
-    + '<span class="sub">'+(r ? esc(resetText(r, key==='7d')) : '리셋 -')+'</span></div>';
-}
-function renderActiveBar(){
-  var bar = el('activebar'), st = S.status, a = acc(st.active), L = S.live;
-  // 활성 라벨이 있고 statusline 세션 라벨이 그와 같을 때만 내 값이다
-  var mine = !!(L && L.known && st.active && L.label===st.active);
-  var useLive = mine && !L.stale;
-  var badges = '';
-  if(a){
-    if(a.isDefault) badges += '<span class="badge">기본</span>';
-    badges += '<span class="badge">sticky '+esc(st.sticky)+'</span>';
-  } else if(!st.active){
-    badges += '<span class="badge">기본 '+esc(st.def||'-')+' 로 실행</span>';
-  }
-  var src = L
-    ? '<span class="'+(L.stale?'warn':'')+'" title="Claude Code statusline 캐시 · 프로브 0회">'+(mine ? '' : (L.known ? esc(L.label)+' 세션 · ' : '세션 라벨 미상 · '))+(L.stale?'stale ':'')+ago(L.at)+'</span>'
-    : '<span>statusline 캐시 없음</span>';
-  var ctx = (L && L.ctx!==null && L.ctx!==undefined) ? L.ctx : null;
-  bar.className = 't c2 r2 activebar' + (st.active ? '' : ' none');
-  bar.innerHTML = '<div class="cap"><span>활성 계정</span>'+src+'</div>'
-    + '<div class="ab-head"><span class="ab-name">'+esc(st.active || '없음')+'</span>'+badges+'</div>'
-    + '<div class="duo">'+abBig('5h', useLive && L.fiveH, a && a.w5)+abBig('7d', useLive && L.sevenD, a && a.w7)+'</div>'
-    + '<div class="ab-kv push"><span>모델</span><b>'+esc(L ? L.model : '-')+'</b>'
-    + '<span>세션 비용</span><b>'+(L ? '$'+(L.cost||0).toFixed(2) : '-')+'</b>'
-    + '<span>컨텍스트</span><b>'+(ctx===null ? '-' : ctx+'%')+'</b></div>'
-    + '<div class="ctx" title="컨텍스트 사용률"><i data-bk="h:ctx" style="width:'+(ctx===null ? 0 : Math.min(100, ctx))+'%"></i></div>';
-}
-function renderRec(){
-  var host = el('kpi-rec'), st = S.status, r = recommend();
-  var cap = '<div class="cap"><span>추천 전환</span>';
-  if(!r){
-    host.innerHTML = cap+'</div><div class="mid na">없음</div><span class="sub">프로브된 계정이 없거나 모두 소진·무효입니다</span>';
-    return;
-  }
-  var top = Math.round(headroom(r)*100), tone = toneOf(top);
-  cap += '<span class="chip '+tone+'">'+(tone==='ok' ? '여유' : tone==='warn' ? '주의' : '위험')+'</span></div>';
-  if(r.label === st.active){
-    host.innerHTML = cap+'<div class="mid">'+esc(r.label)+'</div><span class="sub">현재 계정이 가장 여유롭습니다 · 병목 '+pct(headroom(r))+'</span>';
-    return;
-  }
-  host.innerHTML = cap
-    + '<div class="mid">'+esc(r.label)+' <span class="sub">병목 '+pct(headroom(r))+' · 5h '+pct(r.w5.u)+' / 7d '+pct(r.w7.u)+'</span></div>'
-    + '<div class="row push"><button class="btn ghost sm" data-act="copy" data-l="'+esc(r.label)+'" title="cct '+esc(r.label)+'">복사</button>'
-    + '<button class="btn accent sm" data-act="use" data-l="'+esc(r.label)+'">'+esc(r.label)+' 로 전환</button></div>';
-}
-function renderKpiAlerts(){
-  var act = (S.alerts && S.alerts.active) || [];
-  var n = act.length, nc = act.filter(function(x){ return x.level==='crit'; }).length;
-  el('kpi-alerts').innerHTML = '<div class="cap"><span>알림</span></div>'
-    + '<span class="count '+(n ? (nc ? 'bad' : 'warn') : 'ok')+'" data-bump="h:alerts" data-nv="'+n+'">'+n+'</span>'
-    + '<span class="sub push">'+(n ? '위험 '+nc+' · 주의 '+(n-nc) : '임계 초과 없음')+'</span>';
-}
-// 가장 가까운 리셋 하나. 링은 그 창이 얼마나 지났는지(5h 또는 7d 중 경과 비율)다.
-function renderKpiReset(){
-  var now = Date.now(), best = null;
-  S.accounts.forEach(function(a){
-    if(a.hidden || !a.token || !a.ok) return;
-    [['5h',a.w5,5*H],['7d',a.w7,7*D],['7f',a.wf,7*D]].forEach(function(p){
-      var w = p[1]; if(!w || !w.r || w.r<=now) return;
-      if(!best || w.r<best.r) best = {l:a.label, k:p[0], r:w.r, dur:p[2]};
-    });
-  });
-  var host = el('kpi-reset'), cap = '<div class="cap"><span>리셋 임박</span></div>';
-  if(!best){ host.innerHTML = cap+'<div class="mid na">-</div><span class="sub">프로브된 창이 없습니다</span>'; return; }
-  var frac = Math.max(0, Math.min(1, 1-(best.r-now)/best.dur)), C = 113.1;
-  host.innerHTML = cap + '<div class="rrow push" title="'+esc(best.l+' '+best.k+' 창 '+Math.round(frac*100)+'% 경과 · 리셋 '+clock(best.r, true))+'">'
-    + '<svg class="ring" viewBox="0 0 46 46" aria-hidden="true"><circle class="bg" cx="23" cy="23" r="18"/>'
-    + '<circle class="fg" cx="23" cy="23" r="18" stroke-dasharray="'+C+'" stroke-dashoffset="'+(C*(1-frac)).toFixed(1)+'"/></svg>'
-    + '<div class="rtx"><div class="mid">'+remaining(best.r)+'</div><span class="sub mono">'+esc(best.l)+' '+best.k+' · '+clock(best.r, best.k!=='5h')+'</span></div></div>';
-}
-function renderKpiDiag(){
-  var d = S.doctor, host = el('kpi-diag');
-  var nP = d.filter(function(x){ return x.lv==='PASS'; }).length;
-  var nW = d.filter(function(x){ return x.lv==='WARN'; }).length;
-  var nF = d.filter(function(x){ return x.lv==='FAIL'; }).length;
-  var first = d.filter(function(x){ return x.lv!=='PASS'; })[0];
-  host.innerHTML = '<div class="cap"><span><i class="dot '+(!d.length ? 'idle' : nF ? 'bad' : nW ? 'warn' : 'ok')+'"></i> 진단</span></div>'
-    + (d.length
-        ? '<div class="tri"><span class="ok">'+nP+'<small>PASS</small></span><span class="'+(nW?'warn':'zero')+'">'+nW+'<small>WARN</small></span>'
-          + '<span class="'+(nF?'bad':'zero')+'">'+nF+'<small>FAIL</small></span></div>'
-          + '<span class="sub mono push" title="'+esc(first ? first.msg : '')+'">'+(first ? first.lv+' '+esc(first.msg) : '모두 정상')+'</span>'
-        : '<div class="mid na">-</div><span class="sub">cct doctor 결과 없음</span>');
+// 진단(cct doctor) - 문제가 있을 때만 한 줄로 보이고, 펼치면 전체 결과와 cct status 요약이 나온다.
+// 결과를 못 받은 것도 문제로 본다. 정상이면 줄 자체가 없다.
+function diagLine(d){
+  if(!d.length) return '<span class="badge bad">진단 실패</span><span class="dl-msg">cct doctor 결과를 받지 못했습니다</span>';
+  var probs = d.filter(function(x){ return x.lv!=='PASS'; });
+  if(!probs.length) return '';
+  var bad = probs.filter(function(x){ return x.lv!=='WARN'; }), first = bad[0] || probs[0], nW = probs.length-bad.length;
+  return (bad.length ? '<span class="badge bad">진단 실패 '+bad.length+'</span>' : '')
+    + (nW ? '<span class="badge warn">진단 경고 '+nW+'</span>' : '')
+    + '<span class="dl-msg">'+esc(first.msg)+(probs.length>1 ? ' 외 '+(probs.length-1)+'건' : '')+'</span>';
 }
 
-function checkBit(a){
-  if(!a.check) return '<span class="mi">check <b>미확인</b></span>';
-  var t = a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
-  return '<span class="mi">check <b class="'+t[0]+'">'+t[1]+'</b>'+(a.check.at?' <span>'+ago(a.check.at)+'</span>':'')+'</span>';
+function checkWord(a){
+  if(!a.check) return ['', '미확인'];
+  return a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
+}
+// 조회 실패·토큰 무효 이름. 카드 배지와 숨긴 계정 줄이 같이 쓴다. 없으면 ''.
+function failWord(a){
+  if(!a.token) return '';
+  if(a.state==='no_response') return '무효';
+  if(a.state==='parse_error') return '해석 실패';
+  // 점검에서 무효였어도 그 뒤 조회가 성공했으면 지난 일이다
+  if(a.check && a.check.res==='invalid' && !(a.ok && a.probeAt > a.check.at)) return '토큰 무효';
+  return '';
 }
 function cardMenu(a){
   var dis = a.token ? '' : ' disabled';
@@ -402,23 +299,21 @@ function cardMenu(a){
 // 프로브 결과에 창이 하나라도 있는가. 5h 만 보면 안 된다 - 주간 차단 뒤 5h 창이 끝나면
 // API 가 5h 를 빼고 7d 만 준다(2026-11-01 실측). 그때 7d 100%·차단이 "미확인"에 묻혔다.
 function hasWin(a){ return !!(a.w5 || a.w7 || a.wf); }
-function accountCard(a, dups, rec){
-  var isRec = rec && rec.label===a.label && !a.isActive;
-  var bad = a.token && (a.state==='no_response' || a.state==='parse_error' || (a.check && a.check.res==='invalid'));
+// noActive: 활성 계정이 없는 상태 - 그때는 기본 계정으로 실행된다
+function accountCard(a, dups, noActive){
+  var fail = failWord(a);
   var top = headroom(a);
   var cls = 'acct t c2' + (a.isActive?' is-active':'');
   var badges = '';
-  if(a.isActive) badges += '<span class="badge acc"><i class="dot on"></i>활성</span>';
-  if(a.isDefault) badges += '<span class="badge">기본</span>';
+  if(a.isActive) badges += '<span class="badge on">활성</span>';
+  if(a.isDefault) badges += '<span class="badge">'+(noActive ? '활성 없음 · 기본으로 실행' : '기본')+'</span>';
   if(a.plan && a.plan.name) badges += '<span class="badge plan" title="'+esc(a.plan.auto
       ? '자동 판정: 최근 조회에 '+(a.plan.window==='7d' ? '5h 창 없음(주간 한도만)' : '5h 창 있음')+' · 상세에서 월 구독료를 넣으면 그 값을 씁니다'
       : '월 구독료 설정 기준')+'">'+esc(a.plan.name)+(a.plan.auto ? '' : ' ✓')+'</span>';
-  if(isRec) badges += '<span class="badge ok">추천</span>';
   var rej = [['5h',a.w5],['7d',a.w7],['7f',a.wf]].filter(function(p){ return p[1] && p[1].s==='rejected'; })
                                                  .map(function(p){ return p[0]; });
   if(!a.token) badges += '<span class="badge">미등록</span>';
-  else if(a.state==='no_response') badges += '<span class="badge bad">무효</span>';
-  else if(a.state==='parse_error') badges += '<span class="badge bad">해석 실패</span>';
+  else if(fail) badges += '<span class="badge bad">'+fail+'</span>';
   else if(!a.probeAt || !hasWin(a)) badges += '<span class="badge">미확인</span>';
   else if(rej.length) badges += '<span class="badge bad">'+rej.join('/')+' 차단</span>';
   else if(top>=CRIT_AT/100) badges += '<span class="badge bad">'+pct(top)+' 소진</span>';
@@ -451,9 +346,7 @@ function accountCard(a, dups, rec){
   }
 
   var probeTxt = a.probeAt ? ago(a.probeAt) : (a.token ? '미확인' : '-');
-  var meta = '<div class="ac-meta"><span class="mi">확인 <b>'+probeTxt+'</b></span>'
-    + (a.org ? '<span class="mi">org <b>'+esc(a.org)+'</b></span>' : '<span class="mi">org <b>-</b></span>')
-    + checkBit(a) + '</div>';
+  var meta = '<div class="ac-meta"><span class="mi">확인 <b>'+probeTxt+'</b></span></div>';
   var dis = a.token ? '' : ' disabled';
   var act = '<div class="ac-act">'
     // sticky 활성 카드라도 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 전환 버튼을 낸다
@@ -463,7 +356,7 @@ function accountCard(a, dups, rec){
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">갱신</button>'
     + '</div>';
   return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'
-    + '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 · Alt+화살표" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>'
+    + (a.isActive ? '' : '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 · Alt+화살표" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>')
     + provLogo('claude')+'<a class="lbl" href="#/account/'+esc(a.label)+'" title="'+esc(a.label)+' 상세">'+esc(a.label)+'</a>'
     + '<span class="ac-badges">'+badges+'</span>'+cardMenu(a)+'</div>'
     + '<div class="ac-metrics">'+body+'</div>'+cardSplit(a)+sparkline(a.label)+note+meta+act+'</article>';
@@ -487,20 +380,23 @@ function renderCards(){
       + '<span>터미널에서 <code>cct add &lt;라벨&gt;</code> 로 setup-token 을 등록하면 여기에 카드가 생깁니다.</span></div>' + addCard();
     return;
   }
-  var dups = dupMap(), rec = recommend();
-  var shown = S.accounts.filter(function(a){ return !a.hidden; });
+  var dups = dupMap(), noActive = !S.accounts.some(function(a){ return a.isActive; });
+  var shown = activeFirst(S.accounts.filter(function(a){ return !a.hidden; }));
   var hidden = S.accounts.filter(function(a){ return a.hidden; });
   var strip = host.querySelector && host.querySelector('.hidden-strip');
   var open = !!(strip && strip.open);   // 주기 재렌더에도 펼친 상태를 유지한다
-  host.innerHTML = shown.map(function(a){ return accountCard(a, dups, rec); }).join('') + addCard() + hiddenStrip(hidden, open);
+  host.innerHTML = shown.map(function(a){ return accountCard(a, dups, noActive); }).join('') + addCard() + hiddenStrip(hidden, open);
   motion();
 }
 // 숨긴 계정은 카드 대신 접힌 줄 하나로 남긴다. 되살리기는 편집 모드에서만 한다.
 function hiddenStrip(list, open){
   if(!list.length) return '';
-  return '<details class="hidden-strip t c6"'+(open ? ' open' : '')+'><summary>숨긴 계정 '+list.length+'개</summary><ul>'
+  var nf = list.filter(failWord).length;   // 접힌 줄에서도 실패를 알 수 있게 한다
+  return '<details class="hidden-strip t c6"'+(open ? ' open' : '')+'><summary>숨긴 계정 '+list.length+'개'+(nf ? ' <span class="badge bad">조회 실패 '+nf+'</span>' : '')+'</summary><ul>'
     + list.map(function(a){
+        var fail = failWord(a);
         return '<li><a class="mono" href="#/account/'+esc(a.label)+'">'+esc(a.label)+'</a>'
+          + (fail ? '<span class="badge bad">'+fail+'</span>' : '')
           + '<button class="btn sm ghost" type="button" data-act="unhide" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+'>다시 보이기</button></li>';
       }).join('')
     + '</ul><p class="hint write-hint">편집 모드에서 다시 보이게 할 수 있습니다 (⋯ → 편집 모드).</p></details>';
@@ -595,17 +491,17 @@ function provCard(p){
     + (p.email ? '<span class="mi">계정 <b>'+esc(p.email)+'</b></span>' : '')
     + '</div>';
   var act = '<div class="ac-act">'
-    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터 조회만 - 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button>'
-    + '<button class="btn sm ghost" data-act="prov-logout" data-p="'+esc(p.id)+'" data-n="'+esc(p.name)+'">연결 해제</button>'
-    + '</div>';
+    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터 조회만 - 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div>';
+  var menu = '<details class="menu"><summary class="btn sm icon" title="더보기" aria-label="더보기" role="button">&#8943;</summary><div class="pop">'
+    + '<button class="mi danger" type="button" data-act="prov-logout" data-p="'+esc(p.id)+'" data-n="'+esc(p.name)+'">연결 해제</button></div></details>';
   return '<article class="acct prov t c2"><div class="ac-head">'+provLogo(provKind(p))
     + '<span class="lbl">'+esc(p.name)+'</span>'
-    + '<span class="ac-badges">'+badges+'</span></div>'
+    + '<span class="ac-badges">'+badges+'</span>'+menu+'</div>'
     + '<div class="ac-metrics">'+body+'</div>'+meta+act+'</article>';
 }
 function renderProviders(){
   var host = el('providers');
-  if(!host) return;
+  if(!host || host.querySelector('details[open]')) return;   // 더보기 메뉴를 연 동안엔 다시 그리지 않는다
   var P = S.providers || [];
   host.innerHTML = P.length ? P.map(provCard).join('')
     : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>';
@@ -740,26 +636,6 @@ function provAutoRefresh(){
     .catch(function(){});
 }
 
-function renderTimeline(){
-  var winMs = 24*H, now = Date.now(), axis = '', rows = '', later = [];
-  for(var i=0;i<=24;i+=6){ axis += '<span style="left:'+(i/24*100)+'%">'+(i===0?'지금':(i===24?'+24h':'+'+i+'h'))+'</span>'; }
-  S.accounts.forEach(function(a){
-    if(a.hidden||!a.token||!a.ok||!hasWin(a)) return;
-    var dots = '';
-    [['5h',a.w5,'d5',false],['7d',a.w7,'d7',true],['7f',a.wf,'df',true]].forEach(function(p){
-      var w=p[1]; if(!w||!w.r) return;
-      var x=(w.r-now)/winMs;
-      if(x>=0 && x<=1) dots += '<span class="tl-dot '+p[2]+'" style="left:'+(x*100)+'%" title="'+esc(a.label)+' '+p[0]+' 리셋 '+resetText(w.r,p[3])+'"></span>';
-      else if(x>1 && p[0]==='7d') later.push(esc(a.label)+' '+resetText(w.r,true));
-    });
-    rows += '<div class="tl-row'+(a.isActive?' act':'')+'"><span class="who" title="'+esc(a.label)+'">'+esc(a.label)+'</span><div class="tl-track">'+dots+'</div></div>';
-  });
-  el('timeline').innerHTML = '<div class="tl-axis">'+axis+'</div>'
-    + (rows || '<div class="hint" style="padding:12px 0 2px">프로브된 계정이 없습니다. 상단에서 전체 갱신을 실행하세요.</div>');
-  el('tl-legend').innerHTML = '<span><i class="d5"></i>5h</span><span><i class="d7"></i>7d</span><span><i class="df"></i>7f</span>'
-    + '<span>24h 밖 7d 리셋: '+(later.length ? later.join(' · ') : '없음')+'</span>';
-}
-
 function diagRow(x){
   var i = x.msg.indexOf(':');
   var nm = i>0 ? x.msg.slice(0,i) : x.lv.toLowerCase();
@@ -768,15 +644,11 @@ function diagRow(x){
   return '<div class="diag-row '+x.lv+'"><span class="ic">'+ic+'</span><span class="nm">'+esc(nm)+'</span><span class="ds">'+esc(ds)+'</span></div>';
 }
 function renderDoctor(){
-  var d = S.doctor, host = el('doctor');
+  var d = S.doctor, host = el('doctor'), line = diagLine(d);
+  el('diag').hidden = !line;
+  el('diag-line').innerHTML = line;
   var passes = d.filter(function(x){ return x.lv==='PASS'; });
   var probs  = d.filter(function(x){ return x.lv!=='PASS'; });
-  var nW = d.filter(function(x){ return x.lv==='WARN'; }).length;
-  var nF = d.filter(function(x){ return x.lv==='FAIL'; }).length;
-  el('diag-sum').innerHTML = d.length
-    ? '<i class="dot '+(nF?'bad':nW?'warn':'ok')+'"></i> '+passes.length+' PASS · '+nW+' WARN · '+nF+' FAIL'
-    : '결과 없음';
-  if(!d.length){ host.innerHTML = '<div class="hint">cct doctor 결과가 없습니다.</div>'; return; }
   var open = el('fold-pass') && el('fold-pass').open;
   host.innerHTML = probs.map(diagRow).join('')
     + (passes.length
@@ -803,47 +675,6 @@ function renderLog(){
   }).join('') : '<li><span class="c">기록 없음</span></li>';
 }
 
-// ── 알림 스트립 - 임계 교차·프로브 실패를 카드보다 먼저 보여준다 ──────
-function alertPill(x){
-  var lv = x.level==='crit' ? 'bad' : 'warn';
-  var txt, tip;
-  if(x.win==='probe'){
-    txt = esc(x.label)+' 프로브 실패';
-    tip = x.label+' 프로브 실패 - 토큰 무효·만료 가능성';
-  } else if(x.status==='rejected'){
-    txt = esc(x.label)+' '+esc(x.win)+' 차단';
-    tip = x.label+' '+x.win+' 창 차단(rejected) - 리셋까지 대기';
-  } else {
-    txt = esc(x.label)+' '+esc(x.win)+' '+pct(x.util);
-    tip = x.label+' '+x.win+' '+pct(x.util)+' - '+(x.level==='crit'?'위험':'주의')+' 임계 초과';
-  }
-  var dur = x.since ? Date.now()-x.since*1000 : 0;
-  return '<span class="apill '+lv+'" title="'+esc(tip)+'">'+txt+(dur>=M ? ' · '+fmtDur(dur) : '')+'</span>';
-}
-function alertEvRow(e){
-  var t = e.level==='ok' ? ['ok','해소'] : e.level==='crit' ? ['bad','위험'] : ['warn','주의'];
-  var what = esc(e.label||'-')+' '+(e.win==='probe' ? '프로브' : esc(e.win||'-'));
-  var u = (e.util===null||e.util===undefined) ? '' : ' '+pct(e.util);
-  return '<div class="aev"><span class="t">'+clock(ms(e.at),true)+'</span>'
-    + '<span class="lv '+t[0]+'">'+t[1]+'</span><span class="w">'+what+u+'</span></div>';
-}
-function renderAlerts(){
-  var host = el('alertstrip');
-  var A = (S && S.alerts) || {active:[], events:[]};
-  var act = A.active || [];
-  if(!act.length){ host.hidden = true; host.innerHTML = ''; return; }
-  host.hidden = false;
-  if(host.querySelector('details[open]')) return;   // 기록을 보는 중엔 재빌드하지 않는다
-  var nc = act.filter(function(x){ return x.level==='crit'; }).length;
-  var ev = (A.events||[]).slice(0,10);
-  host.className = 't c6 alertstrip' + (nc ? ' crit' : '');
-  host.innerHTML = '<span class="as-head '+(nc?'bad':'warn')+'">알림 '+act.length+'</span>'
-    + '<div class="as-list">'+act.map(alertPill).join('')+'</div>'
-    + '<details class="menu ahist"><summary class="btn sm" title="최근 알림 이벤트 10건">기록</summary><div class="pop">'
-    + (ev.length ? ev.map(alertEvRow).join('') : '<p class="note">이벤트 없음</p>')
-    + '</div></details>';
-}
-
 // ── 임계·알림 설정 - 서버 검증이 최종, 실패하면 입력값을 원복한다 ────
 function syncSettings(){
   var st = (S && S.settings) || {};
@@ -867,7 +698,7 @@ function pushThresholds(){
 }
 
 // ── 토큰·비용 - ~/.claude/projects JSONL 로컬 집계(프로브 0회) ─────────
-// 히어로 비용 타일 3개 · 일별 비용 차트 · 모델 표로 나눠 그린다.
+// 비용 숫자 3개와 일별 차트는 한 영역에, 모델 표는 접힌 상세에 그린다.
 function zeroDay(){ return {entries:0,input:0,output:0,cache_create:0,cache_read:0,cost:0,unknown:0}; }
 function dayTok(o){ return (o.input||0)+(o.output||0)+(o.cache_create||0)+(o.cache_read||0); }
 function sumDays(byDate, nowT, from, n){
@@ -882,29 +713,25 @@ function costBig(nk, v){ return '<span class="big" data-nk="'+nk+'" data-nv="'+(
 var ARROW = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 // K 가 없으면 사유만 적는다 - 값이 없을 때 $0 을 지어내지 않는다.
 function renderTokKpis(K, why){
-  var ids = [['kpi-today','오늘 비용'], ['kpi-7d','최근 7일'], ['kpi-all','전체']];
+  var ids = [['kpi-today','오늘'], ['kpi-7d','최근 7일'], ['kpi-30d','최근 30일']];
   if(!K){
-    ids.forEach(function(p){ el(p[0]).innerHTML = '<div class="cap"><span>'+p[1]+'</span></div><div class="big na">-</div><span class="sub push">'+esc(why)+'</span>'; });
+    ids.forEach(function(p){ el(p[0]).innerHTML = '<div class="cap"><span>'+p[1]+'</span></div><div class="big na">-</div><span class="sub">'+esc(why)+'</span>'; });
     return;
   }
-  el('kpi-today').innerHTML = '<div class="cap"><span>오늘 비용</span></div>'+costBig('t:today', K.today.cost)
-    + '<span class="sub push">'+fmtTok(dayTok(K.today))+' tok · 어제 '+usd(K.yest.cost)+'</span>';
-  // 증감 배지: 최근 7일 대 그 이전 7일. 집계 기간이 14일 미만이거나 이전 7일이 0 이면 비교하지 않는다.
+  el('kpi-today').innerHTML = '<div class="cap"><span>오늘</span></div>'+costBig('t:today', K.today.cost)
+    + '<span class="sub">'+fmtTok(dayTok(K.today))+' tok · 어제 '+usd(K.yest.cost)+'</span>';
+  // 증감 배지: 최근 7일 대 그 이전 7일. 이전 7일이 0 이면 비교하지 않는다.
   var delta = '';
-  if(K.prev7 && K.prev7.cost>0){
+  if(K.prev7.cost>0){
     // 반올림해서 0% 면 증감 없음 - 화살표·주의색 없이 회색으로
     var cp = Math.round((K.w7.cost-K.prev7.cost)/K.prev7.cost*100);
     var dir = cp>0 ? 'up' : cp<0 ? 'down' : 'flat';
     delta = '<span class="delta '+dir+'" title="이전 7일 '+usd(K.prev7.cost)+' 대비">'+(cp ? ARROW : '')+(cp>0?'+':'')+cp+'%</span>';
   }
-  var max = Math.max.apply(null, K.spark7) || 1, d = '';
-  K.spark7.forEach(function(c, i){ d += (i?'L':'M')+(i/6*100).toFixed(1)+' '+(26-c/max*22).toFixed(1)+' '; });
   el('kpi-7d').innerHTML = '<div class="cap"><span>최근 7일</span>'+delta+'</div>'+costBig('t:7d', K.w7.cost)
-    + '<svg class="mini" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true" data-sk="t:7d" data-sig="'+esc(K.spark7.join(','))+'">'
-    + '<path d="'+d.trim()+'"/></svg>'
     + '<span class="sub">'+fmtTok(dayTok(K.w7))+' tok</span>';
-  el('kpi-all').innerHTML = '<div class="cap"><span>전체 '+K.dw+'일</span></div>'+costBig('t:all', K.T.cost)
-    + '<span class="sub push">일 평균 '+usd(K.T.cost/K.dw)+' · '+fmtTok(dayTok(K.T))+' tok</span>';
+  el('kpi-30d').innerHTML = '<div class="cap"><span>최근 30일</span></div>'+costBig('t:30d', K.w30.cost)
+    + '<span class="sub">일 평균 '+usd(K.w30.cost/30)+' · '+fmtTok(dayTok(K.w30))+' tok</span>';
 }
 function renderTokMeta(){
   var b = el('btn-tok-scan'), sc = el('tok-scanned');
@@ -941,12 +768,11 @@ function renderTok(){
   }
   var byDate = {}; days.forEach(function(d){ byDate[d.date] = d; });
   var nowT = Date.now(), dw = TOK.days_window || TOK_DAYS;
-  var spark7 = [];
-  for(var s=6;s>=0;s--){ var sd = byDate[dstr(nowT-s*86400e3)]; spark7.push(sd ? sd.cost : 0); }
+  // 숫자 셋은 차트 기간과 상관없이 오늘·7일·30일이다
+  var by30 = {}; ((TOK30 || TOK).days || []).forEach(function(d){ by30[d.date] = d; });
   renderTokKpis({
-    today: byDate[dstr(nowT)] || zeroDay(), yest: byDate[dstr(nowT-86400e3)] || zeroDay(),
-    w7: sumDays(byDate, nowT, 0, 7), prev7: dw>=14 ? sumDays(byDate, nowT, 7, 7) : null,
-    T: T, dw: dw, spark7: spark7
+    today: by30[dstr(nowT)] || zeroDay(), yest: by30[dstr(nowT-86400e3)] || zeroDay(),
+    w7: sumDays(by30, nowT, 0, 7), prev7: sumDays(by30, nowT, 7, 7), w30: sumDays(by30, nowT, 0, 30)
   });
   var maxC = 0; days.forEach(function(d){ if(d.cost>maxC) maxC = d.cost; });
   var bars = '';
@@ -969,13 +795,13 @@ function renderTok(){
   var mrows = (TOK.models||[]).map(function(m){ return '<tr>'+cells(m, m.model)+'</tr>'; }).join('');
   host.innerHTML =
       '<div class="tok-chart">'+bars+'</div>'
-    + '<div class="tok-axis"><span>'+esc(dstr(nowT-(dw-1)*86400e3).slice(5))+'</span><span>오늘</span></div>';
+    + '<div class="tok-axis"><span>'+esc(dstr(nowT-(dw-1)*86400e3).slice(5))+'</span><span>오늘</span></div>'
+    + (T.unknown ? '<p class="hint tok-unk">단가 미상 엔트리 '+T.unknown+'건 - 해당 비용은 합계에서 제외</p>' : '')
+    + (TOK.error ? '<p class="hint tok-unk">스캔 오류: '+esc(TOK.error)+'</p>' : '');
   hostM.innerHTML =
       '<table class="tok-table"><thead><tr><th>모델</th><th>입력</th><th>출력</th>'
     + '<th class="cc">캐시 생성</th><th class="cc">캐시 읽기</th><th class="cx">캐시</th><th>비용</th></tr></thead>'
-    + '<tbody>'+mrows+'<tr class="sum">'+cells(T, '합계')+'</tr></tbody></table>'
-    + (T.unknown ? '<p class="hint tok-unk">단가 미상 엔트리 '+T.unknown+'건 - 해당 비용은 합계에서 제외</p>' : '')
-    + (TOK.error ? '<p class="hint tok-unk">스캔 오류: '+esc(TOK.error)+'</p>' : '');
+    + '<tbody>'+mrows+'<tr class="sum">'+cells(T, '합계')+'</tr></tbody></table>';
   motion();
 }
 
@@ -988,8 +814,11 @@ function loadHist(){
   }).catch(function(){});
 }
 function loadTok(){
-  return api('/api/tokens?days='+TOK_DAYS).then(function(r){
-    TOK = r; renderTok();
+  var days = TOK_DAYS;
+  return Promise.all([api('/api/tokens?days='+days), days<30 ? api('/api/tokens?days=30') : null]).then(function(rs){
+    if(days !== TOK_DAYS) return;        // 기다리는 사이 기간을 또 바꿨다
+    var r = rs[0];
+    TOK = r; TOK30 = rs[1]; renderTok();
     clearTimeout(tokTimer);
     if(r.scanning) tokTimer = setTimeout(loadTok, 3e3);   // 스캔이 도는 동안 3초 폴링
   }).catch(function(){});
@@ -998,9 +827,9 @@ function loadTok(){
 function menuOpen(){ return !!document.querySelector('#cards details[open]'); }
 function render(skipCards){
   if(!S) return;
-  renderTop(); renderHero(); renderAlerts(); syncSettings();
+  renderTop(); syncSettings();
   if(!skipCards) renderCards();
-  renderProviders(); renderTimeline(); renderDoctor(); renderLog();
+  renderProviders(); renderDoctor(); renderLog();
   if(DET_LABEL) renderDetail();
   syncWrite();
   motion();
@@ -1114,7 +943,7 @@ function cardDropSpot(items, item, x, y){
     var r = c.getBoundingClientRect(), cx = r.left + r.width/2, cy = r.top + r.height/2;
     var d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
     var vert = r.width >= hw * 0.9 || y < r.top || y > r.bottom;
-    if(d < bd){ bd = d; best = {c: c, r: r, vert: vert, before: vert ? y < cy : x < cx}; }
+    if(d < bd){ bd = d; best = {c: c, r: r, vert: vert, before: !c.classList.contains('is-active') && (vert ? y < cy : x < cx)}; }   // 활성 카드 앞에는 놓지 않는다
   });
   if(!best) return null;
   var idx = items.indexOf(best.c), ref = best.before ? best.c : (items[idx+1] || null);
@@ -1254,7 +1083,7 @@ el('cards').addEventListener('keydown', function(e){
   var dir = {ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1}[e.key]; if(!dir) return;
   e.preventDefault();
   var items = cardEls(), item = h.closest('article.acct[data-l]'), i = items.indexOf(item), j = i + dir;
-  if(j < 0 || j >= items.length) return;
+  if(j < 0 || j >= items.length || items[j].classList.contains('is-active')) return;
   var ref = dir < 0 ? items[j] : (items[j+1] || null);
   var label = item.getAttribute('data-l');
   cardSaveMove(label, ref ? ref.getAttribute('data-l') : null, item, ref, item.getBoundingClientRect())
@@ -1311,7 +1140,6 @@ function swSend(btn, body){
     el('dlg-switch').close();
   }).catch(function(e){ toast('강제 전환 실패: '+e.message, true); swSync(); });
 }
-function renderHero(){ renderActiveBar(); renderRec(); renderKpiAlerts(); renderKpiReset(); renderKpiDiag(); }
 
 // ── 토스트·에러 ───────────────────────────────────────────────────
 var tt;
@@ -1387,7 +1215,11 @@ document.addEventListener('click', function(e){
   if(a==='copy'){ copy('cct '+l); return; }
   if(a==='fb-force'){ if(writeOn()) openSwitch(l); return; }
   if(a==='usage') return accountsRefresh(b, l+' 갱신', {label:l});
-  if(a==='check') return act(b, l+' 점검', function(){ return api('/api/check', {label:l}); });
+  if(a==='check') {
+    var checked = false;
+    return act(b, l+' 점검', function(){ return api('/api/check', {label:l}).then(function(r){ checked = true; return r; }); })
+      .then(function(){ var ca = checked && acc(l), w = ca && checkWord(ca); if(w) toast(l+' 토큰 점검: '+w[1], w[0]!=='ok'); });
+  }
   if(a==='use') return switchTo(b, l, '/api/use');
   if(a==='rename'){
     var n = prompt('새 라벨 (a-z0-9_)', l); if(n===null) return; n=n.trim().toLowerCase();
@@ -1743,9 +1575,12 @@ function detHead(a){
   var l = DET_LABEL, badges = '';
   if(a && a.isActive) badges += '<span class="badge acc"><i class="dot on"></i>활성</span>';
   if(a && a.isDefault) badges += '<span class="badge">기본</span>';
+  var fail = a ? failWord(a) : '', ck = a ? checkWord(a) : null;
+  if(fail) badges += '<span class="badge bad">'+fail+'</span>';
   if(a && a.w5 && a.w5.s==='rejected') badges += '<span class="badge bad">5h 차단</span>';
   var meta = a ? '<span class="dt-meta">org <b>'+esc(a.org||'-')+'</b> · 7d 초기화 <b>'+(a.w7&&a.w7.r?clock(a.w7.r,true):'-')
-    +'</b> · 마지막 조회 <b>'+(a.probeAt?ago(a.probeAt):'-')+'</b></span>' : '';
+    +'</b> · 마지막 조회 <b>'+(a.probeAt?ago(a.probeAt):'-')
+    +'</b> · 토큰 점검 <b class="'+ck[0]+'">'+ck[1]+'</b>'+(a.check&&a.check.at?' '+ago(a.check.at):'')+'</span>' : '';
   var dis = a && a.token ? '' : ' disabled';
   return '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a>'
     + '<div class="dt-acct">'+provLogo('claude')+'<h1>'+esc(l)+'</h1>'+badges+meta+'</div>'
@@ -2159,7 +1994,7 @@ if(window.__cctTest){
   window.__cctTest.servicesHtml = servicesHtml;
   window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.provCard = provCard;
-  window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.cardMenu = cardMenu;
+  window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
 }
@@ -2175,7 +2010,7 @@ detRoute();
 loadHist(); loadTok();
 setInterval(function(){ if(!busy) load(true).catch(function(){}); }, 30e3);
 setInterval(provAutoRefresh, 600e3);                                 // 프로바이더 10분 주기 - 소비 0
-setInterval(function(){ if(S){ renderTop(); renderHero(); renderAlerts(); renderTokMeta(); if(!menuOpen()) renderCards(); renderTimeline(); motion(); } }, 60e3);
+setInterval(function(){ if(S){ renderTop(); renderTokMeta(); if(!menuOpen()) renderCards(); motion(); } }, 60e3);
 setInterval(function(){ if(PX && PX.installed) loadProxy(); }, 10e3);    // 전역 계정·기기 상태 10초 - 로컬 읽기만
 setInterval(loadHist, 300e3);                                        // 히스토리 5분 주기 - 로컬 sqlite 읽기만
 setInterval(function(){ if(!(TOK && TOK.scanning)) loadTok(); }, 600e3);   // 토큰 10분 주기

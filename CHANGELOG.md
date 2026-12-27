@@ -2,6 +2,15 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
+  Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
+  tile and strip, the server address and version, and the footer. The server still evaluates alerts and
+  sends macOS notifications. The active account's card always comes first (the saved card order is unchanged)
+  and stands out more. Today, 7-day and 30-day cost sit in one block with the daily chart, and the period
+  picker no longer changes those three numbers. Diagnostics appear as one expandable line only when `cct doctor`
+  reports a problem or returns nothing. The per-model token table, the run log and probe counts are folded.
+  Org and token-check status moved to the account detail page; an invalid token still shows on the card, and
+  the hidden-accounts row shows failed probes. Disconnecting a provider is now in the card's menu.
 - **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards)
   start collection in the background and return at once, like the Antigravity card already did; other buttons
   stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,

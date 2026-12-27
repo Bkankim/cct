@@ -90,7 +90,17 @@ if(process.argv[4] === 'split'){
   process.stdout.write(JSON.stringify(state.map(c => T.splitBar(c[0], c[1], c[2], '', c[3]))));
   process.exit(0);
 }
+// 진단 한 줄: state = [[{lv, msg}, ...], ...]
+if(process.argv[4] === 'diag'){
+  process.stdout.write(JSON.stringify(state.map(d => T.diagLine(d))));
+  process.exit(0);
+}
 const v = T.toView(state);
+// 화면에 놓이는 순서: 활성 먼저, 나머지는 저장한 카드 순서. saved 는 저장 순서 그대로여야 한다
+if(process.argv[4] === 'order'){
+  process.stdout.write(JSON.stringify({ shown: T.activeFirst(v.accounts).map(a => a.label), saved: v.accounts.map(a => a.label) }));
+  process.exit(0);
+}
 // 숨김 모드: {hidden: 숨김 라벨, strip: 접힌 줄 HTML, menus: {라벨: ⋯ 메뉴 HTML}}
 if(process.argv[4] === 'hidden'){
   const hid = v.accounts.filter(a => a.hidden);
@@ -106,5 +116,5 @@ v.accounts.forEach(a => {
   if(k) (dups[k] = dups[k] || []).push(a.label);
 });
 const out = {};
-v.accounts.forEach(a => { out[a.label] = T.accountCard(a, dups, null); });
+v.accounts.forEach(a => { out[a.label] = T.accountCard(a, dups, !v.accounts.some(x => x.isActive)); });
 process.stdout.write(JSON.stringify(out));

@@ -153,6 +153,72 @@ def test_hidden_accounts_fold_into_strip(tmp_path):
     assert 'data-act="hide"' not in out["menus"]["cur"]
 
 
+def run_mode(tmp_path: Path, data, mode: str):
+    p = tmp_path / (mode + ".json")
+    p.write_text(json.dumps(data), encoding="utf-8")
+    r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p), mode],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_card_hides_org_and_check_but_flags_problems(tmp_path):
+    reset = int(time.time()) + 4 * 86400
+    win = {"5h": None, "7d": {"utilization": 0.1, "reset": reset, "status": "allowed"}}
+    good, dup, bad, recovered = (account(n, win) for n in ("good", "dup", "bad", "recovered"))
+    good["check"] = {"result": "valid", "at": good["usage_at"]}
+    bad["usage"]["org"], recovered["usage"]["org"] = "a1a1a1a1", "b2b2b2b2"
+    bad["check"] = {"result": "invalid", "at": bad["usage_at"] + 5}
+    recovered["check"] = {"result": "invalid", "at": recovered["usage_at"] - 60}
+    cards = render_cards(tmp_path, [good, dup, bad, recovered])
+    assert "f0f0f0f0" not in cards["good"] and "check" not in cards["good"].split("ac-meta")[1]
+    assert "중복 dup" in cards["good"]
+    assert "토큰 무효" in cards["bad"]
+    assert "토큰 무효" not in cards["recovered"]      # 점검 뒤 조회가 성공했으면 지난 일이다
+    assert "추천" not in "".join(cards.values())
+
+
+def test_hidden_strip_shows_probe_failure(tmp_path):
+    ok, bad = account("fine", {"5h": None, "7d": None}), account("broken", {})
+    bad["usage"].update(state="no_response", windows=None)
+    state = {"server": {}, "status": {}, "accounts": [ok, bad], "settings": {"hidden": ["fine", "broken"]}}
+    strip = run_mode(tmp_path, state, "hidden")["strip"]
+    assert "조회 실패 1" in strip.split("</summary>")[0]      # 접힌 줄에서도 보인다
+    assert "무효" in strip.split("broken</a>")[1] and strip.count("무효") == 1
+
+
+def test_active_card_first_without_touching_saved_order(tmp_path):
+    accs = [account(n, {}) for n in ("a", "b", "c")]
+    accs[2]["active"] = True
+    state = {"server": {}, "status": {}, "accounts": accs, "settings": {"card_order": ["b", "a", "c"]}}
+    assert run_mode(tmp_path, state, "order") == {"shown": ["c", "b", "a"], "saved": ["b", "a", "c"]}
+
+
+def test_default_card_says_it_runs_when_no_active(tmp_path):
+    a, b = account("a", {}), account("b", {})
+    a["default"] = True
+    assert "활성 없음" in render_cards(tmp_path, [a, b])["a"]
+    b["active"] = True
+    assert "활성 없음" not in render_cards(tmp_path, [a, b])["a"]
+
+
+def test_diag_line_only_when_there_is_a_problem(tmp_path):
+    ok = {"lv": "PASS", "msg": "wallet: ok"}
+    warn, fail = {"lv": "WARN", "msg": "lock: busy"}, {"lv": "FAIL", "msg": "mode: <644>"}
+    clean, w, both, empty = run_mode(tmp_path, [[ok], [ok, warn], [warn, fail], []], "diag")
+    assert clean == ""
+    assert "진단 경고 1" in w and "lock: busy" in w
+    assert "진단 실패 1" in both and "진단 경고 1" in both and "mode: &lt;644&gt; 외 1건" in both
+    assert "결과를 받지 못했습니다" in empty              # 결과 없음은 정상이 아니다
+
+
+def test_provider_disconnect_lives_in_menu(tmp_path):
+    p = {"id": "openai", "kind": "openai", "name": "GPT", "vendor": "x", "connected": True, "usage": None}
+    html = render_providers(tmp_path, [p])["openai"]
+    menu = html[html.index("<details"):html.index("</details>")]
+    assert html.count('data-act="prov-logout"') == 1 and 'data-act="prov-logout"' in menu
+
+
 def test_card_order_puts_saved_labels_first(tmp_path):
     accts = [account(x, {}) for x in ("a1", "b2", "c3", "d4")]
     state = {"server": {}, "status": {}, "accounts": accts,
