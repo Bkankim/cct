@@ -1175,6 +1175,18 @@ def test_failed_refresh_does_not_look_fresh(client, app, monkeypatch):
     assert out["state"]["refresh_failed"] == ["alt2", "team"]   # team 은 픽스처가 응답 없음이다
 
 
+def test_rm_and_rename_wait_for_running_probe(client, app):
+    # 수집 중에 지우면 늦게 끝난 프로브가 지운 기록을 되살린다
+    app._refresh_lock.acquire()
+    app._mark_refresh(["main"])
+    for path, body in (("/api/rm", {"label": "main"}), ("/api/rename", {"old": "main", "new": "gv2"})):
+        code, out = client.post(path, body, WRITE)
+        assert code == 409 and out["error"]["code"] == "busy"
+    assert client.post("/api/rm", {"label": "alt5"}, WRITE)[0] == 200    # 수집과 무관한 라벨은 그대로
+    app._unmark_refresh()
+    assert client.post("/api/rm", {"label": "main"}, WRITE)[0] == 200
+
+
 def test_refresh_thread_start_failure_releases_lock(client, app, monkeypatch):
     def no_thread(*a, **kw):
         raise RuntimeError("can't start new thread")

@@ -7,7 +7,8 @@
   stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,
   with the failed labels or the reason. Only one account collection runs at a time: pressing another account
   refresh meanwhile starts nothing (`started: false`) and says so. Disconnecting or reconnecting a GPT/Grok card
-  during a lookup discards that lookup's late usage and rotated tokens. `state` now carries
+  during a lookup discards that lookup's late usage and rotated tokens. Removing or renaming an account is
+  refused (409) while it is being probed. `state` now carries
   `refresh_started_at`, `refreshed_at` (last collection in which at least one account succeeded),
   `refreshing_labels` and `refresh_failed`, and the header's last-refresh time ignores failed probes.
 - **Dashboard: new color roles.** Surfaces and text are neutral dark gray. The primary color (sky) marks the

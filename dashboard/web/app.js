@@ -664,14 +664,14 @@ function watchTick(){
   watches.forEach(function(w){ w.ticks++; });
   if(busy || watchLoading) return watchSettle(null);
   watchLoading = true;
-  // 이 요청에 대한 응답으로만 판정한다 - 시작 전에 보낸 요청의 늦은 응답을 완료로 읽지 않는다.
-  load(true).then(function(st){ watchLoading = false; watchSettle(st); },
+  var asked = watches.slice();   // 요청을 보낸 뒤에 시작한 갱신은 이 응답으로 판정하지 않는다(시작 전 상태일 수 있다)
+  load(true).then(function(st){ watchLoading = false; watchSettle(st, asked); },
                   function(){ watchLoading = false; watchSettle(null); });
 }
-function watchSettle(st){
+function watchSettle(st, asked){
   var msgs = [], bad = false, ended = false;
   watches = watches.filter(function(w){
-    var r = st && w.check(st);
+    var r = st && asked.indexOf(w)>=0 && w.check(st);
     if(!r && w.ticks < 60) return true;          // 최대 2분
     if(!r) r = w.label ? {msg: w.label+' 결과를 확인하지 못했습니다', bad: true} : {};
     if(w.btn) w.btn.disabled = false;

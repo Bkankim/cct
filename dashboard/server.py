@@ -57,6 +57,8 @@ LOG_MAX = 200           # 실행 로그 보관 수
 LIVE_STALE_SEC = 600    # statusline 캐시가 이보다 오래되면 stale
 SNAPSHOT_TTL = 5.0      # status/doctor/ls 오프라인 캐시(초)
 MAX_BODY = 64 * 1024    # 요청 바디 상한
+# 수집 중에 지우거나 이름을 바꾸면 늦게 끝난 프로브가 옛 라벨의 기록을 되살린다
+PROBING_MSG = "'%s' 를 갱신하는 중입니다 - 끝난 뒤 다시 시도하세요"
 PROBE_WORKERS = 6       # usage 프로브 병렬도
 
 # cct 호출 타임아웃(초)
@@ -3318,6 +3320,8 @@ class App:
         label, err = self._require_label(body)
         if err:
             return err
+        if label in self.refreshing_labels:
+            return self._err(409, "busy", PROBING_MSG % label)
         r = self.cct.rm(label)
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.invalidate()
@@ -3337,6 +3341,8 @@ class App:
         new, err = self._require_label(body, "new")
         if err:
             return err
+        if old in self.refreshing_labels:
+            return self._err(409, "busy", PROBING_MSG % old)
         r = self.cct.rename(old, new)
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.invalidate()

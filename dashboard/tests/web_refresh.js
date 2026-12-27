@@ -3,7 +3,8 @@
 // 사용: node web_refresh.js <app.js> <steps.json>  ->  stdout 에 {toasts, posts, disabled} JSON
 // steps: [{state}|{reply}|{click}|{auto}|{tick}] 를 차례로 실행한다.
 //   state: 이후 GET /api/state 가 돌려줄 값, reply: 다음 POST 의 응답(state 는 자동으로 붙는다),
-//   click: {id} 또는 {act, l, p}, tick: 2초 타이머를 몇 번 돌릴지, auto: 10분 주기 자동 조회를 한 번
+//   click: {id} 또는 {act, l, p}, tick: 2초 타이머를 몇 번 돌릴지, auto: 10분 주기 자동 조회를 한 번,
+//   hold: true 면 이후 GET /api/state 응답을 붙잡고, false 면 붙잡은 응답을 보낸다
 const fs = require('fs');
 const vm = require('vm');
 
@@ -31,7 +32,7 @@ function element(id){
     },
   }));
 }
-let state = {}, replies = [], timers = new Map(), seq = 0;
+let state = {}, hold = false, held = [], replies = [], timers = new Map(), seq = 0;
 const doc = new Proxy({}, {
   get(_, k){
     if(k === 'getElementById') return element;
@@ -53,7 +54,9 @@ const ctx = {
       const r = replies.shift() || {ok: true};
       return reply(r.error ? r : Object.assign({state}, r), !r.error);
     }
-    return path === '/api/state' ? reply(state, true) : new Promise(() => {});
+    if(path !== '/api/state') return new Promise(() => {});
+    const r = JSON.parse(JSON.stringify(state));
+    return hold ? new Promise(res => held.push(() => res(reply(r, true)))) : reply(r, true);
   },
   setInterval: (fn, every) => { timers.set(++seq, {fn, every}); return seq; },
   clearInterval: (id) => { timers.delete(id); }, setTimeout: () => 0, clearTimeout: () => {},
@@ -71,6 +74,7 @@ const flush = async () => { for(let i = 0; i < 40; i++) await new Promise(r => s
   await flush();
   for(const step of steps){
     if(step.state) state = step.state;
+    if('hold' in step){ hold = step.hold; if(!hold){ held.splice(0).forEach(f => f()); await flush(); } }
     if(step.reply) replies.push(step.reply);
     if(step.click){
       const c = step.click, attrs = {'data-act': c.act, 'data-l': c.l, 'data-p': c.p};

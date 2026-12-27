@@ -470,6 +470,21 @@ def test_auto_provider_refresh_keeps_account_tracking(tmp_path):
     assert texts(out) == ["a 갱신 완료"]
 
 
+def test_late_state_from_before_start_does_not_finish_new_refresh(tmp_path):
+    # GPT 를 추적하며 보낸 GET 의 응답이, 그 뒤에 시작한 계정 갱신의 POST 응답보다 늦게 온다
+    gpt = {"act": "prov-refresh", "p": "openai"}
+    out = run_steps(tmp_path, [
+        {"state": st()},
+        {"state": st(gpt={"refreshing": True}), "reply": START, "click": gpt},
+        {"hold": True, "tick": 1},
+        {"state": st(running=["a"], gpt={"refreshing": True}), "reply": {**START, "targets": ["a"]},
+         "click": {"act": "usage", "l": "a"}},
+        {"hold": False}, {"tick": 1},
+        {"state": st(failed=["a"]), "tick": 1}])
+    assert not any("a 갱신 완료" in t for t in texts(out))
+    assert "a 갱신 실패" in texts(out)[0]
+
+
 def test_header_time_ignores_failed_probe(tmp_path):
     state = st(failed=["b"])
     state["refreshed_at"] = None
