@@ -352,7 +352,7 @@ def read_live(path: str | Path, fake: bool = False) -> dict:
 # 85~100% 가 1h 라서 5m 단가 일괄 적용(ccusage/LiteLLM 방식)은 큰 과소평가가 된다.
 # long: 프롬프트(input+캐시 쓰기+캐시 읽기)가 over 토큰을 넘는 요청에 쓰는 단가(Haiku 5.5).
 # 단가표가 바뀌면 pricing_version 이 달라져 다음 스캔에서 전체 재집계된다.
-# 출처: platform.claude.com/docs/en/about-claude/pricing (2026-11-29 확인).
+# 출처: https://platform.claude.com/docs/en/about-claude/pricing (2026-12-27 원문 확인).
 #       Mythos 계열은 모델 ID 공시를 못 찾아 넣지 않았다.
 def _p(inp: float, out: float, read: float) -> dict[str, float]:
     return {"input": inp, "output": out, "cache_write_5m": inp * 1.25,
@@ -363,6 +363,7 @@ PRICING: dict[str, dict[str, Any]] = {
     "claude-fable-5-2": _p(8.0, 40.0, 0.2),
     "claude-fable-5-1": _p(10.0, 50.0, 0.25),
     "claude-fable-5": _p(10.0, 50.0, 1.0),
+    "claude-opus-5-6": _p(4.0, 20.0, 0.2),
     "claude-opus-5-5": _p(4.0, 20.0, 0.2),
     "claude-opus-5": _p(5.0, 25.0, 0.5),
     "claude-opus-4-8": _p(5.0, 25.0, 0.5),
@@ -370,6 +371,7 @@ PRICING: dict[str, dict[str, Any]] = {
     "claude-opus-4-6": _p(5.0, 25.0, 0.5),
     "claude-opus-4-5": _p(5.0, 25.0, 0.5),
     "claude-opus-4": _p(15.0, 75.0, 1.5),           # Opus 4 · 4.1 (retired)
+    "claude-sonnet-5-6": _p(2.0, 10.0, 0.1),
     "claude-sonnet-5-5": _p(2.0, 10.0, 0.1),
     "claude-sonnet-5": _p(2.0, 10.0, 0.2),
     "claude-sonnet-4": _p(3.0, 15.0, 0.3),          # Sonnet 4 · 4.5 · 4.6
