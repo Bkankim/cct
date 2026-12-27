@@ -2,6 +2,15 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: refresh no longer blocks.** The refresh buttons (all accounts, per account, GPT/Grok cards)
+  start collection in the background and return at once, like the Antigravity card already did; other buttons
+  stay usable meanwhile. The page follows each refresh to its end and reports whether it succeeded or failed,
+  with the failed labels or the reason. Only one account collection runs at a time: pressing another account
+  refresh meanwhile starts nothing (`started: false`) and says so. Disconnecting or reconnecting a GPT/Grok card
+  during a lookup discards that lookup's late usage and rotated tokens. Removing, renaming or
+  overwriting an account is refused (409) while it is being probed. `state` now carries
+  `refresh_started_at`, `refreshed_at` (last collection in which at least one account succeeded),
+  `refreshing_labels` and `refresh_failed`, and the header's last-refresh time ignores failed probes.
 - **Dashboard: new color roles.** Surfaces and text are neutral dark gray. The primary color (sky) marks the
   active account and main actions, the secondary color (lavender) data and the normal state (usage bars, cost
   bars, the 5h line), and yellow and red warning and critical. Charts that compare two series use sky for the

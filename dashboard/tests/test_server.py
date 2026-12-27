@@ -107,6 +107,33 @@ def calls_of(app, name: str) -> list[dict]:
     return [c for c in app.fake_cct.calls if c["args"] and c["args"][0] == name]
 
 
+
+def wait_state(client, done):
+    """갱신은 시작만 하고 돌아온다 - 완료는 state 폴링으로 본다(화면과 같은 방식)."""
+    for _ in range(200):
+        code, body = client.get("/api/state")
+        assert code == 200
+        if done(body):
+            return body
+        time.sleep(0.02)
+    pytest.fail("갱신이 끝나지 않았다")
+
+
+def refresh_and_wait(client, body):
+    code, out = client.post("/api/refresh", body)
+    if code == 200:
+        out = {**out, "state": wait_state(client, lambda st: not st["refreshing"])}
+    return code, out
+
+
+def prov_refresh_and_wait(client, body):
+    code, out = client.post("/api/providers/refresh", body)
+    if code == 200:
+        out = {**out, "state": wait_state(
+            client, lambda st: not any(x.get("refreshing") for x in st["providers"]))}
+    return code, out
+
+
 # ---------------------------------------------------------------- 파서
 
 def test_parse_status():
@@ -202,7 +229,8 @@ def test_api_state_schema(client, app):
     code, body = client.get("/api/state")
     assert code == 200
     assert sorted(body) == ["accounts", "alerts", "budget", "doctor", "live", "log",
-                            "providers", "refreshing", "server", "settings", "status"]
+                            "providers", "refresh_failed", "refresh_started_at", "refreshed_at",
+                            "refreshing", "refreshing_labels", "server", "settings", "status"]
     assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
                                        "plan_usd", "show_titles"]
     assert body["settings"]["alert_warn"] == 65
@@ -229,7 +257,7 @@ def test_api_state_schema(client, app):
     assert body["budget"]["floor_min"] == 15
     assert sorted(body["live"]) == ["at", "context_pct", "cost_usd", "five_hour",
                                     "label_guess", "model", "seven_day", "stale"]
-    assert body["refreshing"] is False
+    assert body["refreshing"] is False and body["refreshed_at"] is None
     assert isinstance(body["log"], list)
 
 
@@ -308,9 +336,9 @@ def test_add_rejects_bad_label_and_empty_token(client):
 # ---------------------------------------------------------------- 프로브
 
 def test_refresh_single_then_too_soon(client, app):
-    code, out = client.post("/api/refresh", {"label": "main"})
+    code, out = refresh_and_wait(client, {"label": "main"})
     assert code == 200
-    assert out["refreshed"] == ["main"]
+    assert out["started"] is True and out["targets"] == ["main"]
     account = [a for a in out["state"]["accounts"] if a["label"] == "main"][0]
     assert account["usage"]["state"] == "ok"
     assert account["usage"]["windows"]["7d_oi"]["utilization"] == 0.71
@@ -318,14 +346,14 @@ def test_refresh_single_then_too_soon(client, app):
     assert out["state"]["budget"]["usage_probes"] == 1
     assert out["state"]["budget"]["est_tokens"] == 32
 
-    code, out = client.post("/api/refresh", {"label": "main"})
+    code, out = refresh_and_wait(client, {"label": "main"})
     assert code == 429 and out["error"]["code"] == "too_soon"
 
 
 def test_refresh_all_counts_budget_and_fallback(client, app):
-    code, out = client.post("/api/refresh", {"all": True})
+    code, out = refresh_and_wait(client, {"all": True})
     assert code == 200
-    assert sorted(out["refreshed"]) == ["alt2", "alt4", "alt4b", "alt5", "main", "team"]
+    assert sorted(out["targets"]) == ["alt2", "alt4", "alt4b", "alt5", "main", "team"]
     budget = out["state"]["budget"]
     assert budget["usage_probes"] == 6                 # spare 는 토큰이 없어 제외
     assert budget["est_tokens"] == 6 * 32 + 2          # alt4·team 폴백 1토큰씩
@@ -336,15 +364,15 @@ def test_refresh_all_counts_budget_and_fallback(client, app):
 
 
 def test_refresh_rebases_reset_to_future(client):
-    _, out = client.post("/api/refresh", {"label": "main"})
+    _, out = refresh_and_wait(client, {"label": "main"})
     account = [a for a in out["state"]["accounts"] if a["label"] == "main"][0]
     assert account["usage"]["windows"]["5h"]["reset"] > time.time()
 
 
 def test_refresh_unknown_and_no_token(client):
-    code, out = client.post("/api/refresh", {"label": "nope"})
+    code, out = refresh_and_wait(client, {"label": "nope"})
     assert code == 404 and out["error"]["code"] == "unknown_label"
-    code, out = client.post("/api/refresh", {"label": "spare"})
+    code, out = refresh_and_wait(client, {"label": "spare"})
     assert code == 409 and out["error"]["code"] == "no_token"
 
 
@@ -360,7 +388,7 @@ def test_check_endpoint(client, app):
 
 
 def test_fp_derives_duplicates(client):
-    client.post("/api/refresh", {"all": True})
+    refresh_and_wait(client, {"all": True})
     code, out = client.post("/api/fp", {"label": "alt4"})
     assert code == 200
     assert out["fp"]["org"] == "org_4c1e"
@@ -392,7 +420,7 @@ def test_use_without_token_fails(client):
 
 
 def test_rm_and_rename(client, app):
-    client.post("/api/refresh", {"label": "alt5"})
+    refresh_and_wait(client, {"label": "alt5"})
     code, out = client.post("/api/rm", {"label": "alt5"}, WRITE)
     assert code == 200
     assert "alt5" not in [a["label"] for a in out["state"]["accounts"]]
@@ -408,7 +436,7 @@ def test_rm_and_rename(client, app):
 
 
 def test_rename_keeps_cached_usage(client, app):
-    client.post("/api/refresh", {"label": "main"})
+    refresh_and_wait(client, {"label": "main"})
     client.post("/api/rename", {"old": "main", "new": "gv2"}, WRITE)
     assert app.state.account("gv2")["usage"]["label"] == "gv2"
     assert app.state.account("main") == {}
@@ -621,7 +649,7 @@ def test_real_timeout_is_rc_124(monkeypatch):
 # ---------------------------------------------------------------- 히스토리 (0.2.0)
 
 def test_history_recorded_on_refresh_and_served(client):
-    code, _ = client.post("/api/refresh", {"all": True})
+    code, _ = refresh_and_wait(client, {"all": True})
     assert code == 200
     code, body = client.get("/api/history?hours=24")
     assert code == 200 and body["ok"] is True and body["hours"] == 24
@@ -661,7 +689,7 @@ def test_history_bad_hours_is_400(client):
 # ---------------------------------------------------------------- 임계치 알림 (0.2.0)
 
 def test_alerts_fire_on_refresh(client):
-    client.post("/api/refresh", {"all": True})
+    refresh_and_wait(client, {"all": True})
     code, body = client.get("/api/state")
     assert code == 200
     active = {(a["label"], a["win"]): a for a in body["alerts"]["active"]}
@@ -680,26 +708,26 @@ def test_alerts_fire_on_refresh(client):
 
 
 def test_alerts_no_refire_then_clear(client, app):
-    client.post("/api/refresh", {"label": "alt4"})
+    refresh_and_wait(client, {"label": "alt4"})
     n_events = len(app.state.alerts_view(50)["events"])
     assert n_events >= 1
     app._last_probe.clear()
-    client.post("/api/refresh", {"label": "alt4"})       # 같은 수준 유지 - 재발화 없음
+    refresh_and_wait(client, {"label": "alt4"})       # 같은 수준 유지 - 재발화 없음
     assert len(app.state.alerts_view(50)["events"]) == n_events
     app.fake_cct.usage_lines["alt4"]["windows"]["5h"]["utilization"] = 0.1
     app._last_probe.clear()
-    client.post("/api/refresh", {"label": "alt4"})       # 임계 아래로 - 해소 이벤트
+    refresh_and_wait(client, {"label": "alt4"})       # 임계 아래로 - 해소 이벤트
     view = app.state.alerts_view(50)
     assert not any(a["label"] == "alt4" for a in view["active"])
     assert view["events"][0]["level"] == "ok" and view["events"][0]["label"] == "alt4"
 
 
 def test_alerts_escalation_refires(client, app):
-    client.post("/api/refresh", {"label": "alt4"})       # warn 발화
+    refresh_and_wait(client, {"label": "alt4"})       # warn 발화
     n_events = len(app.state.alerts_view(50)["events"])
     app.fake_cct.usage_lines["alt4"]["windows"]["5h"]["utilization"] = 0.95
     app._last_probe.clear()
-    client.post("/api/refresh", {"label": "alt4"})       # warn -> crit 승격 재발화
+    refresh_and_wait(client, {"label": "alt4"})       # warn -> crit 승격 재발화
     view = app.state.alerts_view(50)
     assert len(view["events"]) == n_events + 1
     active = {(a["label"], a["win"]): a for a in view["active"]}
@@ -709,24 +737,24 @@ def test_alerts_escalation_refires(client, app):
 def test_alert_notify_levels_and_no_secret(client, app):
     sent = []
     app.notifier = lambda title, msg: sent.append((title, msg))
-    client.post("/api/refresh", {"label": "alt4"})       # warn - 기본 notify=crit 는 침묵
+    refresh_and_wait(client, {"label": "alt4"})       # warn - 기본 notify=crit 는 침묵
     assert sent == []
-    client.post("/api/refresh", {"label": "alt2"})       # crit 2건(7d, 7f) 발송
+    refresh_and_wait(client, {"label": "alt2"})       # crit 2건(7d, 7f) 발송
     assert len(sent) == 2
     assert all("alt2" in msg for _, msg in sent)
     assert not any("sk-ant" in title + msg for title, msg in sent)
     code, _ = client.post("/api/settings", {"notify": "warn"})
     assert code == 200
-    client.post("/api/refresh", {"label": "alt4b"})      # warn 도 발송
+    refresh_and_wait(client, {"label": "alt4b"})      # warn 도 발송
     assert len(sent) == 3
     client.post("/api/settings", {"notify": "off"})
     app.fake_cct.usage_lines["alt5"]["windows"]["5h"]["utilization"] = 0.99
-    client.post("/api/refresh", {"label": "alt5"})
+    refresh_and_wait(client, {"label": "alt5"})
     assert len(sent) == 3                                # off 면 침묵
 
 
 def test_alerts_hidden_for_label_gone_from_wallet(client, app):
-    client.post("/api/refresh", {"label": "alt2"})
+    refresh_and_wait(client, {"label": "alt2"})
     # 지갑에서 주석 처리된 것처럼 cct ls 에서만 빠진다(대시보드 rm 경로 아님)
     app.fake_cct.accounts.pop("alt2")
     app.fake_cct.order.remove("alt2")
@@ -739,7 +767,7 @@ def test_alerts_hidden_for_label_gone_from_wallet(client, app):
 
 
 def test_alerts_persist_across_restart(client, app):
-    client.post("/api/refresh", {"label": "alt2"})
+    refresh_and_wait(client, {"label": "alt2"})
     reloaded = srv.State(app.state.path)
     assert any(k.startswith("alt2|") for k in reloaded.data["alerts"]["active"])
 
@@ -764,7 +792,7 @@ def test_settings_alert_thresholds(client, app):
 def test_custom_threshold_changes_alerts(client, app):
     code, _ = client.post("/api/settings", {"alert_warn": 30, "alert_crit": 60})
     assert code == 200
-    client.post("/api/refresh", {"label": "main"})         # 7d 0.36 -> warn, 7f 0.71 -> crit
+    refresh_and_wait(client, {"label": "main"})         # 7d 0.36 -> warn, 7f 0.71 -> crit
     active = {(a["label"], a["win"]): a for a in app.state.alerts_view()["active"]}
     assert active[("main", "7d")]["level"] == "warn"
     assert active[("main", "7f")]["level"] == "crit"
@@ -1017,7 +1045,7 @@ def test_providers_bad_provider_400(client, app):
     for path in ("/api/providers/login", "/api/providers/logout"):
         code, body = client.post(path, {"provider": "nope"})
         assert code == 400 and body["error"]["code"] == "bad_provider"
-    code, body = client.post("/api/providers/refresh", {"provider": 3})
+    code, body = prov_refresh_and_wait(client, {"provider": 3})
     assert code == 400
 
 
@@ -1033,7 +1061,7 @@ def test_providers_real_manager_refresh_route(client, app, tmp_path):
     app.providers = srv.pv.ProviderManager(
         store=store, fetchers={"openai": fetch_ok, "xai": fetch_ok})
 
-    code, body = client.post("/api/providers/refresh", {"provider": "xai"})
+    code, body = prov_refresh_and_wait(client, {"provider": "xai"})
     assert code == 200 and calls == ["tok-x"]
     provs = {x["id"]: x for x in body["state"]["providers"]}
     assert provs["xai"]["usage"]["windows"]["weekly"]["used_pct"] == 2.0
@@ -1042,11 +1070,11 @@ def test_providers_real_manager_refresh_route(client, app, tmp_path):
     assert "tok-x" not in raw and "ref-x" not in raw    # 토큰 값 미노출
 
     # 미연결 프로바이더 명시 갱신은 400
-    code, body = client.post("/api/providers/refresh", {"provider": "openai"})
+    code, body = prov_refresh_and_wait(client, {"provider": "openai"})
     assert code == 400 and body["error"]["code"] == "provider_not_connected"
 
     # provider 생략 - 연결된 것만 전부 갱신(쿨다운 무시는 force)
-    code, body = client.post("/api/providers/refresh", {"force": True})
+    code, body = prov_refresh_and_wait(client, {"force": True})
     assert code == 200 and len(calls) == 2
 
     # 실행 로그에 기록되지만 토큰은 없다
@@ -1070,7 +1098,7 @@ def test_providers_second_gpt_slot_routes(client, app):
 
     code, body = client.post("/api/providers/login", {"provider": "openai-2"})
     assert code == 200
-    code, body = client.post("/api/providers/refresh", {"provider": "openai-2"})
+    code, body = prov_refresh_and_wait(client, {"provider": "openai-2"})
     assert code == 200
 
     code, body = client.post("/api/providers/login", {"provider": "openai-3"})
@@ -1091,6 +1119,133 @@ def test_providers_code_route(client, app):
     assert code == 200
     provs = {x["id"]: x for x in body["state"]["providers"]}
     assert provs["xai"]["connected"] is True
+
+
+def test_refresh_starts_in_background_and_dedupes(client, app):
+    # 수집이 느려도 갱신 요청은 시작만 하고 바로 돌아온다. 완료는 state 폴링으로 본다.
+    app.fake_cct.delay = 0.5
+    client.get("/api/state")                       # 스냅샷 캐시를 데워 둔다
+    t0 = time.monotonic()
+    code, out = client.post("/api/refresh", {"all": True})
+    assert code == 200 and time.monotonic() - t0 < 0.4
+    assert out["started"] is True and out["state"]["refreshing"] is True
+    assert out["state"]["refresh_started_at"] is not None
+    assert out["state"]["refreshed_at"] is None    # 아직 완료 전 - 낡은 값임을 숨기지 않는다
+
+    code, out = client.post("/api/refresh", {"all": True})
+    assert code == 200 and out["started"] is False  # 진행 중이면 중복 시작 없음
+
+    state = wait_state(client, lambda st: not st["refreshing"])
+    assert state["refreshed_at"] >= state["refresh_started_at"]
+    assert state["budget"]["usage_probes"] == 6     # 수집은 한 번만 돌았다
+
+
+def test_refresh_state_names_running_labels(client, app):
+    app.fake_cct.delay = 0.3
+    client.get("/api/state")
+    _, out = client.post("/api/refresh", {"label": "main"})
+    assert out["state"]["refreshing_labels"] == ["main"]
+    state = wait_state(client, lambda st: not st["refreshing"])
+    assert state["refreshing_labels"] == [] and state["refresh_failed"] == []
+
+
+def test_failed_refresh_does_not_look_fresh(client, app, monkeypatch):
+    # 응답 없음도 예외도 실패다. 전부 실패하면 refreshed_at 을 올리지 않는다.
+    app.fake_cct.usage_lines["main"].update(state="no_response", windows=None)
+    _, out = refresh_and_wait(client, {"label": "main"})
+    assert out["state"]["refreshed_at"] is None
+    assert out["state"]["refresh_failed"] == ["main"]
+
+    real = app.cct.usage
+
+    def usage(label):
+        if label == "alt2":
+            raise RuntimeError("boom")
+        return real(label)
+    monkeypatch.setattr(app.cct, "usage", usage)
+    _, out = refresh_and_wait(client, {"label": "alt2"})
+    assert out["state"]["refreshed_at"] is None
+    assert out["state"]["refresh_failed"] == ["alt2", "main"]
+
+    # 하나라도 성공하면 완료 시각을 적고, 다시 성공한 라벨은 실패 목록에서 빠진다
+    app.fake_cct.usage_lines["main"].update(state="ok")
+    app._last_probe.clear()
+    _, out = refresh_and_wait(client, {"all": True})
+    assert out["state"]["refreshed_at"] is not None
+    assert out["state"]["refresh_failed"] == ["alt2", "team"]   # team 은 픽스처가 응답 없음이다
+
+
+def test_wallet_writes_wait_for_running_probe(client, app):
+    # 수집 중에 지우면 늦게 끝난 프로브가 지운 기록을 되살린다
+    app._refresh_lock.acquire()
+    app._mark_refresh(["main"])
+    for path, body in (("/api/rm", {"label": "main"}), ("/api/rename", {"old": "main", "new": "gv2"})):
+        code, out = client.post(path, body, WRITE)
+        assert code == 409 and out["error"]["code"] == "busy"
+    # 토큰을 덮어쓰면 옛 토큰의 프로브 결과가 새 등록의 값으로 남는다
+    body = {"label": "main", "token": FAKE_TOKEN, "overwrite": True}
+    code, out = client.post("/api/add", body, WRITE)
+    assert code == 409 and out["error"]["code"] == "busy"
+    assert not calls_of(app, "add")
+    assert client.post("/api/rm", {"label": "alt5"}, WRITE)[0] == 200    # 수집과 무관한 라벨은 그대로
+    app._unmark_refresh()
+    assert client.post("/api/rm", {"label": "main"}, WRITE)[0] == 200
+
+
+def test_refresh_thread_start_failure_releases_lock(client, app, monkeypatch):
+    def no_thread(*a, **kw):
+        raise RuntimeError("can't start new thread")
+    with monkeypatch.context() as m:
+        m.setattr(srv.threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError):
+            app._start_refresh(["main"])
+    assert app.refreshing is False
+    code, out = refresh_and_wait(client, {"label": "main"})
+    assert code == 200 and out["started"] is True
+
+
+def test_state_never_pairs_old_usage_with_idle(app):
+    # 계정 값을 읽는 사이 수집이 끝나도 "옛 값 + 끝남"이 함께 나가지 않는다
+    app.snapshot()
+    app.refreshing = True
+    real = app.state.account
+
+    def account(label):
+        rec = real(label)
+        app.refreshing = False
+        return rec
+    app.state.account = account
+    assert app.build_state()["refreshing"] is True
+
+
+def test_providers_refresh_starts_in_background_and_dedupes(client, app, tmp_path):
+    calls = []
+
+    def fetch_slow(cred):
+        calls.append(cred["access"])
+        time.sleep(0.5)
+        return {"windows": {"weekly": {"used_pct": 2.0, "reset_at": srv.now_i() + 3600}}}
+
+    store = srv.pv.ProviderStore(tmp_path / "prov.json")
+    store.update("xai", access="tok-x", refresh="ref-x", expires=srv.now_i() + 3600)
+    app.providers = srv.pv.ProviderManager(
+        store=store, fetchers={"openai": fetch_slow, "xai": fetch_slow})
+
+    t0 = time.monotonic()
+    code, out = client.post("/api/providers/refresh", {"provider": "xai"})
+    assert code == 200 and time.monotonic() - t0 < 0.4
+    assert out["started"] is True
+    provs = {x["id"]: x for x in out["state"]["providers"]}
+    assert provs["xai"]["refreshing"] is True and provs["xai"]["usage"] is None
+
+    code, out = client.post("/api/providers/refresh", {"provider": "xai"})
+    assert code == 200 and out["started"] is False
+
+    state = wait_state(client, lambda st: not any(x.get("refreshing") for x in st["providers"]))
+    provs = {x["id"]: x for x in state["providers"]}
+    assert provs["xai"]["usage"]["windows"]["weekly"]["used_pct"] == 2.0
+    assert provs["xai"]["usage_at"] is not None
+    assert calls == ["tok-x"]                       # 조회는 한 번만 돌았다
 
 
 def fake_agy(tmp_path, body):

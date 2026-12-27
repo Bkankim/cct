@@ -337,6 +337,165 @@ def test_logout_drops_credential(tmp_path, token_server):
         mgr.close()
 
 
+def slow_manager(tmp_path, token_server, **kw):
+    """조회가 gate 를 열 때까지 멈추는 매니저 - (매니저, 조회 시작 신호, gate)."""
+    entered, gate = threading.Event(), threading.Event()
+
+    def fetch(cred):
+        entered.set()
+        assert gate.wait(5)
+        if kw.get("boom"):
+            raise kw["boom"]
+        return {"windows": {}, "email": "demo@example.com"}
+    return manager_with(tmp_path, token_server, fetcher=fetch), entered, gate
+
+
+def wait_idle(mgr):
+    for _ in range(250):
+        if not any(p["refreshing"] for p in mgr.view()):
+            return
+        time.sleep(0.02)
+    pytest.fail("조회 중 표시가 풀리지 않았다")
+
+
+@pytest.mark.parametrize("boom", [None, pv.ProviderError("http_500", "HTTP 500")])
+def test_logout_during_fetch_leaves_nothing(tmp_path, token_server, boom):
+    mgr, entered, gate = slow_manager(tmp_path, token_server, boom=boom)
+    done = threading.Event()
+    try:
+        mgr.store.update("t", access="a", refresh="r", expires=pv.now_i() + 3600, connected_at=1)
+        assert mgr.start_refresh_usage("t", force=True, on_done=lambda e, ms: done.set())
+        assert entered.wait(5)
+        mgr.logout("t")
+        gate.set()
+        assert done.wait(5)
+        assert mgr.store.get("t") == {}
+        assert "t" not in json.loads(mgr.store.path.read_text())
+    finally:
+        gate.set()
+        mgr.close()
+
+
+def test_logout_during_token_rotation_does_not_revive(tmp_path, token_server, monkeypatch):
+    mgr = manager_with(tmp_path, token_server)
+    real = pv.refresh_credential
+
+    def rotate(spec, refresh):
+        cred = real(spec, refresh)
+        mgr.logout("t")                              # 새 토큰을 받은 직후 연결 해제
+        return cred
+    monkeypatch.setattr(pv, "refresh_credential", rotate)
+    try:
+        mgr.store.update("t", access="old", refresh="orig", expires=1, connected_at=1)
+        mgr.refresh_usage("t", force=True)
+        assert mgr.store.get("t") == {}
+        assert mgr.view()[0]["connected"] is False
+    finally:
+        mgr.close()
+
+
+def test_reconnect_during_fetch_keeps_new_credential_and_fetches_it(tmp_path, token_server):
+    seen, entered, gate, done = [], threading.Event(), threading.Event(), threading.Event()
+
+    def fetch(cred):
+        seen.append(cred["access"])
+        if cred["access"] == "old":
+            entered.set()
+            assert gate.wait(5)
+        return {"windows": {}, "plan": cred["access"]}
+    mgr = manager_with(tmp_path, token_server, fetcher=fetch)
+    try:
+        mgr.store.update("t", access="old", refresh="r", expires=pv.now_i() + 3600, connected_at=1)
+        mgr.start_refresh_usage("t", force=True, on_done=lambda e, ms: done.set())
+        assert entered.wait(5)
+        mgr.logout("t")
+        mgr.store.update("t", access="new", refresh="r2", expires=pv.now_i() + 3600, connected_at=2)
+        mgr._after_login("t")                        # 옛 조회가 안 끝났어도 새 계정을 바로 조회한다
+        gate.set()
+        assert done.wait(5)
+        assert seen == ["old", "new"]
+        rec = mgr.store.get("t")
+        assert rec["access"] == "new" and rec["usage"]["plan"] == "new"
+    finally:
+        gate.set()
+        mgr.close()
+
+
+def test_start_marks_refreshing_before_thread_runs(tmp_path, token_server, monkeypatch):
+    mgr, _, gate = slow_manager(tmp_path, token_server)
+    held = []
+    monkeypatch.setattr(pv.threading.Thread, "start", lambda self: held.append(self))
+    try:
+        mgr.store.update("t", access="a", refresh="r", expires=pv.now_i() + 3600)
+        assert mgr.start_refresh_usage("t", force=True) is True
+        assert mgr.view()[0]["refreshing"] is True     # 스레드가 아직 안 돌아도 표시가 켜져 있다
+        assert mgr.start_refresh_usage("t", force=True) is False
+        gate.set()
+        held[0].run()
+        assert mgr.view()[0]["refreshing"] is False
+    finally:
+        mgr.close()
+
+
+def test_thread_start_failure_releases_slot(tmp_path, token_server, monkeypatch):
+    mgr = manager_with(tmp_path, token_server)
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+    try:
+        mgr.store.update("t", access="a", refresh="r", expires=pv.now_i() + 3600)
+        with monkeypatch.context() as m:
+            m.setattr(pv.threading.Thread, "start", no_thread)
+            with pytest.raises(pv.ProviderError):
+                mgr.start_refresh_usage("t", force=True)
+        assert mgr.view()[0]["refreshing"] is False
+    finally:
+        mgr.close()
+
+
+def test_unexpected_exception_is_recorded_and_reported(tmp_path, token_server):
+    mgr, _, gate = slow_manager(tmp_path, token_server, boom=ValueError("secret-detail"))
+    got = []
+    try:
+        gate.set()
+        mgr.store.update("t", access="a", refresh="r", expires=pv.now_i() + 3600)
+        mgr.start_refresh_usage("t", force=True, on_done=lambda e, ms: got.append(e))
+        wait_idle(mgr)
+        err = mgr.view()[0]["usage_error"]
+        assert "ValueError" in err["message"] and "secret-detail" not in err["message"]
+        for _ in range(100):
+            if got:
+                break
+            time.sleep(0.02)
+        assert got and got[0] is not None
+    finally:
+        mgr.close()
+
+
+def test_view_never_pairs_old_values_with_idle(tmp_path, token_server):
+    """view 가 값을 읽는 사이 조회가 끝나도 "옛 값 + 끝남"이 나가지 않는다(화면이 성공·실패를 잘못 읽는다)."""
+    mgr, entered, gate = slow_manager(tmp_path, token_server, boom=pv.ProviderError("http_500", "HTTP 500"))
+    done = threading.Event()
+    try:
+        mgr.store.update("t", access="a", refresh="r", expires=pv.now_i() + 3600)
+        mgr.start_refresh_usage("t", force=True, on_done=lambda e, ms: done.set())
+        assert entered.wait(5)
+        real = mgr.store.get
+
+        def get_then_finish(pid):
+            rec = real(pid)
+            if not gate.is_set():
+                gate.set()
+                assert done.wait(5)
+            return rec
+        mgr.store.get = get_then_finish
+        item = mgr.view()[0]
+        assert item["refreshing"] or item["usage_error"]
+    finally:
+        gate.set()
+        mgr.close()
+
+
 def test_unknown_provider(tmp_path, token_server):
     mgr = manager_with(tmp_path, token_server)
     try:

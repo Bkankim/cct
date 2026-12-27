@@ -57,6 +57,8 @@ LOG_MAX = 200           # 실행 로그 보관 수
 LIVE_STALE_SEC = 600    # statusline 캐시가 이보다 오래되면 stale
 SNAPSHOT_TTL = 5.0      # status/doctor/ls 오프라인 캐시(초)
 MAX_BODY = 64 * 1024    # 요청 바디 상한
+# 수집 중에 지우거나 이름·토큰을 바꾸면 늦게 끝난 프로브가 옛 계정의 값을 그 라벨에 남긴다
+PROBING_MSG = "'%s' 를 갱신하는 중입니다 - 끝난 뒤 다시 시도하세요"
 PROBE_WORKERS = 6       # usage 프로브 병렬도
 
 # cct 호출 타임아웃(초)
@@ -2773,6 +2775,10 @@ class App:
         self.fake = bool(getattr(cct, "fake", False))
         self.started_at = now_i()
         self.refreshing = False
+        self.refreshing_labels: list[str] = []      # 지금 수집 중인 라벨
+        self._probe_failed: set[str] = set()        # 마지막 프로브가 실패한 라벨
+        self.refresh_started_at: int | None = None
+        self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
         self._refresh_lock = threading.Lock()
         self._snap_lock = threading.RLock()
         self._snap: tuple | None = None
@@ -2968,6 +2974,8 @@ class App:
 
     # -- 상태 조립(PLAN 4.3)
     def build_state(self) -> dict:
+        # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다
+        refreshing, running = self.refreshing, list(self.refreshing_labels)
         status, doctor, entries = self.snapshot()
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
@@ -3000,7 +3008,11 @@ class App:
             "accounts": accounts,
             "live": live,
             "budget": self.state.budget_view(auto, self.next_auto_at),
-            "refreshing": self.refreshing,
+            "refreshing": refreshing,
+            "refreshing_labels": running,
+            "refresh_failed": sorted(e["label"] for e in entries if e["label"] in self._probe_failed),
+            "refresh_started_at": self.refresh_started_at,
+            "refreshed_at": self.refreshed_at,
             "settings": self.state.settings_view(),
             "alerts": self.state.alerts_view(labels=[e["label"] for e in entries]),
             "providers": (self.providers.view() if self.providers is not None else [])
@@ -3108,24 +3120,61 @@ class App:
                     log.warning("알림 발송 실패")
 
     def _run_refresh(self, labels: list[str]) -> tuple[int, dict]:
+        """동기 실행 - 자동 갱신 스케줄러처럼 이미 뒤에서 도는 호출자용."""
         if not self._refresh_lock.acquire(blocking=False):
             return self._err(409, "busy", "이미 갱신이 진행 중입니다")
+        self._mark_refresh(labels)
+        return self._run_refresh_locked(labels)
+
+    def _mark_refresh(self, labels: list[str]) -> None:
+        self.refreshing_labels = list(labels)
+        self.refresh_started_at = now_i()
         self.refreshing = True
+
+    def _unmark_refresh(self) -> None:
+        self.refreshing = False
+        self.refreshing_labels = []
+        self._refresh_lock.release()
+
+    def _start_refresh(self, labels: list[str]) -> bool:
+        """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 돌고 있으면 새로 시작하지 않는다.
+
+        갱신 버튼이 수집 완료를 기다리지 않는 것이 핵심이다. 화면은 state 의
+        refreshing 을 폴링하고, 완료 시각은 refreshed_at 으로 받는다.
+        """
+        if not self._refresh_lock.acquire(blocking=False):
+            return False
+        self._mark_refresh(labels)
+        try:
+            threading.Thread(target=self._run_refresh_locked, args=(labels,),
+                             name="manual-refresh", daemon=True).start()
+        except BaseException:
+            self._unmark_refresh()
+            raise
+        return True
+
+    def _run_refresh_locked(self, labels: list[str]) -> tuple[int, dict]:
         try:
             futures = {label: self._pool.submit(self._probe_one, label) for label in labels}
-            done = []
+            done, any_ok = [], False
             for label, fut in futures.items():
                 try:
-                    fut.result()
+                    if fut.result().get("state") == "ok":
+                        self._probe_failed.discard(label)
+                        any_ok = True
+                    else:
+                        self._probe_failed.add(label)
                     done.append(label)
                 except Exception as exc:
+                    self._probe_failed.add(label)
                     log.warning("프로브 실패 %s: %s", label, type(exc).__name__)
                     self.state.log_add("cct usage --json %s" % label, 125, 0)
+            if any_ok:                      # 전부 실패했으면 낡은 값이 새것처럼 보이지 않게 둔다
+                self.refreshed_at = now_i()
             self.state.save()
             return 200, {"refreshed": done}
         finally:
-            self.refreshing = False
-            self._refresh_lock.release()
+            self._unmark_refresh()
 
     # -- API
     def api_state(self) -> tuple[int, dict]:
@@ -3155,13 +3204,15 @@ class App:
         now = time.time()
         fresh = [l for l in targets if (now - self._last_probe.get(l, 0.0)) < COOLDOWN_SEC]
         targets = [l for l in targets if l not in fresh]
+        if self.refreshing:
+            # 이미 수집 중이면 중복으로 시작하지 않고 그 상태를 바로 돌려준다.
+            return self._ok({"started": False, "refreshing": True, "skipped": fresh})
         if not targets:
             return self._err(429, "too_soon",
                              "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(fresh)))
-        code, payload = self._run_refresh(targets)
-        if code != 200:
-            return code, payload
-        return self._ok({"refreshed": payload["refreshed"], "skipped": fresh})
+        started = self._start_refresh(targets)
+        return self._ok({"started": started, "refreshing": True,
+                         "targets": targets, "skipped": fresh})
 
     def api_check(self, body: dict) -> tuple[int, dict]:
         label, err = self._require_label(body)
@@ -3253,6 +3304,8 @@ class App:
         token = body.get("token")
         if not isinstance(token, str) or not token.strip():
             return self._err(400, "bad_request", "토큰이 비어 있습니다")
+        if label in self.refreshing_labels:
+            return self._err(409, "busy", PROBING_MSG % label)
         overwrite = bool(body.get("overwrite"))
         r = self.cct.add(label, token, overwrite=overwrite)
         token = None
@@ -3269,6 +3322,8 @@ class App:
         label, err = self._require_label(body)
         if err:
             return err
+        if label in self.refreshing_labels:
+            return self._err(409, "busy", PROBING_MSG % label)
         r = self.cct.rm(label)
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.invalidate()
@@ -3277,6 +3332,7 @@ class App:
             return self._cct_err(r)
         self.state.drop_account(label)
         self._last_probe.pop(label, None)
+        self._probe_failed.discard(label)
         self.state.save()
         return self._ok({"label": label, "message": r.message})
 
@@ -3287,6 +3343,8 @@ class App:
         new, err = self._require_label(body, "new")
         if err:
             return err
+        if old in self.refreshing_labels:
+            return self._err(409, "busy", PROBING_MSG % old)
         r = self.cct.rename(old, new)
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.invalidate()
@@ -3296,6 +3354,9 @@ class App:
         self.state.rename_account(old, new)
         if old in self._last_probe:
             self._last_probe[new] = self._last_probe.pop(old)
+        if old in self._probe_failed:
+            self._probe_failed.discard(old)
+            self._probe_failed.add(new)
         self.state.save()
         return self._ok({"old": old, "new": new, "message": r.message})
 
@@ -3943,28 +4004,29 @@ class App:
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
         """연결된 프로바이더의 사용량 재조회. 메타데이터 조회만이라 사용량을 소비하지 않는다.
 
-        agy 는 몇 초가 걸리므로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
+        agy 와 마찬가지로 시작만 시키고 기다리지 않는다. 화면은 state 의 refreshing 을 보고
         다시 읽고, 결과와 오류는 그 칸의 usage·usage_error 로 받는다.
         """
         pid = body.get("provider")
         if self.agy is not None and pid in (None, pv.AGY_ID):
             self.agy.refresh(force=body.get("force") is True)   # 빈 요청으로 60초 간격을 건너뛰지 못한다
             if pid is not None:
-                return self._ok()
+                return self._ok({"started": True, "refreshing": True})
         if self.providers is None:
             return self._err(503, "providers_off", "프로바이더 추적이 꺼져 있습니다")
         if pid is not None and (not isinstance(pid, str) or pid not in pv.PROVIDER_IDS):
             return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
-        t0 = time.monotonic()
+
+        def done(error, ms: int) -> None:
+            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms)
+
         try:
-            self.providers.refresh_usage(pid, force=bool(body.get("force", True)))
+            started = self.providers.start_refresh_usage(
+                pid, force=bool(body.get("force", True)), on_done=done)
         except pv.ProviderError as exc:
-            self.state.log_add("provider usage %s" % (pid or "all"), 1,
-                               int((time.monotonic() - t0) * 1000))
             return self._provider_err(exc)
-        self.state.log_add("provider usage %s" % (pid or "all"), 0,
-                           int((time.monotonic() - t0) * 1000))
-        return self._ok()
+        return self._ok({"started": started,
+                         "refreshing": any(p["refreshing"] for p in self.providers.view())})
 
     def _tokens_payload(self, days: int) -> dict:
         rows = self.db.tokens_report(days)

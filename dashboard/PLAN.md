@@ -122,7 +122,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 |---|---|---|---|
 | GET / | `web/index.html` 정적 | - | 캐시 금지 헤더 |
 | GET /api/state | 전체 상태(캐시) | 없음(status/doctor/ls 는 5초 캐시로 오프라인 호출) | 프로브 유발 금지 |
-| POST /api/refresh `{"label":"main"}` 또는 `{"all":true}` | usage 프로브 | `usage --json <라벨>` 라벨별 병렬(최대 6 워커) | 같은 라벨 60초 내 재요청은 429 `too_soon`. 진행 중이면 409 |
+| POST /api/refresh `{"label":"main"}` 또는 `{"all":true}` | usage 프로브 | `usage --json <라벨>` 라벨별 병렬(최대 6 워커) | 같은 라벨 60초 내 재요청은 429 `too_soon`. 수집은 뒤에서 시작만 하고 바로 응답한다. 진행 중이면 새로 시작하지 않고 200 `started: false` |
 | POST /api/check `{"label"}` | 토큰 점검 | `check <라벨>` rc → valid/invalid/missing | 실호출. 결과·시각 저장 |
 | POST /api/fp `{"label"}` | 지문 (선택) | `fp <라벨>` 파싱 또는 usage 결과에서 파생 | 파생으로 대체 가능 |
 | POST /api/use `{"label"}` | 활성 전환 | `use <라벨>` | 응답에 `hint: "열린 터미널은 cct refresh"` |
