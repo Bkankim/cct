@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -185,8 +186,9 @@ def test_hidden_strip_shows_probe_failure(tmp_path):
     state = {"server": {}, "status": {}, "accounts": [ok, bad, busy],
              "settings": {"hidden": ["fine", "broken", "busy"]}}
     strip = run_mode(tmp_path, state, "hidden")["strip"]
-    assert "조회 실패 2" in strip.split("</summary>")[0]      # 접힌 줄에서도 보인다
-    assert "무효" in strip.split("broken</a>")[1].split("busy</a>")[0] and strip.count("무효") == 1
+    head, items = strip.split("</summary>")                  # 접힌 줄에서도 종류별로 보인다
+    assert "토큰 무효 1" in head and "조회 실패 1" in head
+    assert "무효" in items.split("broken</a>")[1].split("busy</a>")[0] and items.count("무효") == 1
     assert "조회 실패" in strip.split("busy</a>")[1]           # 과부하는 토큰 탓이 아니다
     cards = render_cards(tmp_path, [bad, busy])
     perm = account("perm", {})                               # 403 은 모델별 권한일 수 있다
@@ -312,7 +314,7 @@ def test_split_bar_parts(tmp_path):
         [{"Mac 직접": 40.2, "laptop": 18, "tiny": 0.01}, 14, 0.72],
         [{"Mac 직접": 10}, None, 0.3],        # 그 외를 모르면(기록 전) 미상 표시
         [{}, 0, 0],                           # 사용률 0 이면 막대 없음
-        [{}, None, 0.4],                      # 출처를 하나도 모르면 미상(바깥으로 칠하지 않음)
+        [{}, None, 0.4],                      # 출처를 하나도 모르면 미상(그 외로 칠하지 않음)
         # 측정(프록시 기록) 몫은 실선 이름 그대로, 토큰 추정은 " (추정)", 장부 추정은 " (장부 추정)"
         [{"mac · Orca": 30}, 5, 0.6, {"est": {"mac": 20}, "extSplit": {"pc · 원격": 3}}],
     ]
@@ -323,7 +325,7 @@ def test_split_bar_parts(tmp_path):
     assert r.returncode == 0, r.stderr
     full, unknown, empty, allunknown, mixed = json.loads(r.stdout)
     assert "mac · Orca <b>30%</b>" in mixed and "mac (추정) <b>20%</b>" in mixed
-    assert "pc · 원격 (장부 추정) <b>3%</b>" in mixed and "바깥 <b>2%</b>" in mixed
+    assert "pc · 원격 (장부 추정) <b>3%</b>" in mixed and "그 외 <b>2%</b>" in mixed
     assert mixed.index("mac · Orca") < mixed.index("mac (추정)") < mixed.index("장부 추정")
     assert mixed.count("repeating-linear-gradient") >= 4      # 추정 두 종류는 빗금(막대+범례)
     assert "출처 미상 <b>40%</b>" in allunknown and "그 외" not in allunknown
@@ -332,6 +334,85 @@ def test_split_bar_parts(tmp_path):
     assert full.index("Mac 직접") < full.index("laptop") < full.index("그 외")
     assert "그 외 미상" in unknown
     assert empty == ""
+
+
+def test_split_legend_leaves_out_zero_percent(tmp_path):
+    some, none = run_mode(tmp_path, [[{"mac": 12, "laptop": 0.3}, 0.2, 0.12],
+                                     [{"mac": 0.2, "laptop": 0.4}, 0, 0.01]], "split")
+    bar, legend = some.split('class="split-lg"')
+    assert "laptop 1% 미만" in bar and "그 외 1% 미만" in bar     # 막대에는 남는다
+    assert "mac <b>12%</b>" in legend and "laptop" not in legend and "그 외" not in legend
+    assert "laptop 1% 미만" in none and "split-lg" not in none     # 전부 작으면 범례가 없다
+    assert "<b>0%</b>" not in some + none
+
+
+def detail(kind: str, sec: int) -> dict:
+    now = int(time.time())
+    win = {"reset": now + 3600, "active": True, "peak": 0.4, "requests": 3, "sessions": 1, "hit_at": None, "cost": 1.0,
+           "input": 1, "output": 1, "cache_create": 0, "cache_read": 0, "external_pct": 0, "origin_pct": {"mac": 40}}
+    ses = {"session": "abcdef0123456789", "start": now - 600, "end": now, "origin": "mac", "project": "api", "models": {"claude-opus-5-5": 1},
+           "requests": 3, "input": 1, "output": 1, "cache_create": 0, "cache_read": 0, "cost": 1.0, "limit_errors": 0}
+    return {"window_kind": kind, "window_sec": sec, "windows": [win], "sessions": [ses], "sessions_total": 1, "top_cache": None,
+            "summary": {"requests": 3, "sessions": 1, "cost": 1.0}, "plan": {"usd": 1200, "month_cost": 12345.6, "multiple": 10.3},
+            "insights": {"tokens_per_pct": 1000, "external_share": 0.1, "cache_read_share": 0.5, "limit_hits": 0}}
+
+
+def test_detail_names_the_window_it_measures(tmp_path):
+    out = run_mode(tmp_path, {"dets": [detail("7d", 7 * 86400), detail("5h", 5 * 3600)], "usd": []}, "detail")["dets"]
+    week, five = out
+    assert "7일 창 1%당 토큰" in week["insights"] and "끝난 7일 창" in week["insights"]
+    assert "5h" not in week["insights"] and "5시간" not in week["insights"]
+    assert "5시간 창 1%당 토큰" in five["insights"] and "끝난 5시간 창" in five["insights"]
+    span = lambda h: re.search(r'<td class="tm">([^<]*)', h["windows"]).group(1)
+    assert len(re.findall(r"\d+/\d+", span(week))) == 2         # 7일 창은 끝 날짜도 있어야 읽힌다
+    assert len(re.findall(r"\d+/\d+", span(five))) == 1
+    assert "7일 프리미엄 (7f)" in week["tiles"] and "Opus" not in week["tiles"]
+
+
+def test_detail_tables_carry_labels_for_the_stacked_layout(tmp_path):
+    """폰 폭에서는 머리글이 숨고 칸의 data-k 가 이름이 된다. 이름 없는 칸이 생기면 값의 뜻을 알 수 없다."""
+    out = run_mode(tmp_path, {"dets": [detail("5h", 5 * 3600)], "usd": []}, "detail")["dets"][0]
+    for table in (out["windows"], out["sessions"]):
+        heads = re.findall(r"<th>([^<]*)</th>", table)
+        cells = re.findall(r"<td([^>]*)>", table)
+        assert len(heads) == len(cells)
+        for th, td in zip(heads, cells):
+            key = re.search(r'data-k="([^"]*)"', td)
+            assert (th.startswith(key.group(1)) if key else re.search(r'class="(tm|dt-task)"', td)), (th, td)
+    assert "abcdef01" in out["sessions"]
+    phone = (APP_JS.parent / "app.css").read_text(encoding="utf-8").split("@media (max-width:680px)")[1].split("@media")[0]
+    assert "content:attr(data-k)" in phone and ".dt-table>thead{display:none}" in phone
+    assert ".dt-table>tbody>tr>td.tm{max-width:none}" in phone      # 구간 끝 시각과 세션 ID 를 자르지 않는다
+
+
+def test_money_has_thousands_separators(tmp_path):
+    out = run_mode(tmp_path, {"dets": [detail("5h", 5 * 3600)], "usd": [0, 99.994, 100, 1234.5, 1234567]}, "detail")
+    assert out["usd"] == ["$0.00", "$99.99", "$100", "$1,235", "$1,234,567"]
+    assert "$12,346" in out["dets"][0]["tiles"] and "구독료 $1,200" in out["dets"][0]["tiles"]
+
+
+def test_force_switch_says_why_it_is_off(tmp_path):
+    a = account("main", {"7d": {"utilization": 0.1, "reset": int(time.time()) + 86400, "status": "allowed"}})
+    a["active"] = True
+    html = render_cards(tmp_path, [a])["main"]
+    assert '<span class="hint write-hint">강제 전환은 편집 모드에서 켜집니다</span>' in html
+    a["active"] = False
+    assert "강제 전환" not in render_cards(tmp_path, [a])["main"]
+    assert 'title="7일 프리미엄 (7f)"' in html                   # 카드의 7f 도 상세와 같은 이름
+
+
+def test_gpt_card_with_other_windows(tmp_path):
+    reset = int(time.time()) + 6 * 86400
+    def body(windows):
+        p = {"id": "openai", "kind": "openai", "name": "GPT", "connected": True, "usage_at": 1, "usage": {"windows": windows}}
+        return render_providers(tmp_path, [p])["openai"]
+    week = body({"7d": {"used_pct": 37, "reset_at": reset}})
+    five, seven = week.split('<span class="mk">7d</span>')
+    assert "해당 없음 (주간 한도만)" in five and "%</span>" not in five and "37%" in seven
+    month = body({"30d": {"used_pct": 12, "reset_at": reset}})
+    assert "30d" in month and "12%" in month and "5h" not in month and "7d" not in month
+    both = body({"1d": {"used_pct": 5, "reset_at": reset}, "7d": {"used_pct": 37, "reset_at": reset}})
+    assert "1d" in both and "7d" in both and "주간 한도만" not in both     # 다른 한도가 함께 있다
 
 
 def test_external_estimate_spreads_over_buckets(tmp_path):

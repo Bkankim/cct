@@ -534,9 +534,18 @@ class LoginSession:
 
 # ---------------------------------------------------------------- 사용량 조회
 
+def window_name(sec: Any, fallback: str) -> str:
+    """창 길이(초) → '5h'·'7d'. 길이를 모르면 fallback."""
+    if isinstance(sec, bool) or not isinstance(sec, (int, float)) or not sec >= 3600:
+        return fallback
+    hours = round(sec / 3600)
+    return f"{hours // 24}d" if hours % 24 == 0 else f"{hours}h"
+
+
 def parse_openai_usage(data: dict) -> dict:
     """wham/usage 응답 → 정규화. 실캡처(2026-09) 기준:
-    rate_limit.primary_window(5h)·secondary_window(7d) 의 used_percent·reset_at."""
+    rate_limit.primary_window·secondary_window 의 used_percent·reset_at.
+    창 이름은 limit_window_seconds 로 정한다 - 주간 한도만 있는 계정은 primary_window 가 7d 다."""
     rl = data.get("rate_limit")
     if not isinstance(rl, dict):
         raise ProviderError("parse", "rate_limit 필드가 없음")
@@ -551,7 +560,7 @@ def parse_openai_usage(data: dict) -> dict:
         entry: dict[str, Any] = {"used_pct": round(float(used), 1)}
         if isinstance(w.get("reset_at"), (int, float)):
             entry["reset_at"] = int(w["reset_at"])
-        windows[name] = entry
+        windows[window_name(w.get("limit_window_seconds"), name)] = entry
     if not windows:
         raise ProviderError("parse", "사용량 창을 찾지 못함")
     out: dict[str, Any] = {"windows": windows}
