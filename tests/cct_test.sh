@@ -4501,6 +4501,9 @@ test_proxy(){
   out="$(pxc 'cct proxy use beta')"
   chk_has "같은 라벨이면 그대로" "이미" "$out"
   chk "같은 라벨이면 version 안 바뀜" "$v" "$(px_field "$sb" 2)"
+  out="$(pxc 'set -u; cct proxy use beta')"; rc=$?
+  chk "set -u 셸, 프록시 설정 없음 rc=0" "0" "$rc"
+  chk_not_has "set -u 셸에서 unbound 없음" "unbound" "$out"
   out="$(pxc 'cct proxy use nosuch')"; rc=$?
   chk "토큰 없는 라벨 rc=1" "1" "$rc"
   out="$(pxc 'cct proxy use BAD')"; rc=$?

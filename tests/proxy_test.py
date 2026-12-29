@@ -900,6 +900,13 @@ def test_client_reset_before_headers_is_still_logged(env, up, path, used):
     assert len(log) == 1 and {k: log[0][k] for k in ("in", "out", "cr") if k in log[0]} == used
 
 
+def chunked_post(port: int, body: bytes) -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(b"POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOK["a"].encode()
+              + b"\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+    return s
+
+
 def test_truncated_body_is_not_sent(env, up):
     m = env.master(up)
     s = raw_post(m["port"], 500, b'{"model":')
@@ -909,6 +916,10 @@ def test_truncated_body_is_not_sent(env, up):
     s = socket.create_connection(("127.0.0.1", m["port"]), timeout=10)
     s.sendall(b"POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOK["a"].encode()
               + b"\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nabc")
+    s.shutdown(socket.SHUT_WR)
+    assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+    s.close()
+    s = chunked_post(m["port"], b"2\r\n{}\r\n0\r\n")           # 끝맺음 빈 줄이 없다
     s.shutdown(socket.SHUT_WR)
     assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
     s.close()
@@ -934,8 +945,9 @@ def test_stalled_upload_ends_but_idle_keepalive_and_slow_answer_live(up, monkeyp
     try:
         s = raw_post(port, 500, b'{"model":')       # 올리다 멈춤(끊지는 않음)
         t0 = time.monotonic()
-        assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
-        assert 0.4 < time.monotonic() - t0 < 5 and s.recv(10) == b""
+        with s.makefile("rb") as f:
+            got = f.read()                         # 답이 오고 연결이 닫힐 때까지
+        assert b" 400 " in got.split(b"\r\n")[0] and 0.4 < time.monotonic() - t0 < 5
         s.close()
         # 본문 상한보다 오래 쉰 연결과 오래 걸리는 응답은 끊지 않는다
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -948,22 +960,25 @@ def test_stalled_upload_ends_but_idle_keepalive_and_slow_answer_live(up, monkeyp
         srv.shutdown()
 
 
-def test_trickled_body_has_a_total_deadline(up, monkeypatch):
+@pytest.mark.parametrize("start,drip", [(None, b" "), (b"2\r\n{}\r\n0\r\n", b"X: a\r\n"), (b"", b"1")])
+def test_trickled_body_has_a_total_deadline(up, monkeypatch, start, drip):
     srv = local_proxy(up, monkeypatch, BODY_TIMEOUT=5, BODY_DEADLINE=0.6)
     try:
-        s = raw_post(srv.server_address[1], 500, b"{")
+        port = srv.server_address[1]
+        s = raw_post(port, 500, b"{") if start is None else chunked_post(port, start)
         t0 = time.monotonic()
         s.settimeout(0.1)
-        got = b""
+        got, reset = b"", False
         while time.monotonic() - t0 < 5 and not got:
             try:
-                s.sendall(b" ")
+                s.sendall(drip)
                 got = s.recv(4096)
             except TimeoutError:
                 pass
-            except OSError:
+            except OSError:                        # 닫힌 뒤에 보낸 조각 때문에 답을 못 읽을 수 있다
+                reset = True
                 break
-        assert time.monotonic() - t0 < 4 and up.requests == [] and b" 400 " in got
+        assert time.monotonic() - t0 < 4 and up.requests == [] and (reset or b" 400 " in got)
     finally:
         srv.shutdown()
 

@@ -3712,7 +3712,7 @@ _cct_px_switch() (  # $1 라벨
 $(_cct_fb_live_runs)
 CCT_PX_RUNS
   _cct_fb_unlock
-  applied=0
+  applied=""   # 빈 값 = 프록시 설정 없음(기다리지 않음)
   [ ! -f "$(_cct_px_config)" ] || { _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver"; applied=$?; }
   if [ "$same" = 1 ]; then
     echo "이미 전역 계정이 '$label'"
@@ -3721,12 +3721,12 @@ CCT_PX_RUNS
   fi
   [ "$marked" = 0 ] || echo "✓ 프록시 밖 실행 중 세션 ${marked}개 → $label (다음 요청 한 번 뒤부터)"
   case "$applied" in
-    0) ;;
+    ''|0) ;;
     1) echo "⚠️  프록시가 응답하지 않음 - 다시 뜨면 이 계정으로 돈다. 그 사이 새 cct 실행은 직결로 이 계정을 쓴다" ;;
     3) echo "⚠️  다른 기기 ${_cct_px_hpend}대가 아직 적용 전 - 이 기기는 바뀌었다 (cct proxy state 로 확인)" ;;
     *) echo "⚠️  프록시가 아직 적용하지 않음 - 곧 바뀌지만 그 전 요청은 옛 계정으로 갈 수 있다 (cct proxy state 로 확인)" ;;
   esac
-  if [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
+  if [ -n "$applied" ] && [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
     echo "⚠️  그 뒤 다른 전환이 이겨 지금 전역 계정은 '$_cct_px_hlabel'"
   fi
   exit 0

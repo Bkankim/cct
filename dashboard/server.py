@@ -3126,13 +3126,9 @@ class App:
         for win, key in (("5h", "5h"), ("7d", "7d"), ("7f", "7d_oi")):
             w = windows.get(key)
             if not isinstance(w, dict):
-                # 응답이 없었거나(모든 창) 프리미엄 프로브가 거부됐으면(7f) 그 창은 재지 못한 것이다. 7d 는 모든
-                # 요금제에 있어 빠졌으면 늘 못 잰 것이다(5h 는 없는 요금제가 있다). 안 보인다고 켜져 있던 알림을
-                # 해소로 바꾸지 않는다. 그 창이 초기화됐으면(시각을 모르면 창 길이만큼 지났으면) 놓아 준다.
-                probe = usage.get("probe")
-                unseen = usage.get("state") != "ok" or win == "7d" or (
-                    win == "7f" and isinstance(probe, dict) and bool(probe.get("denied")))
-                old = self.state.active_alert("%s|%s" % (label, win)) if unseen else None
+                # 응답에 없는 창은 재지 못한 것이다. 안 보인다고 켜져 있던 알림을 해소로 바꾸지 않는다.
+                # 그 창이 초기화됐으면(시각을 모르면 창 길이만큼 지났으면) 놓아 준다.
+                old = self.state.active_alert("%s|%s" % (label, win))
                 if old and now_i() < (old.get("reset") or int(old.get("since") or 0)
                                       + (5 * 3600 if win == "5h" else 7 * 86400)):
                     new["%s|%s" % (label, win)] = old

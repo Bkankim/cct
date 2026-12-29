@@ -67,6 +67,7 @@ PEER_LIVE_SEC = 45       # 이 안에 소식이 있던 기기만 "연결됨"으�
 BODY_TIMEOUT = 30        # 본문이 한 조각도 오지 않는 시간
 BODY_DEADLINE = 600      # 본문 전체
 WRITE_TIMEOUT = 3600
+PAID_SCAN_SEC = 30       # 클라이언트가 끊은 뒤 입력 usage 가 실린 첫 이벤트를 기다리는 상한
 PATH_RE = re.compile(r"^/[A-Za-z0-9/_.-]{0,120}$")
 RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FP_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -897,6 +898,18 @@ def make_handler(px: Proxy):
                 left -= len(chunk)
             return b"".join(parts)
 
+        def _read_line(self, end: float) -> bytes | None:
+            """chunked 의 짧은 줄 하나. 끝나기 전에 끊기거나 너무 길면 None."""
+            line = b""
+            while not line.endswith(b"\n"):
+                if time.monotonic() > end:
+                    raise TimeoutError("본문이 너무 오래 걸림")
+                c = self.rfile.read(1)
+                if not c or len(line) >= 8192:
+                    return None
+                line += c
+            return line
+
         def _read_body(self) -> bytes | None:
             """요청 본문. 보내다 끊긴 본문은 None - upstream 에 보내지 않는다."""
             end = time.monotonic() + BODY_DEADLINE
@@ -904,8 +917,8 @@ def make_handler(px: Proxy):
             if "chunked" in te:
                 parts = []
                 while True:
-                    line = self.rfile.readline(65537)
-                    if not line:
+                    line = self._read_line(end)
+                    if line is None:
                         return None
                     try:
                         n = int(line.split(b";", 1)[0].strip(), 16)
@@ -913,15 +926,18 @@ def make_handler(px: Proxy):
                         return None
                     if n == 0:
                         while True:
-                            t = self.rfile.readline(65537)
-                            if t in (b"\r\n", b"\n", b""):
+                            t = self._read_line(end)
+                            if t is None:       # 끝맺음 빈 줄 전에 끊겼다
+                                return None
+                            if t in (b"\r\n", b"\n"):
                                 break
                         break
                     part = self._read_exact(n, end)
                     if part is None:
                         return None
                     parts.append(part)
-                    self.rfile.readline(3)
+                    if self._read_line(end) not in (b"\r\n", b"\n"):
+                        return None
                 return b"".join(parts)
             n = int(self.headers.get("Content-Length") or 0)
             return self._read_exact(n, end)
@@ -1155,7 +1171,7 @@ def make_handler(px: Proxy):
             왔을 때 생성이 이미 끝났으므로 남은 본문을 끝까지 읽는다."""
             if not scan.kind or scan.usage:
                 return
-            end = time.monotonic() + 5
+            end = time.monotonic() + PAID_SCAN_SEC
             try:
                 sock = getattr(getattr(resp.fp, "raw", None), "_sock", None)
                 if sock is None:

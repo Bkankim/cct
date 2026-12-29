@@ -770,6 +770,10 @@ def test_alerts_survive_probe_that_did_not_measure(client, app, monkeypatch):
     app.fake_cct.usage_lines["alt2"].update(json.loads(json.dumps(cur)))
     refresh()
     assert wins()["7d"] == "crit"
+    cur["windows"]["7d_oi"] = None                        # 거부 없이 창만 빠져도 못 잰 것이다
+    app.fake_cct.usage_lines["alt2"].update(json.loads(json.dumps(cur)))
+    refresh()
+    assert wins()["7f"] == "crit"
     app.fake_cct.usage_lines["alt2"].update(state="no_response", windows=None)
     reset = app.state.active_alert("alt2|7f")["reset"]
     monkeypatch.setattr(srv, "now_i", lambda: reset - 1)
