@@ -1375,18 +1375,18 @@ function inUse(){ return Date.now() - INPUT_AT < IDLE_MS; }
 function pushed(){ return !!WATCH && !WATCH_FAILS; }
 function unwatch(){
   var w = WATCH; WATCH = null;
-  clearTimeout(WATCH_LATER);
+  clearTimeout(WATCH_LATER); WATCH_LATER = null;
   if(w){ clearTimeout(w.timer); if(w.ctl) w.ctl.abort(); }
 }
 function watch(){
-  if(WATCH || document.hidden === true || !(RAW && RAW.server && RAW.server.boot)) return;
+  if(WATCH || WATCH_LATER || document.hidden === true || !(RAW && RAW.server && RAW.server.boot)) return;
   var me = WATCH = {epoch: EPOCH, use: inUse(), ctl: typeof AbortController === 'undefined' ? null : new AbortController()};
   var boot = RAW.server.boot, seq = RAW.seq, opt = {method: 'GET', headers: headers(), priority: 'low'};
   if(me.ctl){ opt.signal = me.ctl.signal; me.timer = setTimeout(function(){ me.ctl.abort(); }, 40e3); }
   function end(fails){
     if(WATCH !== me) return false;                 // 숨은 탭이 끊었거나 새로 걸었다
     WATCH = null; WATCH_FAILS = fails; clearTimeout(me.timer);
-    if(fails) WATCH_LATER = setTimeout(watch, Math.min(60e3, 1e3*Math.pow(2, fails)));
+    if(fails) WATCH_LATER = setTimeout(function(){ WATCH_LATER = null; watch(); }, Math.min(60e3, 1e3*Math.pow(2, fails)));
     return true;
   }
   fetch('/api/watch?boot='+boot+'&since='+seq+'&active='+(me.use ? 1 : 0), opt).then(parse).then(function(st){

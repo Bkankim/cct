@@ -130,10 +130,11 @@ const CASES = {
     await tell(at(0, 'c', null, 'two')); return {after, restarted: look()};
   },
   async push_lost(){                     // 끊기면 갈수록 뜸하게 다시 걸고, 바뀐 것 없이 바로 온 답에도 쉬지 않고 묻지 않는다
-    put(ST, at(1, 'a')); await boot(); await lose(); const one = backoffs(); one[0].fn(); await flush(); await lose(); const two = backoffs();
+    put(ST, at(1, 'a')); await boot(); await lose(); const w = waits.length; await poll(); const early = waits.length - w;
+    const one = backoffs(); one[0].fn(); await flush(); await lose(); const two = backoffs();
     two[1].fn(); await flush(); await tell(at(1, 'a')); const three = backoffs(), n = waits.length;
     three[2].fn(); await flush(); await tell({same: true, seq: 1});
-    return {gaps: three.map(t => t.ms), before: n, healed: waits.length - n, polls: timers.some(t => t.every === 30e3)};
+    return {early, gaps: three.map(t => t.ms), before: n, healed: waits.length - n, polls: timers.some(t => t.every === 30e3)};
   },
   async push_hidden(){                   // 안 보이는 탭은 기다리지 않는다. 쉬는 화면은 쓰지 않는다고 알리고, 손대면 바로 알린다
     put(ST, at(1, 'a')); await boot(); const used = waits[0].use; doc.hidden = true; on['doc:visibilitychange']({}); await flush();

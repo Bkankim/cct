@@ -3039,13 +3039,14 @@ class State:
                     was = seen.get(key)
                     if was is None:
                         return w["at"] >= whole
-                    had, more = was.get("at", 0), (w.get("utilization") or 0) - (was.get("utilization") or 0)
-                    if w["at"] == had:               # 같은 초면 새 창, 같은 창이면 높은 쪽. 같으면 바뀐 것이 없다
-                        return (w.get("reset") or 0) > (was.get("reset") or 0) or more > 0 and w.get("reset") == was.get("reset")
-                    # 함께 떠 있던 요청 가운데 먼저 잰 높은 값이 늦게 적히기도 한다. 같은 창에서 사용률은 줄지 않으므로
+                    later, more = w["at"] - was.get("at", 0), (w.get("utilization") or 0) - (was.get("utilization") or 0)
+                    ends, ended = w.get("reset"), was.get("reset")
+                    same = ends == ended or None not in (ends, ended) and abs(ends - ended) < RESET_JITTER_SEC
+                    # 같은 창에서 사용률은 줄지 않는다. 가까운 때에 잰 값이 어긋나면 어느 쪽을 먼저 쟀든, 늦게 적혔든
                     # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
-                    return w["at"] > had or (more > 0 and w["at"] >= whole and had - w["at"] <= UTIL_SETTLE_SEC
-                                             and w.get("reset") == was.get("reset"))
+                    if same and more and abs(later) <= UTIL_SETTLE_SEC:
+                        return more > 0 and (later >= 0 or w["at"] >= whole)
+                    return later > 0 or later == 0 and not same and (ends or 0) > (ended or 0)
                 new = {k: w for k, w in new.items() if wins(k, w)}
                 if not new:
                     return None
@@ -3923,7 +3924,8 @@ class App:
                 held.append(label)
             else:
                 ask.append(label)
-        spared = [x for x in live + held if now - self._spared.get(x, 0.0) >= COOLDOWN_SEC]   # 잇달아 눌러도 한 번으로 센다
+        # 잇달아 눌러도 한 번으로 세고, 이미 묻는 중인 계정은 아낀 것이 아니다
+        spared = [x for x in live + held if x not in self._running and now - self._spared.get(x, 0.0) >= COOLDOWN_SEC]
         self._spared.update(dict.fromkeys(spared, now))
         self.state.bump_spared(len(spared))
         return ask, cool, live, held

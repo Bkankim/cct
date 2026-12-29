@@ -166,6 +166,19 @@ def test_higher_header_logged_late_still_counts(app, proxied):
     assert app.state.observe("main", late, now - 20, partial=True) is None and shown() == 0.61
 
 
+def test_newer_lower_value_waits_until_values_settle(app):
+    # 상태 표시줄이 60% 를 알린 직후에 온 55% 헤더는 함께 떠 있던 요청의 것이다. 오래 이어지면 받아들인다
+    now = int(time.time())
+    def seen(u, at, shift=0):
+        app.state.observe("main", {**ok(**{"5h": window(u, now + 3600 + shift)}), "source": "proxy"}, at, partial=True)
+        return app.state.account("main")["usage"]["windows"]["5h"]["utilization"]
+    assert seen(0.60, now - 300) == 0.60 and seen(0.55, now - 299) == 0.60
+    assert seen(0.55, now - 298, shift=2) == 0.60                     # 초기화 시각이 몇 초 흔들려도 같은 창이다
+    assert seen(0.62, now - 297) == 0.62
+    assert seen(0.55, now - 297 + srv.UTIL_SETTLE_SEC + 1) == 0.55
+    assert seen(0.01, now, shift=5 * 3600) == 0.01                    # 새 창은 바로 받는다
+
+
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):
     now = ts._passive_setup(app, tmp_path, five=42, seven=1)
     app.state.observe("main", ok(**{"5h": window(0.1, now + 3600, now - 60), "7d": window(0.5, now + 86400, now + 60)}), now - 60)
@@ -600,6 +613,11 @@ def test_prefetch_never_exceeds_probes_spared_today(app, shelf):
     for _ in range(3):
         assert app._triage(["alt4"])[3] == ["alt4"]
     assert app.state.data["budget"]["spared"] == 1                    # 잇달아 누른 것은 한 번이다
+    app._spared.clear()
+    app._running["alt4"] = object()                                   # 이미 묻는 중이면 아낀 것이 아니다
+    app._triage(["alt4"])
+    del app._running["alt4"]
+    assert app.state.data["budget"]["spared"] == 1
     assert shelf.tick(srv.PREFETCH_SEC + 1) == 1 and shelf.tick(srv.PREFETCH_SEC + 1) == 1
 
 

@@ -837,7 +837,7 @@ def test_screen_order(case, want):
     ("pushed", {"asking": True, "shown": True, "done": "a 갱신 완료", "reads": 0, "since": [1, 2, 3]}),
     ("pushed_late", {"after": B, "again": 3, "next": C}),
     ("poll_behind", {"after": B, "restarted": C}),
-    ("push_lost", {"gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
+    ("push_lost", {"early": 0, "gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
     ("push_hidden", {"used": True, "cut": True, "back": 1, "idle": False, "woke": True}),
     ("known", {"shown": True, "button": False,
                "said": "전체 갱신: 새로 물을 계정 없음 · 방금 지나간 요청의 값 1개, 60초 안에 조회함 1개, 토큰 무효 1개"}),
