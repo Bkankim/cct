@@ -189,6 +189,10 @@ def test_hidden_strip_shows_probe_failure(tmp_path):
     assert "무효" in strip.split("broken</a>")[1].split("busy</a>")[0] and strip.count("무효") == 1
     assert "조회 실패" in strip.split("busy</a>")[1]           # 과부하는 토큰 탓이 아니다
     cards = render_cards(tmp_path, [bad, busy])
+    perm = account("perm", {})                               # 403 은 모델별 권한일 수 있다
+    perm["usage"].update(state="no_response", windows=None, probe={"denied": "403"})
+    html = render_cards(tmp_path, [perm])["perm"]
+    assert "조회 실패" in html and "무효" not in html and "재발급" not in html
     assert "재발급" in cards["broken"] and "재발급" not in cards["busy"] and "529" in cards["busy"]
 
 

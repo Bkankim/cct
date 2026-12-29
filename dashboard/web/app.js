@@ -275,8 +275,8 @@ function checkWord(a){
   if(!a.check) return ['', '미확인'];
   return a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
 }
-// 토큰이 거부된 응답(401·403)만 무효다. 과부하나 연결 실패는 토큰 탓이 아니다.
-function tokenRefused(a){ return a.denied==='401' || a.denied==='403'; }
+// 토큰이 거부된 응답(401)만 무효다. 403 은 모델별 권한일 수 있고, 과부하나 연결 실패는 토큰 탓이 아니다.
+function tokenRefused(a){ return a.denied==='401'; }
 // 조회 실패·토큰 무효 이름. 카드 배지와 숨긴 계정 줄이 같이 쓴다. 없으면 ''.
 function failWord(a){
   if(!a.token) return '';
@@ -334,7 +334,7 @@ function accountCard(a, dups, noActive){
   } else if(a.state==='no_response'){
     body = naMetric('5h','응답 실패') + naMetric('7d','응답 실패') + naMetric('7f','응답 실패');
     note = tokenRefused(a)
-      ? '<div class="ac-note bad">토큰이 거부됐습니다('+a.denied+'). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>'
+      ? '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>'
       : '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 재지 못했습니다. 잠시 뒤 다시 갱신하고, 계속되면 토큰을 점검하세요.</div>';
   } else if(a.state==='parse_error'){
     body = naMetric('5h','해석 실패') + naMetric('7d','해석 실패') + naMetric('7f','해석 실패');

@@ -11,7 +11,7 @@
   - A 429 that arrives after the global account changed is retried on the current account, not on the first account
     in the fallback order, so it no longer overrides the account you just chose.
   - The usage probe asks for 1 output token instead of 32, and a 401 is no longer followed by a second call with
-    the same rejected token. The dashboard says "무효" (invalid) only for 401 and 403; other failures say "조회 실패".
+    the same rejected token. The dashboard says "무효" (invalid) only for 401; other failures say "조회 실패".
   - A probe response without any utilization window (for example a 529) is now `no_response`, not `ok`. A 429 block
     is cleared only when the probe confirmed it (premium probe 200 and a 7d window status), and dashboard alerts
     stay on for windows that were not measured. `cct check` with no registered accounts returns `2` instead of `0`.
