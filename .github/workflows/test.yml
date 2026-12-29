@@ -75,6 +75,9 @@ jobs:
       - name: Run proxy tests
         run: uv run --with pytest pytest tests/proxy_test.py -q
 
+      - name: Run dashboard tests
+        run: uv run --with pytest pytest dashboard/tests -q
+
       - name: Run full suite with a clean disable environment
         run: |
           env \

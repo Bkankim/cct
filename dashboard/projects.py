@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -89,6 +90,7 @@ class Projects:
         self._history_sig: tuple | None = None
         self._starts: tuple[tuple | None, dict[str, str]] = (None, {})
         self._git: dict[str, tuple[str, str] | None] = {}
+        self.rev = 0                   # 이름을 다시 읽을 때마다 오른다 - 만들어 둔 응답이 옛 이름인지 이 번호로 본다
         self.reload()
 
     # -- 저장된 이름
@@ -104,6 +106,9 @@ class Projects:
             self._places = {path: (repo, name) for path, repo, name in self.db.project_places()}
             self._links = self.db.session_parents()
             self._cache: dict[tuple, Place] = {}
+            # 봇 폴더의 주인이 바뀐 시각들. 두 시각 사이에 바뀐 적이 없으면 어느 폴더든 뜻이 같다(era)
+            self._turns = sorted({r[2] for rows in bots.values() for r in rows[:-1]})
+            self.rev += 1
 
     def refresh(self) -> None:
         """Orca 파일과 출처표를 다시 읽어 DB 에 남긴다. 스캔 스레드에서 부른다."""
@@ -258,7 +263,15 @@ class Projects:
 
     def start_of(self, session: str) -> str | None:
         """세션이 시작한 폴더. 훅 기록에 폴더가 없으면(옛 훅, cct 밖 실행) 첫 메시지의 폴더."""
-        return self.starts().get(session) or self.db.session_first_cwds([session]).get(session)
+        return self.starts().get(session) or self.db.session_first_cwds([session]).get(session, (None,))[0]
+
+    def era(self, at: int | None) -> int:
+        """시각이 속한 구간 번호. 번호가 같은 두 시각은 같은 이름으로 풀린다(_bot 의 고르기와 같은 경계)."""
+        return len(self._turns) if at is None else bisect_left(self._turns, at)
+
+    def turns(self, a: int, b: int) -> list[int]:
+        """a 와 b 사이에서 끝난 구간들의 마지막 시각(b 가 든 구간은 빼고)."""
+        return self._turns[self.era(a):self.era(b)]
 
     # -- 폴더 하나의 뜻
     def _bot(self, folder: str, at: int | None) -> Place:
@@ -360,7 +373,7 @@ class Projects:
         via 는 띄운 봇이다(자기가 봇이면 없음). folder 는 옛 기록의 폴더 끝 이름(경로를 모를 때만 쓴다).
         """
         start = self.starts().get(session or "") or start or cwd
-        key = (session, cwd, folder, start, parent, at if start and start.startswith(self.bots_root + "/") else None)
+        key = (session, cwd, folder, start, parent, self.era(at))
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None:

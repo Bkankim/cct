@@ -719,3 +719,59 @@ def test_account_detail_marks_estimates(tmp_path, estimated):
         assert got.count("추정 · Opus 5 단가") == 2             # 모델별 막대와 요청 줄
     else:
         assert "추정 단가" not in got and "추정 · " not in got
+
+
+# ---------------------------------------------------------------- 읽기와 전환의 순서
+
+def net(case: str) -> dict:
+    r = subprocess.run(["node", str(HERE / "web_net.js"), str(APP_JS), case], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+A, B, C = ({"a": "active", "b": "", "c": ""}, {"a": "", "b": "active", "c": ""}, {"a": "", "b": "", "c": "active"})
+B_PENDING = {"a": "active", "b": "pending", "c": ""}
+
+
+@pytest.mark.parametrize("case, want", [
+    ("unchanged", {"first": None, "asked": [True, True], "rewrites": 0, "after": C}),
+    ("late_read", {"asked": True, "switched": B, "after": B, "reread": 1}),
+    ("pending", {"during": B_PENDING, "said": 0, "text": True, "slow": True, "after": B, "toast": 1}),
+    ("failed", {"partly": [B, True, False], "unsure": True, "after": A, "note": True, "toast": True, "next": C}),
+    ("answer_lost", {"after": B, "said": True, "wrong": False}),
+    ("list_unread", {"said": True, "wrong": False, "after": B}),
+    ("queued", {"during": B_PENDING, "sent": 0, "text": True, "sentAfter": 1, "after": B}),
+    ("queue_expired", {"sent": 0, "after": A, "note": True}),
+    ("other_period", {"bad": True, "healed": "", "reread": 1, "late": ""}),
+    ("detail_wakes", {"asked": 1, "marked": True, "then": True}),
+    ("rest_failed", {"asked": 1, "again": 2, "waiting": False, "marked": True, "toast": True}),
+    ("booted", {"drawn": A, "before": 0, "after": 1, "inm": True}),
+    ("stale", {"timers": 1, "before": 1, "after": 2, "now": B}),
+])
+def test_screen_order(case, want):
+    assert net(case) == want
+
+
+def test_screen_survives_one_dead_source():
+    out = net("one_dead")
+    assert out["quiet"] == "" and out["healed"] == "" and out["drawn"] == C
+    assert "어디서 썼나 2분 전 값" in out["note"]
+
+
+def test_old_answer_is_named_when_the_server_cannot_refresh():
+    out = net("stuck")
+    assert "서비스 10분 전 값" in out["note"] and out["healed"] == ""
+
+
+def test_known_period_is_shown_with_its_age_when_it_cannot_be_read():
+    out = net("known_period")
+    assert out["differ"] and out["same"] and "비용 5분 전 값" in out["note"] and "30일" not in out["note"]
+
+
+def test_hidden_tab_is_quiet():
+    out = net("hidden")
+    assert out["asleep"] == 0 and out["awake"] >= 4
+
+
+def test_detail_shows_known_value_with_its_time():
+    assert net("detail_cached") == {"pre": 1, "low": True, "at_once": True, "marked": True, "then": True, "cleared": True}

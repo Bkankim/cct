@@ -26,6 +26,27 @@ function clock(ts, withDate){ var d=new Date(ts); var t=pad(d.getHours())+':'+pa
 function remaining(ts){ var diff=ts-Date.now(); if(diff<=0) return '지남'; var d=Math.floor(diff/D), h=Math.floor(diff%D/H), m=Math.floor(diff%H/M); if(d>0) return d+'d'+h+'h'; if(h>0) return h+'h'+m+'m'; return m+'m'; }
 function resetText(ts, withDate){ if(!ts) return '리셋 -'; return remaining(ts)+' · '+clock(ts, withDate); }
 function ago(ts){ if(!ts) return '-'; var s=Math.round((Date.now()-ts)/1000); if(s<60) return s+'초 전'; if(s<3600) return Math.round(s/60)+'분 전'; return Math.round(s/3600)+'시간 전'; }
+// 지난 시간은 글자만 따로 고친다(tickAgo) - 시간이 흘렀다고 카드 전체를 다시 그리지 않게.
+function agoTag(ts){ return ts ? '<b data-ago="'+ts+'">'+ago(ts)+'</b>' : '<b>-</b>'; }
+function tickAgo(){ each(document, '[data-ago]', function(n){ var t = ago(+n.getAttribute('data-ago')); if(n.textContent !== t) n.textContent = t; }); }
+// 지난 시간만 다른 HTML 은 같은 것으로 본다
+function sameHtml(h){ return h.replace(/(data-ago="\d+">)[^<]*/g, '$1'); }
+// 내용이 그대로면 DOM 을 건드리지 않는다. 바꿨으면 true
+function setHtml(host, html){
+  var k = sameHtml(html);
+  if(host._html === k) return false;
+  host._html = k; host.innerHTML = html;
+  return true;
+}
+// 자식을 [[키, HTML], ...] 와 맞춘다. 순서가 같으면 내용이 바뀐 자식만 갈아 끼운다.
+function patchList(host, parts){
+  var keys = parts.map(function(p){ return p[0]; }).join('\n'), now = parts.map(function(p){ return sameHtml(p[1]); });
+  var was = host._list;
+  if(was && was.keys === keys && host.children.length === parts.length){
+    parts.forEach(function(p, i){ if(was.html[i] !== now[i]) host.children[i].outerHTML = p[1]; });
+  } else host.innerHTML = parts.map(function(p){ return p[1]; }).join('');
+  host._list = {keys: keys, html: now};
+}
 function pct(u){ return (u===null||u===undefined) ? '-' : Math.round(u*100)+'%'; }
 function fmtTok(n){ n=n||0; if(n>=1e9) return (n>=1e10?Math.round(n/1e9):(n/1e9).toFixed(1))+'B'; if(n>=1e6) return (n>=1e7?Math.round(n/1e6):(n/1e6).toFixed(1))+'M'; if(n>=1e3) return (n>=1e4?Math.round(n/1e3):(n/1e3).toFixed(1))+'K'; return String(Math.round(n)); }
 function usd(v){ v=v||0; return '$'+(v>=100 ? v.toFixed(0) : v.toFixed(2)); }
@@ -99,14 +120,87 @@ function runMotion(){
 }
 
 // ── API ───────────────────────────────────────────────────────────
-function api(path, body){
-  var opt = { method: body===undefined ? 'GET' : 'POST', headers: {} };
-  if(body!==undefined){ opt.headers['Content-Type']='application/json'; opt.body=JSON.stringify(body); }
-  if(writeOn()) opt.headers['X-CCT-Write']='1';
-  return fetch(path, opt).then(function(r){
-    return r.json().catch(function(){ return {error:{code:'bad_json',message:'응답을 해석할 수 없음 (HTTP '+r.status+')'}}; })
-      .then(function(j){ if(!r.ok || (j && j.error)) throw new Error((j && j.error && j.error.message) || ('HTTP '+r.status)); return j; });
+// 읽기: 주소마다 마지막 응답을 메모리에 두고 ETag 로 묻는다. 그대로면(304) 본문을 다시 받지도 풀지도 않는다.
+//   - 같은 주소를 이미 묻는 중이면 그 응답을 함께 쓴다.
+//   - 쓰기(POST)가 끝나면 EPOCH 가 오른다. 그 앞에 보낸 읽기는 옛 상태일 수 있어 버리고 다시 묻는다 -
+//     전환 전에 출발한 응답이 늦게 와서 전환 뒤 화면을 덮지 않는다.
+//   - 서버가 옛 값을 먼저 줬으면(X-CCT-Stale) 잠시 뒤 한 번 더 묻는다.
+var NET = {}, EPOCH = 0, READ_TIMEOUT = 20e3;
+var FOLLOW = {};                         // 주소 -> 다시 읽어 화면에 반영하는 함수
+function entry(path){ return NET[path] || (NET[path] = {tries: 0}); }
+function api(path, body, low){ return body === undefined ? read(path, low) : write(path, body); }
+function parse(r){
+  return r.json().catch(function(){ return {error:{code:'bad_json',message:'응답을 해석할 수 없음 (HTTP '+r.status+')'}}; })
+    .then(function(j){ if(!r.ok || (j && j.error)) throw new Error((j && j.error && j.error.message) || ('HTTP '+r.status)); return j; });
+}
+function headers(){ return writeOn() ? {'X-CCT-Write': '1'} : {}; }
+function write(path, body){
+  var h = headers(); h['Content-Type'] = 'application/json';
+  return fetch(path, {method: 'POST', headers: h, body: JSON.stringify(body)}).then(parse)
+    .then(function(j){ EPOCH++; return j; }, function(e){ EPOCH++; throw e; });   // 실패해도 일부는 바뀌었을 수 있다
+}
+function head(r, k){ return r.headers && r.headers.get ? r.headers.get(k) : null; }
+function read(path, low){
+  var n = entry(path);
+  if(n.boot){ n.boot = false; settle(path, n); return Promise.resolve(n.data); }
+  if(n.wait && n.wait.epoch === EPOCH) return n.wait.p;
+  var epoch = EPOCH, h = headers(), opt = {method: 'GET', headers: h};
+  if(n.etag && n.data) h['If-None-Match'] = n.etag;
+  if(low) opt.priority = 'low';
+  if(typeof AbortSignal !== 'undefined' && AbortSignal.timeout) opt.signal = AbortSignal.timeout(READ_TIMEOUT);   // 답 없는 서버가 다음 읽기를 막지 않게
+  var res, wait = {epoch: epoch};
+  wait.p = fetch(path, opt).then(function(r){ res = r; return r.status === 304 && n.data ? n.data : parse(r); }).then(function(j){
+    if(n.wait === wait) n.wait = null;
+    if(epoch !== EPOCH) return read(path, low);
+    n.data = j; n.etag = head(res, 'ETag'); n.err = null; n.okAt = Date.now();
+    n.at = ms(+head(res, 'X-CCT-As-Of') || null) || n.okAt;
+    n.stale = head(res, 'X-CCT-Stale') === '1';
+    settle(path, n);
+    return j;
+  }, function(e){
+    if(n.wait === wait) n.wait = null;
+    if(epoch !== EPOCH) return read(path, low);
+    n.err = e.message || '실패'; renderSources();
+    throw e;
   });
+  n.wait = wait;
+  return wait.p;
+}
+function settle(path, n){
+  if(!n.stale) n.tries = 0;
+  else if(FOLLOW[path] && n.tries < 5) setTimeout(FOLLOW[path], 300*Math.pow(2, n.tries++));
+  renderSources();
+}
+// index.html 이 실어 온 첫 화면 응답을 넣어 둔다 - 첫 읽기는 왕복 없이 끝난다.
+function takeBoot(){
+  var b;
+  try { b = JSON.parse(el('boot').textContent); } catch(_){ return; }
+  Object.keys(b || {}).forEach(function(p){
+    NET[p] = {tries: 0, boot: true, data: b[p].data, etag: b[p].etag, at: b[p].as_of*1000, okAt: Date.now(), stale: b[p].stale};
+  });
+}
+// 수집원 하나가 늦거나 죽어도 나머지는 그대로 보인다. 어느 값이 언제 것인지는 위쪽 한 줄로 알린다.
+// 지금 화면이 쓰는 주소들. 기간을 바꾸면 주소도 바뀌고, 비용은 고른 기간과 30일을 함께 쓴다.
+function sources(){
+  return [['/api/state', '계정 상태'], ['/api/split', '어디서 썼나'], ['/api/proxy', '전역 계정'], ['/api/services', '서비스'],
+          ['/api/history?hours='+HIST_HOURS, '사용률 그래프'], ['/api/tokens?days='+TOK_DAYS, '비용'], ['/api/tokens?days=30', '비용 30일']];
+}
+function sourceNotes(net, degraded, now){
+  var seen = {}, out = [];
+  sources().forEach(function(s){
+    var n = net[s[0]];
+    if(!n || seen[s[0]]) return;
+    seen[s[0]] = true;
+    // 답은 왔어도 서버가 새로 읽지 못해 옛 값을 거듭 주는 때(stale)도 있다
+    var late = n.at && now - n.at > 90e3 && (n.stale || s[0] === '/api/state');
+    if(n.err || late) out.push(s[1]+(n.at ? ' '+ago(n.at)+' 값' : ' 못 받음'));
+  });
+  return out.concat(degraded || []);
+}
+function renderSources(){
+  var host = el('src-note'), rows = sourceNotes(NET, S && S.degraded, Date.now());
+  host.hidden = !rows.length;
+  setHtml(host, rows.length ? '늦은 값: '+esc(rows.join(', '))+' · 나머지는 지금 값' : '');
 }
 
 // ── /api/state → 뷰모델 ───────────────────────────────────────────
@@ -124,6 +218,7 @@ function toView(st){
     },
     budget: st.budget || {},
     refreshing: !!st.refreshing,
+    degraded: st.degraded || [],
     settings: st.settings || {},
     providers: st.providers || [],
     doctor: (st.doctor && st.doctor.items) || [],
@@ -305,8 +400,9 @@ function hasWin(a){ return !!(a.w5 || a.w7 || a.wf); }
 function accountCard(a, dups, noActive){
   var fail = failWord(a);
   var top = headroom(a);
-  var cls = 'acct t c2' + (a.isActive?' is-active':'');
-  var badges = '';
+  var sw = SWT && SWT.label === a.label ? SWT : null, moving = sw && sw.phase !== 'fail';
+  var cls = 'acct t c2' + (a.isActive?' is-active':'') + (moving?' is-pending':'');
+  var badges = moving ? '<span class="badge acc" role="status"><span class="spin"></span>'+(sw.phase==='wait' ? '앞 작업 뒤 전환' : sw.slow ? '아직 응답 없음 · 계속 확인 중' : '전환 중')+'</span>' : '';
   if(a.isActive) badges += '<span class="badge on">활성</span>';
   if(a.isDefault) badges += '<span class="badge">'+(noActive ? '활성 없음 · 기본으로 실행' : '기본')+'</span>';
   if(a.plan && a.plan.name) badges += '<span class="badge plan" title="'+esc(a.plan.auto
@@ -351,14 +447,17 @@ function accountCard(a, dups, noActive){
     body += a.denied ? naMetric('7f', '프로브 거부 '+a.denied, true) : metric('7f', a.wf, true, 'a:'+a.label+':7f');
   }
 
-  var probeTxt = a.probeAt ? ago(a.probeAt) : (a.token ? '미확인' : '-');
-  var meta = '<div class="ac-meta"><span class="mi">확인 <b>'+probeTxt+'</b></span></div>';
+  if(sw && sw.phase === 'fail') note += '<div class="ac-note bad" role="alert">'
+    + (sw.unsure ? '전환됐는지 확인하지 못했습니다' : a.isActive ? '활성 계정은 바뀌었지만 전환 중 문제가 있었습니다' : '전환 실패, 활성 계정은 그대로입니다')
+    + ': '+esc(sw.msg)+'</div>';
+  var probeTxt = a.probeAt ? agoTag(a.probeAt) : (a.token ? '<b>미확인</b>' : '<b>-</b>');
+  var meta = '<div class="ac-meta"><span class="mi">확인 '+probeTxt+'</span></div>';
   var dis = a.token ? '' : ' disabled';
   var act = '<div class="ac-act">'
     // sticky 활성 카드라도 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 전환 버튼을 낸다
     + (a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label)
         ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 옮깁니다 (편집 모드)">강제 전환</button>'
-        : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+dis+'>이 계정으로 전환</button>')
+        : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+(moving ? ' disabled' : dis)+'>'+(moving ? '전환 중' : '이 계정으로 전환')+'</button>')
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">갱신</button>'
     + '</div>';
   return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'
@@ -379,9 +478,15 @@ function addCard(){
     + '</form></article>';
 }
 function renderCards(){
-  if(DRAG) return;   // 끄는 중에는 카드를 다시 그리지 않는다(놓을 때 저장 응답으로 그린다)
+  if(DET_LABEL){ MAIN_OLD = true; return; }   // 상세를 보는 동안 가려진 카드는 돌아올 때 한 번만 그린다
+  if(DRAG){ SKIPPED = true; return; }   // 끄는 중에는 카드를 다시 그리지 않는다(놓을 때 저장 응답으로 그린다)
   var host = el('cards');
   if(!S.accounts.length){
+    host._list = null;
+    if(S.degraded.indexOf('계정 목록') >= 0){
+      host.innerHTML = '<div class="empty t c6"><b>계정 목록을 읽지 못했습니다</b><span><code>cct ls</code> 가 끝나지 않았습니다. 곧 다시 읽습니다.</span></div>';
+      return;
+    }
     host.innerHTML = '<div class="empty t c6"><b>등록된 계정이 없습니다</b>'
       + '<span>터미널에서 <code>cct add &lt;라벨&gt;</code> 로 setup-token 을 등록하면 여기에 카드가 생깁니다.</span></div>' + addCard();
     return;
@@ -391,8 +496,11 @@ function renderCards(){
   var hidden = S.accounts.filter(function(a){ return a.hidden; });
   var strip = host.querySelector && host.querySelector('.hidden-strip');
   var open = !!(strip && strip.open);   // 주기 재렌더에도 펼친 상태를 유지한다
-  host.innerHTML = shown.map(function(a){ return accountCard(a, dups, noActive); }).join('') + addCard() + hiddenStrip(hidden, open);
-  motion();
+  var parts = shown.map(function(a){ return [a.label, accountCard(a, dups, noActive)]; }).concat([['+', addCard()]]);
+  if(hidden.length) parts.push(['-', hiddenStrip(hidden, false)]);
+  patchList(host, parts);
+  if(open){ strip = host.querySelector('.hidden-strip'); if(strip) strip.open = true; }
+  tickAgo(); syncWrite(host); motion();
 }
 // 숨긴 계정은 카드 대신 접힌 줄 하나로 남긴다. 되살리기는 편집 모드에서만 한다.
 function hiddenStrip(list, open){
@@ -468,8 +576,8 @@ function agyCard(p){
   return '<article class="acct prov t c2"><div class="ac-head">'+provLogo('agy')
     + '<span class="lbl">'+esc(p.name)+'</span><span class="ac-badges">'+badges+'</span></div>'
     + note + '<div class="ac-metrics'+(err && groups.length ? ' old' : '')+'">'+body+'</div>'
-    + '<div class="ac-meta"><span class="mi">'+(err ? '마지막 정상' : '확인')+' <b>'+(p.usage_at?ago(ms(p.usage_at)):'미확인')+'</b></span>'
-    + (err && err.at ? '<span class="mi">실패 <b>'+ago(ms(err.at))+'</b></span>' : '') + '</div>'
+    + '<div class="ac-meta"><span class="mi">'+(err ? '마지막 정상' : '확인')+' '+(p.usage_at?agoTag(ms(p.usage_at)):'<b>미확인</b>')+'</span>'
+    + (err && err.at ? '<span class="mi">실패 '+agoTag(ms(err.at))+'</span>' : '') + '</div>'
     + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬 agy usage 실행 - 몇 초 걸리고 사용량 소비 0"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div></article>';
 }
 function provCard(p){
@@ -493,7 +601,7 @@ function provCard(p){
   if(!u && !p.usage_error) body = naMetric(gpt?'5h':'wk', '미확인', false);
   if(p.usage_error && !u) body = naMetric(gpt?'5h':'wk', '조회 실패', true);
   var meta = '<div class="ac-meta">'
-    + '<span class="mi">확인 <b>'+(p.usage_at?ago(ms(p.usage_at)):'미확인')+'</b></span>'
+    + '<span class="mi">확인 '+(p.usage_at?agoTag(ms(p.usage_at)):'<b>미확인</b>')+'</span>'
     + (p.email ? '<span class="mi">계정 <b>'+esc(p.email)+'</b></span>' : '')
     + '</div>';
   var act = '<div class="ac-act">'
@@ -512,8 +620,8 @@ function renderProviders(){
   PROV_SKIPPED = !!host.querySelector('details[open]');   // 더보기 메뉴를 연 동안엔 미루고, 닫으면 그린다
   if(PROV_SKIPPED) return;
   var P = S.providers || [];
-  host.innerHTML = P.length ? P.map(provCard).join('')
-    : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>';
+  setHtml(host, P.length ? P.map(provCard).join('')
+    : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>');
 }
 var provPoll = null;
 function startProvPoll(){
@@ -674,15 +782,16 @@ function renderDoctor(){
 function renderLog(){
   var L = S.log;
   var sum = el('logblock').querySelector('summary .hint');
-  if(sum) sum.textContent = L.length ? '최근 ' + Math.min(L.length,12) + '건 · 토큰 값은 기록하지 않음' : '기록 없음';
-  el('log').innerHTML = L.length ? L.slice(0,12).map(function(x){
+  var bad = L.slice(0,12).filter(function(x){ return x.rc!==0; }).length;
+  if(sum) sum.textContent = L.length ? '최근 ' + Math.min(L.length,12) + '건' + (bad ? ' · 실패 '+bad+'건' : '') + ' · 토큰 값은 기록하지 않음' : '기록 없음';
+  setHtml(el('log'), L.length ? L.slice(0,12).map(function(x){
     var d=new Date(x.at);
     return '<li><span class="t">'+clock(x.at,false)+':'+pad(d.getSeconds())+'</span>'
       + '<span class="c"'+(x.n>1 && x.first ? ' title="'+esc(clock(x.first,false)+'부터 같은 결과 '+x.n+'번')+'"' : '')+'>'
       + esc(x.cmd)+(x.note ? ' · '+esc(x.note) : '')+(x.n>1 ? ' ×'+x.n : '')+'</span>'
       + '<span class="rc'+(x.rc===0?'':' bad')+'">rc '+x.rc+'</span>'
       + '<span class="ms">'+x.ms+'ms</span></li>';
-  }).join('') : '<li><span class="c">기록 없음</span></li>';
+  }).join('') : '<li><span class="c">기록 없음</span></li>');
 }
 
 // ── 임계·알림 설정 - 서버 검증이 최종, 실패하면 입력값을 원복한다 ────
@@ -822,6 +931,8 @@ function renderTok(){
       + '<td class="cx">'+fmtTok((m.cache_create||0)+(m.cache_read||0))+'</td>'
       + '<td class="tc">'+usd(m.cost)+'</td>';
   };
+  var big = (TOK.models||[])[0];           // 비용순 첫 줄 - 펼치기 전에도 무엇이 큰지 보이게 한다
+  el('tok-sum').textContent = big ? '모델 '+TOK.models.length+'개 · 가장 큰 몫 '+modelName(big.model)+' '+usd(big.cost)+' / '+usd(T.cost) : '집계 없음';
   var mrows = (TOK.models||[]).map(function(m){ return '<tr>'+cells(m, m.model)+'</tr>'; }).join('');
   host.innerHTML =
       '<div class="tok-chart">'+bars+'</div>'
@@ -836,21 +947,32 @@ function renderTok(){
 }
 
 // ── 히스토리·토큰 로드 - 로컬 저장소만 읽는 GET, 프로브 0회 ──────────
+// 기간을 바꾸면 전에 받은 그 기간의 값부터 그린다 - 못 받아도 위쪽 표시의 시각과 보이는 값이 같다.
 function loadHist(){
-  return api('/api/history?hours='+HIST_HOURS).then(function(r){
+  var hours = HIST_HOURS, path = '/api/history?hours='+hours;
+  function draw(r){
+    if(!r || hours !== HIST_HOURS || HIST === r.series) return;      // 기간을 또 바꿨거나 그대로다(304)
     HIST = r.series || {};
     if(S && !menuOpen()) renderCards();
     if(DET_LABEL) loadDetail();          // 조회 직후 상세의 사용률 기록도 갱신
-  }).catch(function(){});
+  }
+  draw(entry(path).data); renderSources();
+  return api(path).then(draw).catch(function(){});
 }
 function loadTok(){
-  var days = TOK_DAYS;
-  return Promise.all([api('/api/tokens?days='+days), days<30 ? api('/api/tokens?days=30') : null]).then(function(rs){
-    if(days !== TOK_DAYS) return;        // 기다리는 사이 기간을 또 바꿨다
-    var r = rs[0];
-    TOK = r; TOK30 = rs[1]; renderTok();
+  var days = TOK_DAYS, paths = ['/api/tokens?days='+days].concat(days<30 ? ['/api/tokens?days=30'] : []);
+  function draw(rs){
+    if(days !== TOK_DAYS || !rs[0]) return;        // 기다리는 사이 기간을 또 바꿨다
+    var same = TOK === rs[0] && TOK30 === (rs[1] || null);
+    TOK = rs[0]; TOK30 = rs[1] || null;
+    if(same) renderTokMeta(); else renderTok();
+  }
+  draw(paths.map(function(p){ return entry(p).data; })); renderSources();
+  return Promise.all(paths.map(function(p){ return api(p); })).then(function(rs){
+    if(days !== TOK_DAYS) return;
+    draw(rs);
     clearTimeout(tokTimer);
-    if(r.scanning) tokTimer = setTimeout(loadTok, 3e3);   // 스캔이 도는 동안 3초 폴링
+    if(rs[0].scanning) tokTimer = setTimeout(loadTok, 3e3);   // 스캔이 도는 동안 3초 폴링
   }).catch(function(){});
 }
 
@@ -858,11 +980,15 @@ function loadTok(){
 function menuOpen(){ return !!document.querySelector('#cards details.menu[open]'); }
 function render(skipCards){
   if(!S) return;
-  renderTop(); syncSettings();
+  renderTop();
+  if(DET_LABEL){ MAIN_OLD = true; renderDetail(); syncWrite(); return; }   // 가려진 메인은 돌아올 때 그린다
+  MAIN_OLD = false;
+  syncSettings();
+  SKIPPED = !!skipCards;
   if(!skipCards) renderCards();
   renderProviders(); renderDoctor(); renderLog();
-  if(DET_LABEL) renderDetail();
   syncWrite();
+  tickAgo();
   motion();
 }
 
@@ -1061,7 +1187,7 @@ function cardOrderAfterMove(labels, hidden, label, ref){
 function cardSaveMove(label, refLabel, item, refEl, liftedFrom){
   var host = el('cards'), items = cardEls(), rects = {};
   items.forEach(function(c){ rects[c.getAttribute('data-l')] = c.getBoundingClientRect(); });
-  cardMove(host, item, refEl);
+  cardMove(host, item, refEl); host._list = null;   // 손으로 옮긴 DOM 은 다음에 통째로 맞춘다
   item.scrollIntoView({block: 'nearest', inline: 'nearest'});
   var labels = S.accounts.map(function(a){ return a.label; });
   var hidden = S.accounts.filter(function(a){ return a.hidden; }).map(function(a){ return a.label; });
@@ -1185,11 +1311,24 @@ function showErr(m){
 
 // ── 상태 로드 ─────────────────────────────────────────────────────
 function load(quiet){
-  return api('/api/state').then(function(st){ RAW=st; S=toView(st); showErr(''); render(quiet && menuOpen()); loadSplit(); loadServices(); loadProxy(); return st; })
-    .catch(function(e){ showErr(e.message); throw e; });
+  loadSplit(); loadServices(); loadProxy();          // 서로 기다리지 않는다 - 하나가 늦어도 나머지는 먼저 보인다
+  return api('/api/state').then(function(st){
+    showErr('');
+    if(RAW === st && S && !quietStale()){ tickAgo(); return st; }   // 그대로다(304)
+    RAW = st; S = toView(st); render(quiet && menuOpen());
+    renderSources(); renderServices0(); renderProxy0();
+    return st;
+  }).catch(function(e){ showErr(e.message); throw e; });
 }
+// 같은 응답이어도 다시 그려야 하는 때: 메뉴를 열었거나 카드를 끌고 있어 지난번에 건너뛰었다
+var SKIPPED = false;
+function quietStale(){ return SKIPPED && !menuOpen() && !DRAG; }
+function renderServices0(){ var h = el('svc-host'); if(!(h && h.querySelector('details[open]'))) renderServices(); }
+function renderProxy0(){ var h = el('proxy-host'); if(!(h && h.querySelector('details[open]'))) renderProxy(); }
+var QUEUED = null;                       // 다른 작업이 도는 동안 누른 전환(마지막 하나)
+var QUEUE_MS = 10e3;                     // 이보다 오래 밀린 전환은 실행하지 않는다 - 잊었을 때 계정이 바뀌지 않게
 function act(btn, label, fn){
-  if(busy) return Promise.resolve();
+  if(busy){ toast('앞 작업이 끝난 뒤 다시 눌러 주세요 - '+label+'은 시작하지 않았습니다', true); return Promise.resolve(); }
   busy = true;
   var old = btn ? btn.innerHTML : null;
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
@@ -1197,7 +1336,14 @@ function act(btn, label, fn){
     if(res && res.state){ RAW=res.state; S=toView(res.state); render(); } else { return load(); }
   }).then(function(){ toast(label+' 완료'); })
     .catch(function(e){ toast(label+' 실패: '+e.message, true); if(btn){ btn.disabled=false; btn.innerHTML=old; } })
-    .then(function(){ busy=false; if(btn && document.body.contains(btn)){ btn.disabled=false; btn.innerHTML=old; } });
+    .then(function(){ busy=false; if(btn && document.body.contains(btn)){ btn.disabled=false; btn.innerHTML=old; } runQueued(); });
+}
+function runQueued(){
+  var q = QUEUED; QUEUED = null;
+  if(!q) return;
+  if(Date.now() - q.at <= QUEUE_MS) return useRun(q.label, q.path);
+  SWT = {label: q.label, phase: 'fail', msg: '앞 작업이 '+Math.round(QUEUE_MS/1000)+'초 넘게 걸려 시작하지 않았습니다. 다시 눌러 주세요'};
+  if(S) renderCards();
 }
 function copy(s){ if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(s).then(function(){ toast('복사됨: '+s); }, function(){ toast(s); }); } else toast(s); }
 function closeMenus(except){
@@ -1358,6 +1504,9 @@ var DET = null, DET_LABEL = null, DET_RANGE = 24, DET_REQ = {};
 var DET_SHOW = 10, DET_MORE = {};   // 긴 표 기본 노출 행 수 · 표별 펼침 상태(win: 기준 창 구간, ses: 세션)
 var DET_STACK = 'model', DET_EXT = true, DET_LINE = true;   // 타임라인 필터: 쌓는 기준 · 외부 추정 · 사용률 선
 var DET_DAYS = 7, WIN5 = 5*H;
+var DET_ALL = false, DET_ERR = '', DET_DRAWN = null;   // 세션 전체를 받았는지 · 마지막 확인 실패 · 그래프로 그린 자료
+var MAIN_OLD = false;                                 // 상세를 보는 동안 밀린 메인 화면 그리기
+function detPath(l, all){ return '/api/account?label='+encodeURIComponent(l)+'&days='+DET_DAYS+(all ? '' : '&top='+DET_SHOW); }
 function detWin(){ return DET && DET.window_sec ? DET.window_sec*1000 : WIN5; }      // 이 계정의 기준 창 길이(ms)
 function detWinName(){ return DET && DET.window_kind === '7d' ? '7일' : '5시간'; }
 function modelName(m){
@@ -1434,9 +1583,7 @@ var SVC = [];
 function loadServices(){
   return api('/api/services').then(function(r){
     SVC = r.services || [];
-    // 목록이 그대로여도 다시 그린다: 메뉴의 계정 목록은 지갑(S.accounts)에서 오므로 추가·삭제·숨기기를 따라가야 한다.
-    var host = el('svc-host');
-    if(!(host && host.querySelector('details[open]'))) renderServices();
+    renderServices0();       // 메뉴의 계정 목록은 지갑에서 오므로 load() 도 상태를 받은 뒤 다시 그린다
   }).catch(function(){});
 }
 function svcLabelText(s){ return s.state === 'ok' ? s.label : s.state === 'unmatched' ? '지갑과 다름' : '미지정'; }
@@ -1472,26 +1619,55 @@ function servicesHtml(svc, accs, write){
 // "이 계정으로 전환" 하나(카드 버튼·프록시 띠 메뉴 공통): sticky + 프록시 전역 계정 + 헬퍼 모드 세션.
 // 결과 안내(이 전환이 닿지 않는 런타임)는 토스트가 사라진 뒤에도 프록시 띠 메뉴에 남긴다.
 var LAST_SWITCH = null;
+// 전환의 화면 상태. 끝났다는 표시는 서버가 확인한 뒤에만 한다.
+//   wait: 앞 작업이 끝나길 기다림, send: 서버가 처리 중, fail: 오류(일부만 바뀌었을 수 있다). 없으면 null
+var SWT = null;
+var ASK = null;                          // 확인창에서 묻는 전환 {label, path}
 function switchTo(b, l, path){
   var px = PX && PX.installed && PX.epoch;
-  var q = px
-    ? l+' 로 전환할까요?\n이 기기의 활성 계정과 전 기기 전역 계정(프록시를 거치는 런타임은 다음 요청부터)을 함께 바꿉니다.\n서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작합니다.'
-    : l+' 를 활성(sticky) 계정으로 기록할까요?\n새 셸은 자동 적용, 열린 터미널은 cct refresh 가 필요합니다.';
-  if(!confirm(q)) return;
-  var done = null;
-  return act(b, l+' 로 전환', function(){
-    return api(path, {label:l}).then(function(r){
-      done = r;
-      if(r.proxy) PX = r.proxy;
-      LAST_SWITCH = {label: l, notes: r.notes || []};
-      renderProxy();
-      return r;
-    });
-  }).then(function(){
-    // act 가 마지막에 "… 완료" 토스트를 띄우므로 안내 토스트는 그 뒤에 띄워야 덮이지 않는다
-    if(!done) return;
+  ASK = {label: l, path: path};
+  el('use-title').textContent = l+' 로 전환할까요?';
+  el('use-text').textContent = px
+    ? '이 기기의 활성 계정과 전 기기 전역 계정(프록시를 거치는 런타임은 다음 요청부터)을 함께 바꿉니다. 서비스 지정 계정은 그대로, 프롬프트 캐시는 새로 시작합니다.'
+    : '활성(sticky) 계정으로 기록합니다. 새 셸은 자동 적용, 열린 터미널은 cct refresh 가 필요합니다.';
+  el('dlg-use').showModal();
+}
+// 갱신이나 다른 작업이 도는 중에 눌러도 버리지 않는다. 바로 "앞 작업 뒤 전환"을 보이고 끝나면 이어서 한다.
+function useRun(l, path){
+  if(busy){
+    QUEUED = {label: l, path: path, at: Date.now()}; SWT = {label: l, phase: 'wait'};
+    if(S) renderCards();
+    return Promise.resolve();
+  }
+  var done = null, mine = SWT = {label: l, phase: 'send'};
+  busy = true;
+  if(S) renderCards();
+  var slow = setTimeout(function(){ if(SWT === mine){ mine.slow = true; renderCards(); } }, 5e3);
+  return api(path, {label: l}).then(function(r){
+    done = r;
+    if(r.proxy) PX = r.proxy;
+    LAST_SWITCH = {label: l, notes: r.notes || []};
+    SWT = null; RAW = r.state; S = toView(r.state);
+    renderProxy(); render();
+    if(S.degraded.length) load().catch(function(){});   // 전환은 됐지만 일부를 못 읽었다 - 30초를 기다리지 않는다
+    impact(l);
+    // 안내가 있으면 오래 띄운다. 끝났다는 말은 서버 응답 뒤인 여기서만 한다
     var extra = done.notes || [];
     toast((done.message || ('활성 = '+l))+(extra.length ? ' · '+extra.join(' · ') : ' · 열린 터미널에서는 cct refresh'), false, extra.length ? 9000 : 0);
+  }).catch(function(e){
+    var bad = SWT = {label: l, phase: 'fail', msg: e.message, unsure: true};
+    toast(l+' 로 전환 실패: '+e.message, true);
+    // 일부만 바뀌었거나 답만 끊겼을 수 있어 실제 상태를 다시 읽는다. 읽기 전에는 그대로라고 말하지 않는다
+    return api('/api/state').then(function(st){ bad.unsure = false; RAW = st; S = toView(st); render(); }, function(){}).then(function(){ return load(); })
+      .catch(function(){}).then(function(){ if(S) renderCards(); });
+  }).then(function(){ clearTimeout(slow); busy = false; return runQueued(); });
+}
+// 전환이 확인된 순간만 한 번 멈칫하고 테두리가 퍼진다. 장식이라 처리나 다음 조작을 기다리게 하지 않는다(CSS 가 움직임 줄이기를 따른다).
+function impact(l){
+  each(el('cards'), 'article.acct.is-active', function(n){
+    if(n.getAttribute('data-l') !== l) return;
+    n.classList.add('hit');
+    n.addEventListener('animationend', function(){ n.classList.remove('hit'); }, {once: true});
   });
 }
 
@@ -1501,8 +1677,7 @@ function loadProxy(){
   return api('/api/proxy').then(function(r){
     var was = pxCardKey(PX);
     PX = r;
-    var host = el('proxy-host');
-    if(!(host && host.querySelector('details[open]'))) renderProxy();
+    renderProxy0();
     // 활성 카드의 "이 계정으로 전환"/"강제 전환" 버튼은 전역 계정(프록시 up 여부 무관)에 따라 달라진다
     if(was !== pxCardKey(PX) && S && !menuOpen()) renderCards();
   }).catch(function(){ var was = pxCardKey(PX); PX = null; renderProxy(); if(was && S && !menuOpen()) renderCards(); });
@@ -1511,7 +1686,7 @@ function pxCardKey(px){ return px && px.installed && px.epoch && px.label ? px.l
 function renderProxy(){
   var host = el('proxy-host'); if(!host) return;
   var accs = (S && S.accounts || []).filter(function(a){ return a.token && !a.hidden; });
-  host.innerHTML = proxyHtml(PX, accs, writeOn(), Math.floor(Date.now()/1000));
+  setHtml(host, proxyHtml(PX, accs, writeOn(), Math.floor(Date.now()/1000)));
 }
 // 기기 상태: 적용 (epoch, version)이 마스터와 같으면 적용됨, 다르면 대기, 마지막 접속 40초 넘으면 끊김.
 function proxyPeerState(p, px, now){
@@ -1570,7 +1745,7 @@ var SPLIT = {};
 function loadSplit(){
   return api('/api/split').then(function(r){
     var next = r.split || {};
-    if(JSON.stringify(next) === JSON.stringify(SPLIT)) return;
+    if(next === SPLIT || JSON.stringify(next) === JSON.stringify(SPLIT)) return;
     SPLIT = next;
     if(S && !menuOpen() && !DRAG) renderCards();
   }).catch(function(){});
@@ -1588,16 +1763,39 @@ function durTxt(sec){ var h=Math.floor(sec/3600), m=Math.round(sec%3600/60); ret
 function detRoute(){
   var m = /^#\/account\/([a-z0-9_]+)$/.exec(location.hash);
   el('main').hidden = !!m; el('detail').hidden = !m;
-  if(!m){ DET_LABEL = null; return; }
-  if(DET_LABEL !== m[1]){ DET_LABEL = m[1]; DET = null; DET_REQ = {}; DET_MORE = {}; window.scrollTo(0, 0); }
-  renderDetail(); loadDetail();
+  if(!m){ DET_LABEL = null; if(MAIN_OLD) render(); return; }
+  if(DET_LABEL !== m[1]){
+    DET_LABEL = m[1]; DET_REQ = {}; DET_MORE = {}; DET_ALL = false; DET_ERR = '';
+    DET = (NET[detPath(m[1])] || {}).data || null;    // 전에 본 값이 있으면 그 시각과 함께 먼저 보이고 확인한다
+    window.scrollTo(0, 0);
+  }
+  loadDetail(); renderDetail();            // 묻기 시작한 뒤에 그려야 "확인 중"이 보인다
 }
 function loadDetail(){
-  var l = DET_LABEL; if(!l) return Promise.resolve();
-  return api('/api/account?label='+encodeURIComponent(l)+'&days='+DET_DAYS).then(function(r){
-    if(l !== DET_LABEL) return;
-    DET = r; renderDetail();
-  }).catch(function(e){ if(l === DET_LABEL) toast('상세 불러오기 실패: '+e.message, true); });
+  var l = DET_LABEL, all = DET_ALL; if(!l) return Promise.resolve();
+  var late = setTimeout(function(){ if(l === DET_LABEL) renderDetail(); }, 1500);   // 답이 늦으면 지금 값의 시각을 보인다
+  return api(detPath(l, all)).finally(function(){ clearTimeout(late); }).then(function(r){
+    if(l !== DET_LABEL || all !== DET_ALL) return;
+    DET = r; DET_ERR = ''; renderDetail();
+  }).catch(function(e){
+    if(l !== DET_LABEL || all !== DET_ALL) return;
+    DET_ERR = e.message;
+    if(all && DET && DET.sessions.length < DET.sessions_total) DET_ALL = DET_MORE.ses = false;   // 나머지를 못 받았다 - 보이던 10줄과 그 시각으로 돌아간다
+    renderDetail(); toast('상세 불러오기 실패: '+e.message, true);
+  });
+}
+// 누를 것 같은 카드의 상세를 낮은 순위로 미리 받는다. 서버가 메모리에서 답하고 프로브는 없다.
+function prefetch(l){
+  var n = l && NET[detPath(l)];
+  if(!l || (n && (n.wait || Date.now() - n.okAt < 5e3))) return;
+  if(navigator.connection && navigator.connection.saveData === true) return;
+  api(detPath(l), undefined, true).catch(function(){});
+}
+function detStamp(){
+  var n = NET[detPath(DET_LABEL, DET_ALL)] || {}, at = n.at;
+  if(!DET || !at) return '';
+  if(DET_ERR) return '<span class="dt-meta bad">'+clock(at, true)+' 값 · 다시 확인하지 못했습니다</span>';
+  return Date.now() - at > 10e3 && n.wait ? '<span class="dt-meta">'+agoTag(at)+' 값 · 확인 중</span>' : '';
 }
 function tile(k, v, bar, d){
   return '<div class="dt-tile"><span class="k">'+k+'</span><span class="v">'+v+'</span>'+(bar||'')+'<span class="d">'+d+'</span></div>';
@@ -1617,11 +1815,11 @@ function detHead(a){
   if(fail) badges += '<span class="badge bad">'+fail+'</span>';
   if(a && a.w5 && a.w5.s==='rejected') badges += '<span class="badge bad">5h 차단</span>';
   var meta = a ? '<span class="dt-meta">org <b>'+esc(a.org||'-')+'</b> · 7d 초기화 <b>'+(a.w7&&a.w7.r?clock(a.w7.r,true):'-')
-    +'</b> · 마지막 조회 <b>'+(a.probeAt?ago(a.probeAt):'-')
-    +'</b> · 토큰 점검 <b class="'+ck[0]+'">'+ck[1]+'</b>'+(a.check&&a.check.at?' '+ago(a.check.at):'')+'</span>' : '';
+    +'</b> · 마지막 조회 <b>'+(a.probeAt?agoTag(a.probeAt):'-')
+    +'</b> · 토큰 점검 <b class="'+ck[0]+'">'+ck[1]+'</b>'+(a.check&&a.check.at?' '+agoTag(a.check.at):'')+'</span>' : '';
   var dis = a && a.token ? '' : ' disabled';
   return '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a>'
-    + '<div class="dt-acct">'+provLogo('claude')+'<h1>'+esc(l)+'</h1>'+badges+meta+'</div>'
+    + '<div class="dt-acct">'+provLogo('claude')+'<h1>'+esc(l)+'</h1>'+badges+meta+detStamp()+'</div>'
     + '<div class="tctl"><button class="btn sm" data-act="check" data-l="'+esc(l)+'"'+dis+'>토큰 점검</button>'
     + '<button class="btn sm" data-act="usage" data-l="'+esc(l)+'"'+dis+' title="cct usage - 실프로브라 사용량을 소비합니다">지금 조회</button></div></header>';
 }
@@ -1806,10 +2004,12 @@ function detFilters(){
 }
 // 긴 표는 최근 DET_SHOW 행만 두고 나머지는 접는다. 펼침 상태는 재렌더에도 유지하고 계정이 바뀌면 초기화한다.
 function moreRows(list, key){ return DET_MORE[key] ? list : list.slice(0, DET_SHOW); }
-function moreRow(total, key, cols){
+function moreRow(total, key, cols, rows){
   if(total <= DET_SHOW) return '';
+  var rest = rows ? DET.summary.cost - rows.slice(0, DET_SHOW).reduce(function(t, r){ return t+r.cost; }, 0) : 0;
+  var got = rows && DET_MORE[key] && rows.length < total;       // 펼쳤지만 나머지 줄이 아직 오는 중
   return '<tr class="dt-more"><td colspan="'+cols+'"><button class="btn sm ghost" type="button" data-more="'+key+'">'
-    + (DET_MORE[key] ? '접기' : '나머지 '+(total-DET_SHOW)+'개 펼치기')+'</button></td></tr>';
+    + (got ? '<span class="spin"></span> 나머지 '+(total-rows.length)+'개 받는 중' : DET_MORE[key] ? '접기' : '나머지 '+(total-DET_SHOW)+'개 펼치기'+(rest > 0.005 ? ' ('+usd(rest)+')' : ''))+'</button></td></tr>';
 }
 // 지금 열린 5h 창을 어디서 썼는지. 지난 창은 아래 구간 표의 막대로 본다.
 function detOrigin(){
@@ -1870,7 +2070,7 @@ function detSessions(){
         + '<td>'+s.requests+'</td><td>'+fmtTok(s.input+s.cache_create)+'</td><td>'+fmtTok(s.output)+'</td><td>'+fmtTok(s.cache_read)+'</td>'
         + '<td class="tc">'+usd(s.cost)+'</td><td class="'+(s.limit_errors?'bad':'dim')+'">'+(s.limit_errors||'-')+'</td></tr>'
         + (open ? '<tr class="dt-sub"><td colspan="11"><div class="dt-req">'+reqTable(s.session)+'</div></td></tr>' : '');
-    }).join('') + moreRow(DET.sessions.length, 'ses', 11) + '</tbody></table></div>';
+    }).join('') + moreRow(DET.sessions_total || DET.sessions.length, 'ses', 11, DET.sessions) + '</tbody></table></div>';
 }
 // 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇. 대화 기록에 없는 요청은 출처의 근거 등급과 부른 봇(봇의 등급은 따로 적는다)
 var GRADES = ['실측', '추정', '모름'];
@@ -1905,7 +2105,7 @@ function hbars(rows, key, colorOf, sub, show){
   }).join('');
 }
 function detInsights(){
-  var ins = DET.insights, top = DET.sessions.slice().sort(function(a,b){ return b.cache_read-a.cache_read; })[0];
+  var ins = DET.insights, top = DET.top_cache;
   var hits = DET.windows.filter(function(w){ return w.hit_at; }).map(function(w){ return mdhm(w.hit_at*1000); });
   function card(k, v, d){ return '<div class="dt-card"><span class="k">'+k+'</span><span class="v">'+v+'</span><span class="d">'+d+'</span></div>'; }
   return card('5h 1%당 토큰', ins.tokens_per_pct ? '≈ '+fmtTok(ins.tokens_per_pct) : '-', '로컬 사용이 있는 창 중 외부 사용이 가장 적은 창 기준 · 캐시 읽기 포함')
@@ -1915,13 +2115,13 @@ function detInsights(){
 }
 function renderDetail(){
   var host = el('detail'); if(!DET_LABEL) return;
-  if(host.contains(document.activeElement) && document.activeElement.tagName==='INPUT') return;   // 입력 중엔 다시 그리지 않는다
+  if(host.contains(document.activeElement) && document.activeElement.tagName==='INPUT' && document.activeElement.type!=='checkbox') return;   // 입력 중엔 다시 그리지 않는다
   var a = acc(DET_LABEL);
-  if(!DET){ host.innerHTML = detHead(a)+'<p class="hint dt-loading">불러오는 중…</p>'; return; }
+  if(!DET){ setHtml(host, detHead(a)+'<p class="hint dt-loading">'+(DET_ERR ? '받지 못했습니다: '+esc(DET_ERR) : '불러오는 중…')+'</p>'); return; }
   var est = estLine(DET.estimated || {});
   var seg = '<span class="dt-seg"><button class="btn sm'+(DET_RANGE===24?' on':'')+'" data-range="24">24시간</button>'
           + '<button class="btn sm'+(DET_RANGE===168?' on':'')+'" data-range="168">7일</button></span>';
-  host.innerHTML = detHead(a) + detTiles(a) + (est ? '<p class="hint dt-foot">'+est+'</p>' : '') + detOrigin()
+  var fresh = setHtml(host, detHead(a) + detTiles(a) + (est ? '<p class="hint dt-foot">'+est+'</p>' : '') + detOrigin()
     + '<section class="panel"><div class="p-head"><h3>사용률 · 토큰 타임라인</h3><span class="hint">선 = '+detWinName()+' 사용률(조회 시점) · 막대 = 이 맥에서 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분) · 빗금 = 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
     + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'
@@ -1936,12 +2136,15 @@ function renderDetail(){
     + detProjects() + '</div></section></div>'
     + '<section class="panel"><div class="p-head"><h3>분석</h3><span class="hint">최근 '+DET_DAYS+'일 · 추정치</span></div><div class="p-body dt-cards">'+detInsights()+'</div></section>'
     + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+' · ' : '세션 기록 없음 (훅 미설치) · ')
-    + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기·도구 포함)이 계정별로 나뉩니다. 웹·앱 등 프록시 밖 사용은 사용률 선과 외부 추정으로만 보입니다.</p>';
-  detChart();
+    + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기·도구 포함)이 계정별로 나뉩니다. 웹·앱 등 프록시 밖 사용은 사용률 선과 외부 추정으로만 보입니다.</p>');
+  tickAgo();
+  if(fresh || DET_DRAWN !== DET){ DET_DRAWN = DET; detChart(); }
 }
 el('detail').addEventListener('click', function(e){
   var mb = e.target.closest('[data-more]');
-  if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail(); return; }
+  if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail();
+    if(mk === 'ses' && DET_MORE.ses && DET && DET.sessions.length < DET.sessions_total){ DET_ALL = true; loadDetail(); }   // 나머지 줄은 펼칠 때 받는다
+    return; }
   var r = e.target.closest('[data-range]');
   if(r){ DET_RANGE = +r.getAttribute('data-range'); renderDetail(); return; }
   var st = e.target.closest('[data-stack]');
@@ -1987,6 +2190,19 @@ el('cards').addEventListener('click', function(e){
   if(t.closest('button, a, details, form, input, label, select')) return;
   var card = t.closest('article.acct[data-l]'); if(!card) return;
   location.hash = '#/account/'+card.getAttribute('data-l');
+});
+// 손이 카드로 가는 동안 미리 받는다(마우스를 올릴 때, 누르기 시작할 때)
+['pointerover', 'pointerdown', 'focusin'].forEach(function(ev){
+  el('cards').addEventListener(ev, function(e){
+    var card = e.target.closest && e.target.closest('article.acct[data-l]');
+    if(card) prefetch(card.getAttribute('data-l'));
+  }, {passive: true});
+});
+el('use-cancel').addEventListener('click', function(){ el('dlg-use').close(); });
+el('use-ok').addEventListener('click', function(){
+  var q = ASK; ASK = null;
+  el('dlg-use').close();
+  if(q) useRun(q.label, q.path);
 });
 window.addEventListener('hashchange', detRoute);
 window.addEventListener('resize', function(){ if(DET && DET_LABEL) detChart(); });
@@ -2055,6 +2271,7 @@ el('sw-all').addEventListener('click', function(){ swSend(this, {label: SW_LABEL
 
 // 테스트 하네스(tests/web_harness.js)가 window.__cctTest 를 미리 두면 렌더 함수를 노출한다.
 if(window.__cctTest){
+  window.__cctTest.sourceNotes = sourceNotes; window.__cctTest.patchList = patchList; window.__cctTest.sameHtml = sameHtml;
   window.__cctTest.toView = toView; window.__cctTest.accountCard = accountCard;
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
@@ -2074,13 +2291,29 @@ try { w0 = sessionStorage.getItem('cct-write')==='1'; } catch(_){}
 if(/[?&]write=1/.test(location.search)) w0 = true;
 if(w0){ el('chk-write').checked = true; document.body.classList.add('write'); }
 syncWrite();
-load().then(provAutoRefresh).catch(function(){});
+takeBoot();
+FOLLOW = {'/api/state': function(){ load(true).catch(function(){}); }, '/api/proxy': loadProxy, '/api/services': loadServices};
+var first = load();
 detRoute();
 loadHist(); loadTok();
-setInterval(function(){ if(!busy) load(true).catch(function(){}); }, 30e3);
-setInterval(provAutoRefresh, 600e3);                                 // 프로바이더 10분 주기 - 소비 0
-setInterval(function(){ if(S){ renderTop(); renderTokMeta(); if(!menuOpen()) renderCards(); motion(); } }, 60e3);
-setInterval(function(){ if(PX && PX.installed) loadProxy(); }, 10e3);    // 전역 계정·기기 상태 10초 - 로컬 읽기만
-setInterval(loadHist, 300e3);                                        // 히스토리 5분 주기 - 로컬 sqlite 읽기만
-setInterval(function(){ if(!(TOK && TOK.scanning)) loadTok(); }, 600e3);   // 토큰 10분 주기
+first.then(function(){
+  provAutoRefresh();
+  // 첫 화면이 끝난 뒤 남는 시간에 보이는 계정의 상세를 하나씩 받아 둔다
+  if(window.requestIdleCallback && !DET_LABEL) requestIdleCallback(function(){
+    S.accounts.filter(function(a){ return a.token && !a.hidden; }).forEach(function(a){ prefetch(a.label); });
+  }, {timeout: 3e3});
+}).catch(function(){});
+// 보이지 않는 탭은 묻지 않는다. 돌아오면 바로 한 번 읽는다.
+function every(fn, gap){ setInterval(function(){ if(document.hidden !== true) fn(); }, gap); }
+document.addEventListener('visibilitychange', function(){
+  if(document.hidden === true || busy) return;
+  tickAgo(); load(true).catch(function(){}); loadHist(); loadTok();
+  if(DET_LABEL){ loadDetail(); renderDetail(); }     // 답이 오기 전까지는 지난 값에 그 시각을 붙인다
+});
+every(function(){ if(!busy) load(true).catch(function(){}); if(DET_LABEL) loadDetail(); }, 30e3);
+every(provAutoRefresh, 600e3);                                 // 프로바이더 10분 주기 - 소비 0
+every(function(){ if(S){ renderTop(); renderTokMeta(); if(!menuOpen()){ renderCards(); renderProviders(); } tickAgo(); motion(); } }, 60e3);
+every(function(){ if(PX && PX.installed) loadProxy(); }, 10e3);    // 전역 계정·기기 상태 10초 - 로컬 읽기만
+every(loadHist, 300e3);                                        // 히스토리 5분 주기 - 로컬 sqlite 읽기만
+every(function(){ if(!(TOK && TOK.scanning)) loadTok(); }, 600e3);   // 토큰 10분 주기
 })();

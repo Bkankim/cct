@@ -280,12 +280,13 @@ uv run --with pytest pytest tests/proxy_test.py -q   # 로컬 프록시(가짜 u
 ```
 
 2026-12-07 macOS에서 셸 시험 1,392건 중 1,391건, 대시보드 시험 171건, 프록시 시험 19건이 통과했다(실패 1건은 로그인 셸 설정이 PATH를 바꾸는 환경의 기존 `runtime` 묶음 시험이다). Windows 작업 스케줄러 등록은 CI가 아니라 실기기로만 확인한다.<br>
-GitHub Actions(`.github/workflows/test.yml`)는 push와 PR마다 macOS와 Ubuntu에서 정적 검사와 셸 시험을 돌린다.<br>
+GitHub Actions(`.github/workflows/test.yml`)는 push와 PR마다 macOS와 Ubuntu에서 정적 검사와 셸, 프록시, 대시보드 시험을 돌린다.<br>
 셸 시험은 `bash tests/cct_test.sh install`처럼 묶음 이름을 주면 그 묶음만 돈다.
 
 ## 결정과 절충
 
 - **대시보드는 cct를 직접 부른다.** 서버(`dashboard/server.py`)는 지갑 해석과 사용률 조회를 파이썬으로 다시 짜지 않고 `cct.sh`를 source한 셸을 띄워 명령을 실행한다.<br>조회 로직이 한 곳에만 있게 하려는 선택이고, 호출마다 셸 프로세스를 하나 띄우는 비용을 감수한다.
+- **대시보드의 메모리는 버려도 되는 사본이다(2026-12-29).** 집계는 DB에서 바뀐 칸만 다시 읽어 메모리에서 하고, 조금이라도 어긋날 수 있으면 전부 버리고 다시 읽는다.<br>DB에 요약 표를 따로 두지 않아 원본과 갈라질 것이 없는 대신, 재시작 직후 첫 읽기가 2~4초 걸린다.
 - **세션 중 사용률은 statusline 캐시에서 읽는다(2026-09-25).** setup-token으로는 사용량 조회 API를 쓸 수 없어서, 조회 호출 대신 Claude Code가 남기는 캐시를 세션 훅 기록으로 계정에 이어 붙인다.
 - **폴백 헬퍼는 `--settings`로만 붙인다(2026-11-27).** `~/.claude/settings.json`에 걸면 cct 밖 claude까지 헬퍼가 덮는다. `--settings`를 두 번 주면 Claude Code가 마지막 것만 쓰므로 cct가 사용자 설정과 하나로 합친다.
 - **자동 전환은 429 때만(2026-11-27).** 전환은 프롬프트 캐시를 깨므로 리셋·순서 변경·사용률로는 켜진 세션을 옮기지 않는다. 401은 StopFailure 훅이 돌지 않아(0단계 실측) 강제 전환으로 다룬다.

@@ -144,6 +144,19 @@ def test_worker_and_headless_child_reach_the_bot(home, tmp_path):
     assert p.resolve(S_CHILD, "/tmp/x", parent=S_WORK)["via"] == "helper"
 
 
+def test_child_of_a_reused_bot_folder_belongs_to_the_bot_of_that_time(home):
+    """폴더 주인이 바뀌어도 묻는 순서와 상관없이 그 시각의 봇이 답이다."""
+    d = add_bot(home, "bot-1", BOT_A, "first")
+    p = make(home)
+    p.db.add_entries([("m:r", "2026-01-01", "m", 1, 1, 0, 0, 0, 0.1, 100, S_BOT, "p", str(d))])
+    p.db.conn.execute("UPDATE project_bots SET seen = 1000")
+    add_bot(home, "bot-1", BOT_B, "second")
+    p.refresh()
+    asked = {at: p.resolve(S_CHILD, "/srv/x", at=at, parent=S_BOT)["via"] for at in (5000, 500, 6000, 1000, 1001)}
+    assert asked == {5000: "second", 500: "first (지워짐)", 6000: "second", 1000: "first (지워짐)", 1001: "second"}
+    assert p.era(500) == p.era(1000) != p.era(1001) == p.era(None)
+
+
 def test_coordinator_id_in_brief_links_worker_when_dispatch_is_gone(home, tmp_path):
     d = add_bot(home, "bot-1", BOT_A, "helper")
     brief = {"type": "user", "sessionId": S_WORK, "message": {
@@ -431,11 +444,13 @@ def test_old_log_lines_and_old_db_still_work(tmp_path):
     # x0: 새 프록시가 적었지만 옛 대시보드가 sid·parent 를 버리고 적재한 줄
     log = write_lines(tmp_path / "px.jsonl", old + [px_line("x0", 99, sid=S_WORK, parent=S_BOT)])
     assert srv.proxy_ingest(db, log) == 3
-    with db.conn:
-        for col in ("sid", "parent"):
-            db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN " + col)
-        db.conn.execute("DELETE FROM session_links")
     db.close()
+    raw = sqlite3.connect(path)            # 옛 판이 남긴 DB 를 흉내 낸다 - 열려 있는 DashDB 의 변경 추적과 겹치지 않게 따로 연다
+    with raw:
+        for col in ("sid", "parent"):
+            raw.execute("ALTER TABLE proxy_requests DROP COLUMN " + col)
+        raw.execute("DELETE FROM session_links")
+    raw.close()
     with open(log, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(px_line("x3", 102, sid=S_CHILD, parent=S_BOT)) + "\n")
         fh.write(json.dumps(px_line("x4", 103, sid="../etc", parent=5)) + "\n")

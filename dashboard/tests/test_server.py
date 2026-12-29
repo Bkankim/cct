@@ -67,6 +67,14 @@ class Client:
         return self.req("POST", path, body if body is not None else {}, headers)
 
 
+@pytest.fixture(autouse=True)
+def fresh_price_memo():
+    """단가표를 바꿔 끼우는 시험이 있어 앞 시험의 메모가 남지 않게 한다."""
+    srv.price_match.cache_clear()
+    yield
+    srv.price_match.cache_clear()
+
+
 @pytest.fixture()
 def app(tmp_path):
     cct = srv.FakeCct(FIXTURES, delay=0.0)
@@ -228,7 +236,7 @@ def test_state_rejects_below_floor_auto_min_on_load(tmp_path):
 def test_api_state_schema(client, app):
     code, body = client.get("/api/state")
     assert code == 200
-    assert sorted(body) == ["accounts", "alerts", "budget", "doctor", "live", "log",
+    assert sorted(body) == ["accounts", "alerts", "budget", "degraded", "doctor", "live", "log",
                             "providers", "refresh_failed", "refresh_started_at", "refreshed_at",
                             "refreshing", "refreshing_labels", "server", "settings", "status"]
     assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
@@ -890,6 +898,7 @@ def pricing(monkeypatch):
         "claude-known": {"input": 3.0, "output": 15.0,
                          "cache_write_5m": 3.75, "cache_write_1h": 6.0,
                          "cache_read": 0.3}})
+    srv.price_match.cache_clear()
     return srv.PRICING
 
 
@@ -2264,6 +2273,7 @@ def test_adding_price_entry_recosts_history_and_clears_estimate(app, tmp_path, m
     assert before["total"]["cost"] == pytest.approx(5.0)
     assert before["models"][0]["estimated_from"] == "claude-opus-5"
     monkeypatch.setitem(srv.PRICING, model, srv._p(3.0, 15.0, 0.1))
+    srv.price_match.cache_clear()
     srv.TokenScanner(app.db, tmp_path / "none")                    # 다음 기동
     after = app._tokens_payload(30)
     assert after["total"]["cost"] == pytest.approx(3.0)
@@ -3441,6 +3451,7 @@ def test_rebuild_is_logged_for_an_old_db_only(tmp_path, caplog):
     db.proxy_add([srv.proxy_row({"ts": 1, "label": "main", "rid": "a1"})])
     db.meta_set("pricing_version", "old")
     with db.conn:
+        db.conn.execute("DROP INDEX idx_proxy_failed")
         db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN err")
     db.close()
     srv.TokenScanner(srv.DashDB(tmp_path / "d.sqlite3"), tmp_path / "none")
