@@ -191,12 +191,20 @@ def test_distinct_labels_adds_parent_only_when_ambiguous():
     assert [r["project"] for r in rows] == ["app (a)", "app (b)", "solo"]
 
 
-def test_distinct_labels_never_shows_the_full_path():
-    rows = [{"project": "api", "key": "dir:" + d + "/api", "hint": d}
-            for d in ("/srv/acme/team-a/code", "/srv/acme/team-b/code", "/mnt/old/code")]
+@pytest.mark.parametrize("hints, marks", [
+    (["/srv/acme/team-a/code", "/srv/acme/team-b/code", "/mnt/old/code"], ["team-a", "team-b", "old"]),
+    (["~/team/code", "/srv/team/code"], ["~", "srv"]),
+    (["/a/x", "/a/y", "/b/x"], ["x #1", "y", "x #3"]),
+    (["/a/code", "/x/a/code"], ["#1", "x"]),
+    (["", None], ["#1", "#2"]),
+])
+def test_distinct_labels_adds_one_folder_name_and_never_a_path(hints, marks):
+    rows = [{"project": "api", "key": "k%d" % i, "hint": h} for i, h in enumerate(hints)]
     rows.append(dict(rows[0]))                                   # 같은 키의 두 줄은 같은 이름
     pj.distinct_labels(rows)
-    assert [r["project"] for r in rows] == ["api (team-a/code)", "api (team-b/code)", "api (old/code)", "api (team-a/code)"]
+    names = [r["project"] for r in rows]
+    assert names == ["api (%s)" % m for m in marks + marks[:1]]
+    assert len(set(names)) == len(hints) and "/" not in "".join(names)
 
 
 @pytest.mark.parametrize("cwd", ["//", "//example", "//example/deep", "/"])
@@ -204,7 +212,7 @@ def test_double_slash_path_does_not_hang(home, cwd):
     assert make(home).place(cwd)["kind"] == "dir"
 
 
-@pytest.mark.parametrize("chain", [1, "x", {"handle": 1}, [1], [{"handle": 1}], [{"handle": {"sessionId": 1}}], None])
+@pytest.mark.parametrize("chain", [1, "x", {"handle": 1}, [1], [{"handle": 1}], [{"handle": {"sessionId": 1}}], None, "[" * 200000 + "]" * 200000])
 def test_odd_orca_record_is_skipped_and_the_rest_is_read(home, chain):
     orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
     with sqlite3.connect(home / ".orca/agent-session-domain.db") as c:
@@ -289,3 +297,12 @@ def test_projects_table_escapes_and_folds(tmp_path):
     assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t · 띄운 봇 helper" in out["short"] and "<b>x" not in out["short"]
     assert "p7" in out["short"] and "p8" not in out["short"] and "나머지 2개 펼치기" in out["short"]
     assert "p9" in out["all"] and "접기" in out["all"]
+
+
+def test_failed_orca_reader_is_logged_and_the_others_still_run(home, monkeypatch, caplog):
+    add_bot(home, "bot-1", BOT_A, "helper")
+    orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
+    monkeypatch.setattr(pj.Projects, "_read_worktrees", lambda self: 1 / 0)
+    p = make(home)
+    assert p.db.session_parents() == {S_WORK: S_BOT} and p.place(str(home / ".orca/bots/bot-1"))["label"] == "helper"
+    assert [r.getMessage() for r in caplog.records] == ["Orca 자료 읽기 실패(<lambda>): ZeroDivisionError"]

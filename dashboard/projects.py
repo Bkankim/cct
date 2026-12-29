@@ -12,6 +12,7 @@ Orca(여러 에이전트를 돌리는 IDE)가 있으면 그 파일을 읽기만 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -19,6 +20,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
+
+log = logging.getLogger("cct-dash.projects")
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 UUID_RE = re.compile("^" + UUID + "$")
@@ -81,9 +84,11 @@ class Projects:
     def refresh(self) -> None:
         """Orca 파일을 다시 읽어 DB 에 남긴다. 스캔 스레드에서 부른다."""
         if self.orca is not None and self.orca.is_dir():
-            self._read_bots()
-            self._read_worktrees()
-            self._read_dispatches()
+            for read in (self._read_bots, self._read_worktrees, self._read_dispatches):
+                try:
+                    read()
+                except Exception as exc:       # 남의 파일이라 무엇이 들어 있을지 모른다 - 나머지는 계속 읽는다
+                    log.warning("Orca 자료 읽기 실패(%s): %s", read.__name__.removeprefix("_read_"), type(exc).__name__)
         with self._lock:
             self._git = {k: v for k, v in self._git.items() if v}     # 못 찾은 폴더는 다시 본다
         self.reload()
@@ -153,7 +158,7 @@ class Projects:
         for oid, chain in chains:
             try:
                 links = json.loads(chain) if chain else []
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 continue
             for link in links if isinstance(links, list) else []:
                 handle = link.get("handle") if isinstance(link, dict) else None
@@ -339,20 +344,22 @@ class Projects:
 
 
 def distinct_labels(rows: list[dict]) -> None:
-    """키는 다른데 표시 이름이 같은 줄에 상위 폴더(봇은 폴더 이름)를 붙인다. rows 를 그 자리에서 고친다.
+    """키는 다른데 표시 이름이 같은 줄에 갈리는 상위 폴더 이름 하나(봇은 폴더 이름)를 붙인다. rows 를 그 자리에서 고친다.
 
-    구별되는 만큼만 끝에서부터 붙인다. hint 는 전체 경로일 수 있고, 표시 이름은 응답에 나간다.
+    표시 이름은 응답에 나가므로 경로는 붙이지 않는다. 폴더 이름 하나로 갈리지 않으면 번호를 더한다.
     """
-    same: dict[str, list[dict]] = {}
+    same: dict[str, dict[str, list[str]]] = {}
     for r in rows:
-        same.setdefault(r["project"], []).append(r)
-    for group in same.values():
-        hints = {r["key"]: [x for x in (r.get("hint") or "").split("/") if x] for r in group}
+        same.setdefault(r["project"], {})[r["key"]] = [x for x in (r.get("hint") or "").split("/") if x][::-1]
+    names: dict[tuple[str, str], str] = {}
+    for label, hints in same.items():
         if len(hints) < 2:
             continue
-        depth = next((n for n in range(1, max(map(len, hints.values())) + 1)
-                      if len({tuple(h[-n:]) for h in hints.values()}) == len(hints)), 1)
-        for r in group:
-            tail = hints[r["key"]][-depth:]
-            if tail:
-                r["project"] += " (" + "/".join(tail) + ")"
+        # 끝에서 가까운 자리부터, 가장 많이 갈리는 자리의 폴더 이름
+        columns = [[h[n] if n < len(h) else "" for h in hints.values()] for n in range(max(map(len, hints.values())))]
+        best = max(columns, key=lambda c: len(set(c)), default=[""] * len(hints))
+        for n, (key, folder) in enumerate(zip(hints, best), 1):
+            mark = " ".join(filter(None, (folder, "#%d" % n if not folder or best.count(folder) > 1 else "")))
+            names[label, key] = "%s (%s)" % (label, mark)
+    for r in rows:
+        r["project"] = names.get((r["project"], r["key"]), r["project"])
