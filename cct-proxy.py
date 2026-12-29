@@ -889,11 +889,11 @@ def make_handler(px: Proxy):
             """n 바이트. 그 전에 끊기면 None. 조금씩 계속 보내는 클라이언트도 end 에서 끝난다."""
             parts, left = [], n
             while left > 0:
-                if time.monotonic() > end:
-                    raise TimeoutError("본문이 너무 오래 걸림")
                 chunk = self.rfile.read1(min(left, 1 << 20))
                 if not chunk:
                     return None
+                if time.monotonic() > end:
+                    raise TimeoutError("본문이 너무 오래 걸림")
                 parts.append(chunk)
                 left -= len(chunk)
             return b"".join(parts)
@@ -902,11 +902,11 @@ def make_handler(px: Proxy):
             """chunked 의 짧은 줄 하나. 끝나기 전에 끊기거나 너무 길면 None."""
             line = b""
             while not line.endswith(b"\n"):
-                if time.monotonic() > end:
-                    raise TimeoutError("본문이 너무 오래 걸림")
                 c = self.rfile.read(1)
                 if not c or len(line) >= 8192:
                     return None
+                if time.monotonic() > end:
+                    raise TimeoutError("본문이 너무 오래 걸림")
                 line += c
             return line
 

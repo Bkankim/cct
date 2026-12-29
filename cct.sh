@@ -3713,7 +3713,7 @@ $(_cct_fb_live_runs)
 CCT_PX_RUNS
   _cct_fb_unlock
   applied=""   # 빈 값 = 프록시 설정 없음(기다리지 않음)
-  [ ! -f "$(_cct_px_config)" ] || { _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver"; applied=$?; }
+  [ ! -f "$(_cct_px_config)" ] || { applied=0; _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver" || applied=$?; }
   if [ "$same" = 1 ]; then
     echo "이미 전역 계정이 '$label'"
   else

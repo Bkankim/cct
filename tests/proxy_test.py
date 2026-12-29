@@ -983,6 +983,20 @@ def test_trickled_body_has_a_total_deadline(up, monkeypatch, start, drip):
         srv.shutdown()
 
 
+def test_body_that_ends_after_the_deadline_is_not_sent(up, monkeypatch):
+    srv = local_proxy(up, monkeypatch, BODY_TIMEOUT=5, BODY_DEADLINE=0.6)
+    try:
+        port = srv.server_address[1]
+        for s, last in ((chunked_post(port, b"2\r\n{}\r\n0\r\n\r"), b"\n"), (raw_post(port, 2, b"{"), b"}")):
+            time.sleep(1)
+            s.sendall(last)
+            assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+            s.close()
+        assert up.requests == []
+    finally:
+        srv.shutdown()
+
+
 def test_usage_keeps_1h_cache_write_share():
     sc = cp.UsageScanner("text/event-stream", "")
     sc.feed(b'data: {"type":"message_start","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":100,'

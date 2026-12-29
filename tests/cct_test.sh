@@ -4624,6 +4624,10 @@ test_proxy(){
   chk "use → 헬퍼 런도 delta 로 강제 전환 표시" "delta" "$(fb_get "$d/runs/$lrid" force)"
   chk_has "use 출력에 전역 계정" "전역 계정 → delta" "$out"
   chk_has "프록시가 꺼져 있으면 알림" "프록시가 응답하지 않음" "$out"
+  out="$(pxc 'set -e; export CCT_STICKY=0; _cct_px_healthz(){ return 1; }; cct proxy use alpha; cct proxy use delta; echo reached')"; rc=$?
+  chk "set -e, CCT_STICKY=0 셸에서도 알리고 rc=0" "0" "$rc"
+  chk_has "set -e: 프록시 꺼짐 알림" "프록시가 응답하지 않음" "$out"
+  chk_has "set -e: 다음 명령까지 감" "reached" "$out"
   # 전환 답은 프록시가 새 version 을 적용한 뒤에 나온다. 끝까지 안 되면 끝이 있는 기다림 뒤에 그 사실을 알린다.
   # shellcheck disable=SC2016  # 안쪽 셸이 푼다
   local hz='_cct_px_healthz(){ echo x >> "$HOME/hz"; _cct_px_read; _cct_px_hepoch=$_cct_px_epoch; _cct_px_hlabel=$_cct_px_label; _cct_px_hver=$_cct_px_ver; _cct_px_hpend=0;'
