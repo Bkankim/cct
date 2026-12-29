@@ -272,7 +272,7 @@ class AgyLog:
         for name in names:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
-                # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽 하나만 읽는다
+                # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽을 읽고, 못 읽은 줄만 다른 쪽에서 찾는다
                 full, spare = (self._stat(folder / n) for n in ("transcript_full.jsonl", "transcript.jsonl"))
                 sig = (full, spare)
                 if not (full or spare) or self._seen.get(name) == sig:
@@ -280,12 +280,7 @@ class AgyLog:
                 if left <= 0:
                     break
                 f, other = folder / ("transcript_full.jsonl" if full else "transcript.jsonl"), folder / "transcript.jsonl"
-                lines, size, start, whole = self._read(f, conv, bool(full and spare))
-                if whole is None:                  # 마지막 줄이 쓰다 만 채로 남았다. 같은 응답이 다른 파일에는 온전할 수 있다
-                    more, extra, _start, whole = self._read(other, conv)
-                    if other.read_bytes().count(b"\n") <= f.read_bytes().count(b"\n"):
-                        self._read(f, conv)        # 거기에도 없다 - 못 읽은 줄로 센다
-                    lines, size = lines + more, size + extra
+                lines, size, start, whole = self._read(f, conv, other if full and spare else None)
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
                     self._seen[name] = sig
@@ -307,24 +302,35 @@ class AgyLog:
             raise PermissionError("링크는 따라가지 않는다")
         return st.st_ino, st.st_size, st.st_mtime_ns
 
-    def _read(self, path: Path, conv: str, spare: bool = False) -> tuple[int, int, int | None, bool | None]:
-        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나). spare 가 있는데 마지막 줄이 잘려 못 읽었으면 None."""
+    @staticmethod
+    def _twin(path: Path, pos: int, other: Path | None, conv: str) -> tuple | None:
+        """path 의 pos 에서 시작하는 줄을 못 읽었을 때, 같은 내용을 적은 다른 파일의 같은 줄. 거기서도 못 읽으면 ValueError."""
+        if other is None:
+            raise ValueError("다른 파일 없음")
         with open(path, "rb") as fh:
-            return self._read_open(path, fh, conv, spare)
+            n = fh.read(pos).count(b"\n")
+        with open(other, "rb") as fh:
+            raw = next((x for i, x in enumerate(fh) if i == n), b"")
+        return parse_agy(raw, conv)
 
-    def _read_open(self, path: Path, fh: Any, conv: str, spare: bool) -> tuple[int, int, int | None, bool | None]:
+    def _read(self, path: Path, conv: str, other: Path | None) -> tuple[int, int, int | None, bool]:
+        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나)"""
+        with open(path, "rb") as fh:
+            return self._read_open(path, fh, conv, other)
+
+    def _read_open(self, path: Path, fh: Any, conv: str, other: Path | None) -> tuple[int, int, int | None, bool]:
         key, st = _key(path), os.fstat(fh.fileno())
         ino, pos, tail = (self.db.read("SELECT ino, pos, tail FROM call_files WHERE path = ?", (key,)) or [(0, 0, "")])[0]
-        if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
-            pos = 0                                # 다른 내용으로 바뀌었다. 같은 응답은 다시 읽어도 하나로 남는다
+        fresh = not pos or ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail
+        if fresh:
+            pos = 0                                # 처음이거나 다른 내용으로 바뀌었다. 같은 응답은 다시 읽어도 하나로 남는다
         fh.seek(0)
         try:
             first = _stamp(json.loads(fh.readline())["created_at"])
         except (ValueError, KeyError, TypeError, RecursionError):
             first = None
         fh.seek(pos)
-        begin, count, rows, last = pos, 0, [], int(first or st.st_mtime)
-        whole: bool | None = True
+        begin, count, rows, last, whole = pos, 0, [], int(first or st.st_mtime), True
         for raw in fh:
             # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다.
             # 그래도 자리는 넘기지 않는다. 뒤늦게 이어 적히면 그 줄을 처음부터 다시 읽는다
@@ -336,19 +342,20 @@ class AgyLog:
             try:
                 row = parse_agy(raw, conv)
             except (ValueError, RecursionError):
-                if half and spare:
-                    whole = None
-                    break
-                row = ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
-                log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
+                try:
+                    row = self._twin(path, pos, other, conv)
+                except (ValueError, RecursionError):
+                    row = ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
+                    log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
             pos += 0 if half else len(raw)
             if row:
                 rows.append(row)
                 last = row[2]
         with self.db.write() as conn:
-            old = ("bad:" + digest("%s %d" % (key, begin)),)      # 전에 잘려 있던 줄은 이번에 다시 읽었다
-            ats = {at for at, in conn.execute("SELECT at FROM call_log WHERE uniq = ?", old)}
-            conn.execute("DELETE FROM call_log WHERE uniq = ?", old)
+            # 이번에 다시 읽은 줄의 옛 실패 표시를 지운다: 처음부터 읽었으면 전부, 아니면 전에 잘려 있던 첫 줄
+            old = (conv, "?" + AGY, fresh, "bad:" + digest("%s %d" % (key, begin)))
+            ats = {at for at, in conn.execute("SELECT at FROM call_log WHERE conv = ? AND kind = ? AND (? OR uniq = ?)", old)}
+            conn.execute("DELETE FROM call_log WHERE conv = ? AND kind = ? AND (? OR uniq = ?)", old)
             ats |= put(conn, rows)[0]
             conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv, mtime, tail) VALUES (?, ?, ?, ?, ?, ?)",
                          (key, st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))

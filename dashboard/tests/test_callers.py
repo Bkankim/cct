@@ -223,6 +223,28 @@ def test_other_file_that_is_also_short(w):
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
 
 
+def test_other_file_fills_a_broken_line(w):
+    f = w.talk(1, {}, {"output_tokens": 70}, {}) / "transcript_full.jsonl"
+    lines = f.read_text().splitlines(keepends=True)
+    f.write_text("".join([*lines[:2], "{broken\n", lines[3]]))
+    w.calls.tick()
+    assert (nums(w.agy()["summary"])[::3], w.agy()["source"]["bad_lines"]) == ((3, 170), 0)
+
+
+def test_repaired_file_forgets_the_broken_line(w):
+    f = w.talk(1, {}, {}, {}, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
+    good = f.read_text()
+    lines = good.splitlines(keepends=True)
+    f.write_text("".join([*lines[:2], "{broken\n", lines[3]]))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 1)
+    new = f.with_name("new")
+    new.write_text(good)
+    new.replace(f)
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 0)
+
+
 def test_nothing_is_made_in_the_agy_folder(w):
     w.talk(1, {})
     (w.root / "conversation_summaries.db").unlink()
@@ -586,6 +608,14 @@ def test_pipe_in_place_of_the_run_log_does_not_hang(w):
     w.bash(T - 10, BOT_SID, "codex exec x")
     w.read()
     assert w.who.ok is False and w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
+    w.runs.unlink()
+    w.shim(T - 2, BOT_SID, 101)
+    w.who.scan()
+    assert w.who.of(digest("a")[:32]) == (BOT_SID, "실측")
+    w.runs.rename(w.tmp / "away")                          # 못 연 기록이 있는 동안에는 다른 후보를 놓쳤을 수 있다
+    os.mkfifo(w.runs)
+    w.who.scan()
+    assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
     assert w.view(ca.UNKNOWN)["callers_ok"] is False
 
 
