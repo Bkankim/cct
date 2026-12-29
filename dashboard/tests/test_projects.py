@@ -386,6 +386,7 @@ def test_requests_without_transcript_reach_session_bot_or_source(client, app, ho
         pj.NO_LOG + " · Claude 호환(gjc 등)": (1, {"모름": ONE}), pj.NO_LOG + " · Claude CLI -p": (1, {"모름": ONE})}
     # 출처가 실측이어도 봇의 등급은 추정으로 따로 간다
     assert [(c["bot"], c["grade"]) for c in rows["answer check"]["callers"]] == [("helper", "추정")]
+    assert body["summary"]["cost"] == pytest.approx(10 * ONE) == sum(p["cost"] for p in body["projects"])
     assert body["summary"]["requests"] == 10 == sum(p["requests"] for p in body["projects"])
     ses = {s["session"]: s for s in body["sessions"]}
     assert ses[S_BOT]["requests"] == 3 and S_CHILD not in ses                 # 짧은 호출은 줄을 늘리지 않는다
@@ -427,11 +428,13 @@ def test_old_log_lines_and_old_db_still_work(tmp_path):
         assert srv.proxy_row(line)[-2:] == (None, None)
     path = tmp_path / "db.sqlite3"
     db = srv.DashDB(path)
-    log = write_lines(tmp_path / "px.jsonl", old)
-    assert srv.proxy_ingest(db, log) == 2
+    # x0: 새 프록시가 적었지만 옛 대시보드가 sid·parent 를 버리고 적재한 줄
+    log = write_lines(tmp_path / "px.jsonl", old + [px_line("x0", 99, sid=S_WORK, parent=S_BOT)])
+    assert srv.proxy_ingest(db, log) == 3
     with db.conn:
         for col in ("sid", "parent"):
             db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN " + col)
+        db.conn.execute("DELETE FROM session_links")
     db.close()
     with open(log, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(px_line("x3", 102, sid=S_CHILD, parent=S_BOT)) + "\n")
@@ -439,8 +442,8 @@ def test_old_log_lines_and_old_db_still_work(tmp_path):
     db = srv.DashDB(path)
     srv.proxy_ingest(db, log)
     assert db.conn.execute("SELECT rid, device, sid, parent FROM proxy_requests ORDER BY rid").fetchall() == [
-        ("x1", "mac", None, None), ("x2", "pc-1", None, None), ("x3", "mac", S_CHILD, S_BOT), ("x4", "mac", None, None)]
-    assert db.session_parents() == {S_CHILD: S_BOT}
+        ("x0", "mac", S_WORK, S_BOT), ("x1", "mac", None, None), ("x2", "pc-1", None, None), ("x3", "mac", S_CHILD, S_BOT), ("x4", "mac", None, None)]
+    assert db.session_parents() == {S_WORK: S_BOT, S_CHILD: S_BOT}
 
 
 def test_dispatch_record_wins_over_proxy_parent():
