@@ -1063,8 +1063,8 @@ class DashDB:
             "      + COALESCE(p.cache_write, 0)) > 0 AND p.sid = ? ORDER BY p.at", (label, since, session))
 
     def proxy_latest(self, since: int) -> dict[str, tuple]:
-        """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7, at5, at7). at 은 마지막 헤더의 시각, at5 와 at7 은
-        그 창이 실린 마지막 헤더의 시각이다(한쪽 창만 실린 응답도 있다).
+        """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7). at 은 마지막 헤더의 시각,
+        at5 와 at7 은 고른 값을 잰 때, last5 와 last7 은 그 창이 실린 마지막 헤더의 시각이다(한쪽 창만 실린 응답도 있다).
 
         사용률은 응답 머리에 실려 오는데 줄은 응답이 끝날 때 적힌다. 끝난 순서로 보면 오래 걸린 응답의 옛 값이
         새 값을 덮어 임계 근처에서 알림이 켜졌다 꺼지기를 되풀이한다. 그래서 헤더를 받은 시각(at - dur_ms) 순으로
@@ -1082,18 +1082,18 @@ class DashDB:
         def settle(seen: list[tuple]) -> tuple:
             seen = [x for x in seen if x[1] is not None]
             if not seen:
-                return None, None, None, None
+                return None, None, None, None, None
             at, _u, reset, _s = seen[-1]
             same = [x for x in seen if x[0] >= at - UTIL_SETTLE_SEC and (
                 x[2] == reset or None not in (x[2], reset) and abs(x[2] - reset) < RESET_JITTER_SEC)]
             top = max(same, key=lambda x: (x[1], x[0]))
-            return top[1], reset, top[3], int(top[0])      # 고른 값을 잰 때. 뒤이은 낮은 값의 시각을 붙이지 않는다
+            return top[1], reset, top[3], int(top[0]), int(at)     # 고른 값을 잰 때(뒤이은 낮은 값의 시각이 아니다)와 마지막으로 잰 때
 
         out: dict[str, tuple] = {}
         for label, seen in by_label.items():
-            u5, r5, s5, at5 = settle([(x[0], x[1], x[2], x[3]) for x in seen])
-            u7, r7, s7, at7 = settle([(x[0], x[4], x[5], x[6]) for x in seen])
-            out[label] = (int(seen[-1][0]), u5, u7, r5, r7, s5, s7, at5, at7)
+            u5, r5, s5, at5, last5 = settle([(x[0], x[1], x[2], x[3]) for x in seen])
+            u7, r7, s7, at7, last7 = settle([(x[0], x[4], x[5], x[6]) for x in seen])
+            out[label] = (int(seen[-1][0]), u5, u7, r5, r7, s5, s7, at5, at7, last5, last7)
         return out
 
     def proxy_errors(self, since: int) -> list[dict]:
@@ -3044,12 +3044,12 @@ class State:
                     same = ends == ended or None not in (ends, ended) and abs(ends - ended) < RESET_JITTER_SEC
                     # 같은 창에서 사용률은 줄지 않는다. 가까운 때에 잰 값이 어긋나면 어느 쪽을 먼저 쟀든, 늦게 적혔든
                     # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
-                    # 이미 고른 값(w)의 시각이 아니라 마지막으로 잰 때(at)와 견준다 - 한도가 두 번 겹치지 않게.
-                    near = at - was.get("at", 0) if later > 0 else -later
+                    # 기록에서 이미 고른 값이면 그 시각이 아니라 이 창을 마지막으로 잰 때(last)와 견준다 - 한도가 겹치지 않게.
+                    near = w.get("last", w["at"]) - was.get("at", 0) if later > 0 else -later
                     if same and more and near <= UTIL_SETTLE_SEC:
                         return more > 0 and (later >= 0 or w["at"] >= whole)
                     return later > 0 or later == 0 and not same and (ends or 0) > (ended or 0)
-                new = {k: w for k, w in new.items() if wins(k, w)}
+                new = {k: {x: v for x, v in w.items() if x != "last"} for k, w in new.items() if wins(k, w)}
                 if not new:
                     return None
                 merged = {**old, **usage, "windows": {**(old.get("windows") or {}), **seen, **new}}
@@ -3557,12 +3557,12 @@ class App:
             self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
             known = {e["label"] for e in (entries or self.snapshot(lazy=True)[2]) if e["has_token"]}
             moved = aged = False
-            for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7) in self.db.proxy_latest(now_i() - LIVE_STALE_SEC).items():
+            for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7) in self.db.proxy_latest(now_i() - LIVE_STALE_SEC).items():
                 if label not in known:
                     continue
-                windows = {key: {"utilization": u, "reset": r, "at": at,
+                windows = {key: {"utilization": u, "reset": r, "at": at, "last": last,
                                  "status": st or ("rejected" if u >= 1 else "allowed")}
-                           for key, u, r, st, at in (("5h", u5, r5, s5, at5), ("7d", u7, r7, s7, at7))
+                           for key, u, r, st, at, last in (("5h", u5, r5, s5, at5, last5), ("7d", u7, r7, s7, at7, last7))
                            if u is not None and r is not None}
                 usage = self.state.observe(label, {"label": label, "state": "ok", "windows": windows, "source": "proxy"},
                                            _at, partial=True)

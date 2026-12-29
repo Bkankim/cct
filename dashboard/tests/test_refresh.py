@@ -129,7 +129,7 @@ def test_each_window_keeps_time_of_header_that_carried_it():
     db, now = srv.DashDB(), int(time.time())
     for n, (at, w) in enumerate(((now - 90, {"u5h": 0.4, "r5h": now + 900}), (now - 10, {"u7d": 0.5, "r7d": now + 9000}))):
         db.proxy_add([srv.proxy_row({"ts": at, "label": "main", "rid": "w%d" % n, "status": 200, **w})])
-    assert db.proxy_latest(now - 600)["main"][-2:] == (now - 90, now - 10)
+    assert db.proxy_latest(now - 600)["main"][7:9] == (now - 90, now - 10)
 
 
 def test_settled_value_keeps_its_own_time():
@@ -138,7 +138,7 @@ def test_settled_value_keeps_its_own_time():
     for n, (at, u) in enumerate(((now - 4, 0.8), (now - 2, 0.5))):
         db.proxy_add([srv.proxy_row({"ts": at, "label": "main", "rid": "s%d" % n, "status": 200, "u5h": u, "r5h": now + 900})])
     got = db.proxy_latest(now - 600)["main"]
-    assert got[1] == 0.8 and got[-2] == now - 4
+    assert got[1] == 0.8 and got[7] == now - 4 and got[9] == now - 2
 
 
 def test_higher_header_logged_late_still_counts(app, proxied):
@@ -177,6 +177,7 @@ def test_newer_lower_value_waits_until_values_settle(app):
     assert seen(0.62, now - 297) == 0.62
     assert seen(0.55, now - 297 + srv.UTIL_SETTLE_SEC + 1) == 0.55
     assert seen(0.01, now, shift=5 * 3600) == 0.01                    # 새 창은 바로 받는다
+    assert seen(0.99, now - 10) == 0.01                               # 늦게 적힌 지난 창의 값은 아니다
 
 
 def test_settling_limit_does_not_add_up(app, proxied):
@@ -187,6 +188,16 @@ def test_settling_limit_does_not_add_up(app, proxied):
         app._proxy_tick()
         shown.append(app.state.account("main")["usage"]["windows"]["5h"]["utilization"])
     assert shown == [0.9, 0.9, 0.5]
+
+
+def test_other_window_does_not_end_the_wait(app, proxied):
+    # 7d 만 실린 응답이 뒤에 와도 5h 를 마지막으로 잰 때는 그대로다
+    shown = []
+    for ago, used in ((200, 0.9), (90, 0.5), (70, None)):
+        proxied(ago=ago, u5=used)
+        app._proxy_tick()
+        shown.append(app.state.account("main")["usage"]["windows"]["5h"]["utilization"])
+    assert shown == [0.9, 0.9, 0.9] and "last" not in app.state.account("main")["usage"]["windows"]["5h"]
 
 
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):
