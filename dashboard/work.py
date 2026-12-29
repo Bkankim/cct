@@ -44,9 +44,9 @@ class Works:
             return _spot(line, bot, known=own["kind"] in ("repo", "dir") or key.origin[0] == "svc")
         sid, parent, source, _name, _grade, name, grade = key.call
         line, bot, own = projects.work(sid, None, at, start=first(sid), parent=parent)
-        if line is None and source and name and grade in (MEASURED, GUESSED):
-            line = bot = projects.bot_named(name)              # 출처표는 봇까지만 안다. 어느 작업인지는 적혀 있지 않다
-            return _spot(line, bot, grade, grade == GUESSED)
+        if bot is None and source and name and grade in (MEASURED, GUESSED):
+            bot = projects.bot_named(name, at)                     # 출처표는 봇까지만 안다. 어느 작업인지는 적혀 있지 않다
+            return _spot(line or bot, bot, grade, line is None and grade == GUESSED)
         return _spot(line, bot, known=own["kind"] in ("repo", "dir"))
 
     def _call(self, conv: str, at: int) -> tuple:

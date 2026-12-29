@@ -63,10 +63,10 @@ class Claude:
         self.w.db.add_entries([("m%d:req_%d" % (self.n, self.n), "2026-12-01", model, tokens, 0, 0, 0, 0, cost, at, sid, "x", cwd)])
 
     def proxied(self, sid: str | None = None, parent: str | None = None, source: tuple | None = None, label: str = "main",
-                out: int = 100_000, model: str = "claude-opus-5-6") -> float:
+                out: int = 100_000, model: str = "claude-opus-5-6", at: int = NOW - HOUR) -> float:
         self.n += 1
         uniq = "r:px%d" % self.n
-        self.w.db.proxy_add([(uniq, "px%d" % self.n, NOW - HOUR, label, "mac", model, "swap", 200, 0, out, 0, 0,
+        self.w.db.proxy_add([(uniq, "px%d" % self.n, at, label, "mac", model, "swap", 200, 0, out, 0, 0,
                               *(None,) * 6, 0, "tool", sid, parent, None)])
         if source:
             self.w.db.request_sources_put("t%d" % self.n, [(uniq, *source)], ("k%d" % self.n, "0"))
@@ -146,15 +146,17 @@ def test_each_dollar_lands_on_the_line_that_ordered_it(w):
     maybe = c.proxied(source=("eval", "check", "실측", "helper bot", "추정"), out=200_000)
     stray = c.proxied(source=("tool", "tool", "실측", None, None), out=300_000)
     nolog = c.proxied(out=400_000)
+    named = c.proxied(sid="loner", source=("eval", "check", "실측", "gone bot", "추정"))      # 자리는 세션이, 봇은 출처표가 안다
     w.projects.reload()
     v = check_sums(opened(w), 7)
-    otter, bot = row(v, "work", place="shop / otter"), row(v, "bot")
+    otter, bot = row(v, "work", place="shop / otter"), row(v, "bot", "helper bot")
     assert (otter["task"], otter["bots"]) == ("Fix login", [{"bot": "helper bot", "grade": "실측"}])
     assert otter["cost"] == pytest.approx(3.0 + child) and not otter["guessed"]
     assert bot["cost"] == pytest.approx(12.0 + sure + maybe) and bot["guessed"] == pytest.approx(maybe)
     assert {b["grade"] for b in bot["bots"]} == {"실측", "추정"}
     crab = row(v, "work", place="shop / crab")
-    assert (crab["cost"], crab["bots"], crab["task"]) == (64.0, [], None)
+    assert crab["cost"] == pytest.approx(64.0 + named) and (crab["bots"], crab["task"]) == ([{"bot": "gone bot", "grade": "추정"}], None)
+    assert not crab["guessed"]
     assert row(v, "out")["cost"] == 16.0
     assert v["unknown"]["cost"] == pytest.approx(32.0 + stray + nolog) and not v["unknown"]["guessed"]
     costs = [r["cost"] for r in v["rows"]]
@@ -227,6 +229,17 @@ def test_a_folder_that_changed_hands_is_split_by_time(w):
     assert (old["claude"]["cost"], new["claude"]["cost"]) == (1.0, 2.0) and 0 < old["openai"]["cost"] < new["openai"]["cost"]
 
 
+def test_a_name_taken_over_by_a_new_bot_goes_by_time(w):
+    """지운 봇의 이름을 새 봇이 이어 써도, 출처표의 이름은 그때 살아 있던 봇을 가리킨다."""
+    w.db.project_bots_put([("00000000-0000-4000-8000-00000000000%d" % n, "nest%d" % n, "reborn", NOW - d * DAY) for n, d in ((7, 10), (8, 0))])
+    c = Claude(w)
+    c.n = 50
+    old, new = (c.proxied(source=("eval", "check", "실측", "reborn", "실측"), out=n, at=NOW - d * DAY) for n, d in ((100_000, 20), (300_000, 1)))
+    w.projects.reload()
+    v = check_sums(opened(w), 30)
+    assert [r["cost"] for r in v["rows"]] == pytest.approx([new, old]) and len({r["bots"][0]["bot"] for r in v["rows"]}) == 2
+
+
 def test_top_cuts_lines_but_not_totals(w):
     c = Claude(w)
     for n in range(8):
@@ -236,7 +249,7 @@ def test_top_cuts_lines_but_not_totals(w):
     full, cut = work(a), work(a, top=3)
     assert cut["rows"] == full["rows"][:3] and len(full["rows"]) == cut["rows_total"] == 8
     assert (cut["total"], cut["unknown"]) == (full["total"], full["unknown"]) and full["total"]["cost"] == 136.0
-    assert a.api_work({"top": ["0"]})[0] == a.api_work({"days": ["x"]})[0] == 400
+    assert {a.api_work(q)[0] for q in ({"top": ["0"]}, {"top": ["²"]}, {"days": ["x"]})} == {400}
 
 
 # ---------------------------------------------------------------- 임의의 기록: 세로 합, 바뀐 곳만 고친 값
@@ -356,6 +369,16 @@ def test_page_shows_guesses_inside_and_unknown_last(w, tmp_path):
     assert "단가 없음" in text(full) and "단가 없는 토큰 5" in text(full) and "$0.00" not in text(full)
     assert "받지 못했습니다: 끊김" in failed
     assert "기록이 없습니다" in empty and "아직 다 읽지 않았거나" in empty
+
+
+@needs_node
+def test_opening_the_rest_never_brings_back_an_older_answer():
+    """접은 동안 바뀐 값이, 다시 펼칠 때 전에 받아 둔 전체 목록으로 되돌아가지 않는다."""
+    r = subprocess.run(["node", str(ts.HERE / "web_net.js"), str(ts.HERE.parent / "web" / "app.js"), "work_rest"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"opened": ["$20.00", True], "folded": ["$30.00", False], "waiting": ["$30.00", True],
+                                    "failed": ["$30.00", False], "said": True, "again": ["$40.00", True], "back": ["$40.00", False]}
 
 
 @needs_node

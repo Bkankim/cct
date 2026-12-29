@@ -1715,11 +1715,21 @@ function renderPc(){
 var WK_OPEN = false, WK = null, WK_ERR = '', WK_DAYS = 7, WK_ALL = false, WK_SHOW = 15;
 var WK_COLS = [['claude', '클로드'], ['openai', 'GPT'], ['agy', 'Antigravity']];
 function wkPath(){ return '/api/work?days='+WK_DAYS+(WK_ALL ? '' : '&top='+WK_SHOW); }
+// 이 기간에 받아 둔 답. 앞줄만 받은 것과 전체를 받은 것 가운데 새것
+function wkSeen(){
+  var few = NET['/api/work?days='+WK_DAYS+'&top='+WK_SHOW] || {}, all = NET['/api/work?days='+WK_DAYS] || {};
+  return ((all.okAt || 0) > (few.okAt || 0) ? all : few).data || null;
+}
 function loadWk(){
   var path = wkPath();
   function mine(){ return WK_OPEN && path === wkPath(); }
   return api(path).then(function(r){ if(mine()){ WK = r; WK_ERR = ''; renderWk(); } })
-    .catch(function(e){ if(mine()){ WK_ERR = e.message; renderWk(); } });
+    .catch(function(e){
+      if(!mine()) return;
+      WK_ERR = e.message;
+      if(WK && WK.rows.length < WK.rows_total) WK_ALL = false;      // 나머지를 못 받았다 - 보이던 줄로 돌아간다
+      renderWk();
+    });
 }
 // 금액. 단가 없는 모델만 썼으면 0원 대신 그렇다고 적고, 그 토큰 수는 wkNotes 가 아래에 적는다
 function wkCost(c){ return !c.tokens ? '-' : c.cost || !c.unpriced ? usd(c.cost) : '단가 없음'; }
@@ -2032,7 +2042,7 @@ function durTxt(sec){ var h=Math.floor(sec/3600), m=Math.round(sec%3600/60); ret
 function detRoute(){
   var m = /^#\/account\/([a-z0-9_]+)$/.exec(location.hash), p = /^#\/provider\/([a-z0-9-]+)$/.exec(location.hash), w = location.hash === '#/work';
   el('main').hidden = !!(m || p || w); el('detail').hidden = !(m || p || w);
-  if(w !== WK_OPEN){ WK_OPEN = w; WK_ALL = false; WK_ERR = ''; WK = w && (NET[wkPath()] || {}).data || null; if(w) window.scrollTo(0, 0); }
+  if(w !== WK_OPEN){ WK_OPEN = w; WK_ALL = false; WK_ERR = ''; WK = w ? wkSeen() : null; if(w) window.scrollTo(0, 0); }
   if((p && p[1]) !== PC_ID){ PC_ID = p && p[1]; PC = PC_ID && (NET[pcPath()] || {}).data || null; PC_ERR = ''; PC_ALL = {}; if(p) window.scrollTo(0, 0); }
   if(!m) DET_LABEL = null;
   if(p || w){ loadDetail(); renderDetail(); return; }
@@ -2423,7 +2433,8 @@ el('detail').addEventListener('click', function(e){
   var wd = e.target.closest('[data-wk-days]');
   if(wd || e.target.closest('[data-wk-more]')){
     if(wd) WK_DAYS = +wd.getAttribute('data-wk-days'); else WK_ALL = !WK_ALL;
-    WK = (NET[wkPath()] || {}).data || (wd ? null : WK); WK_ERR = ''; loadWk(); renderWk(); return;
+    if(wd) WK = wkSeen();      // 펼칠 때는 새 답이 올 때까지 보이던 줄을 둔다. 전에 받은 전체는 더 옛 값일 수 있다
+    WK_ERR = ''; loadWk(); renderWk(); return;
   }
   var mb = e.target.closest('[data-more]');
   if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail();
