@@ -1718,7 +1718,13 @@ function wkPath(){ return '/api/work?days='+WK_DAYS+(WK_ALL ? '' : '&top='+WK_SH
 // 이 기간에 받아 둔 답. 앞줄만 받은 것과 전체를 받은 것 가운데 새것
 function wkSeen(){
   var few = NET['/api/work?days='+WK_DAYS+'&top='+WK_SHOW] || {}, all = NET['/api/work?days='+WK_DAYS] || {};
-  return ((all.okAt || 0) > (few.okAt || 0) ? all : few).data || null;
+  return (all.okAt || 0) > (few.okAt || 0) ? all : few;
+}
+// 보이는 값이 방금 것이 아니면 그 시각을 적는다
+function wkStamp(){
+  var n = wkSeen();
+  if(!WK || !n.at || !(WK_ERR || Date.now() - n.at > 10e3)) return '';
+  return '<span class="dt-meta'+(WK_ERR ? ' bad">'+clock(n.at, true)+' 값' : '">'+agoTag(n.at)+' 값 · 확인 중')+'</span>';
 }
 function loadWk(){
   var path = wkPath();
@@ -1744,7 +1750,7 @@ function wkRow(r){
     + td(r, '합계', wkNotes({guessed: r.guessed}), ' class="tc wk-sum"')+'</tr>';
 }
 function wkHtml(){
-  var head = '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a><div class="dt-acct"><h1>작업별 비용</h1></div><div class="tctl">'+daysSeg('wk', WK_DAYS)+'</div></header>';
+  var head = '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a><div class="dt-acct"><h1>작업별 비용</h1>'+wkStamp()+'</div><div class="tctl">'+daysSeg('wk', WK_DAYS)+'</div></header>';
   if(!WK) return head+'<p class="hint dt-loading">'+(WK_ERR ? '받지 못했습니다: '+esc(WK_ERR) : '불러오는 중…')+'</p>';
   var t = WK.total, rest = WK.rows_total - WK_SHOW, lost = WK.unknown, days = '최근 '+daysTxt(WK.days), from = Date.now()/1000 - WK.days*86400;
   function src(c){ return WK.sources[c[0]]; }
@@ -2042,7 +2048,7 @@ function durTxt(sec){ var h=Math.floor(sec/3600), m=Math.round(sec%3600/60); ret
 function detRoute(){
   var m = /^#\/account\/([a-z0-9_]+)$/.exec(location.hash), p = /^#\/provider\/([a-z0-9-]+)$/.exec(location.hash), w = location.hash === '#/work';
   el('main').hidden = !!(m || p || w); el('detail').hidden = !(m || p || w);
-  if(w !== WK_OPEN){ WK_OPEN = w; WK_ALL = false; WK_ERR = ''; WK = w ? wkSeen() : null; if(w) window.scrollTo(0, 0); }
+  if(w !== WK_OPEN){ WK_OPEN = w; WK_ALL = false; WK_ERR = ''; WK = w && wkSeen().data || null; if(w) window.scrollTo(0, 0); }
   if((p && p[1]) !== PC_ID){ PC_ID = p && p[1]; PC = PC_ID && (NET[pcPath()] || {}).data || null; PC_ERR = ''; PC_ALL = {}; if(p) window.scrollTo(0, 0); }
   if(!m) DET_LABEL = null;
   if(p || w){ loadDetail(); renderDetail(); return; }
@@ -2433,7 +2439,7 @@ el('detail').addEventListener('click', function(e){
   var wd = e.target.closest('[data-wk-days]');
   if(wd || e.target.closest('[data-wk-more]')){
     if(wd) WK_DAYS = +wd.getAttribute('data-wk-days'); else WK_ALL = !WK_ALL;
-    if(wd) WK = wkSeen();      // 펼칠 때는 새 답이 올 때까지 보이던 줄을 둔다. 전에 받은 전체는 더 옛 값일 수 있다
+    if(wd) WK = wkSeen().data || null;      // 펼칠 때는 새 답이 올 때까지 보이던 줄을 둔다. 전에 받은 전체는 더 옛 값일 수 있다
     WK_ERR = ''; loadWk(); renderWk(); return;
   }
   var mb = e.target.closest('[data-more]');

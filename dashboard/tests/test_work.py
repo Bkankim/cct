@@ -249,7 +249,7 @@ def test_top_cuts_lines_but_not_totals(w):
     full, cut = work(a), work(a, top=3)
     assert cut["rows"] == full["rows"][:3] and len(full["rows"]) == cut["rows_total"] == 8
     assert (cut["total"], cut["unknown"]) == (full["total"], full["unknown"]) and full["total"]["cost"] == 136.0
-    assert {a.api_work(q)[0] for q in ({"top": ["0"]}, {"top": ["²"]}, {"days": ["x"]})} == {400}
+    assert {a.api_work(q)[0] for q in ({"top": ["0"]}, {"top": ["²"]}, {"top": ["9" * 5000]}, {"days": ["x"]})} == {400}
 
 
 # ---------------------------------------------------------------- 임의의 기록: 세로 합, 바뀐 곳만 고친 값
@@ -378,7 +378,7 @@ def test_opening_the_rest_never_brings_back_an_older_answer():
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == {"opened": ["$20.00", True], "folded": ["$30.00", False], "waiting": ["$30.00", True],
-                                    "failed": ["$30.00", False], "said": True, "again": ["$40.00", True], "back": ["$40.00", False]}
+                                    "failed": ["$30.00", False], "said": True, "again": ["$40.00", True], "back": ["$40.00", False], "dated": [True, True]}
 
 
 @needs_node

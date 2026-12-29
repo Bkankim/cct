@@ -125,8 +125,9 @@ const CASES = {
     put(few, page(30, 15)); await toggle(); const folded = look();
     hold.add(all); dead.add(all); await toggle(); const waiting = [look()[0], html().includes('접기')]; await free(all); const failed = look(), said = html().includes('새 값을 받지 못했습니다');
     dead.delete(all); put(all, page(40, 20)); clock += 1e3; await toggle(); const again = look();
-    dead.add(few); ctx.location.hash = ''; on['win:hashchange'](); ctx.location.hash = '#/work'; on['win:hashchange'](); await flush();       // 돌아와도 본 것보다 옛 값은 없다
-    return {opened, folded, waiting, failed, said, again, back: look()};
+    dead.add(few); hold.add(few); clock += 60e3; ctx.location.hash = ''; on['win:hashchange'](); ctx.location.hash = '#/work'; on['win:hashchange'](); await flush();       // 돌아와도 본 것보다 옛 값은 없다
+    const back = look(), asking = /1분 전<\/b> 값 · 확인 중/.test(html());
+    await free(few); return {opened, folded, waiting, failed, said, again, back, dated: [asking, /dt-meta bad">[^<]* 값</.test(html())]};
   },
   async pushed(){                        // 누른 갱신의 결과는 서버가 밀어 준 답으로 바로 보인다 - 다시 묻지 않는다
     put(ST, at(1, 'a')); await boot(); const n = count('GET', ST);
