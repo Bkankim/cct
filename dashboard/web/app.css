@@ -402,8 +402,9 @@ tr.dt-sub td{background:var(--bg);padding:0}
 .dt-mix{display:inline-flex;width:110px;height:6px;border-radius:3px;overflow:hidden;background:var(--surface-3);vertical-align:middle}
 .dt-mix i{display:block;height:100%}
 .dt-cols{display:grid;gap:var(--gap)}
-.dt-hb{display:grid;grid-template-columns:minmax(80px,140px) 1fr 64px;gap:10px;align-items:center;padding:4px 0;font-size:12.5px}
+.dt-hb{display:grid;grid-template-columns:minmax(80px,190px) 1fr 64px;gap:10px;align-items:center;padding:4px 0;font-size:12.5px}
 .dt-hb .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2)}
+.dt-hb .lbl small{display:block;overflow:hidden;text-overflow:ellipsis;font-size:11px}
 .dt-hb .val{text-align:right;font-family:var(--mono);font-size:12px}
 .dt-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
 .dt-card{background:var(--surface-2);border-radius:var(--r-sm);padding:12px 14px;display:flex;flex-direction:column;gap:5px}
@@ -505,6 +506,7 @@ body.write .write-hint{display:none}
 .ac-split .k{font-size:10.5px;color:var(--fg-dim)}
 .org-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:0}
 .dt-task{display:flex;flex-direction:column;gap:1px;min-width:180px;max-width:360px}
+.dt-task .tm{white-space:normal;overflow-wrap:anywhere}
 .dt-task b{font-weight:600;color:var(--fg);white-space:normal;line-height:1.35}
 .dt-titles{margin-left:auto;font-size:12px;color:var(--fg-2)}
 .dt-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:2px 0 0;font-size:12px;color:var(--fg-2)}

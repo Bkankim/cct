@@ -2,6 +2,14 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: project names you can recognise.** The per-project table in the account detail used the last folder
+  name only, so subfolders split into separate rows and different repos with the same folder name were merged.
+  It now groups by full path: a workspace shows as `repo / workspace` with its task name and the bot that started
+  it, a bot folder shows the bot's current name, and names stay after a bot or workspace is deleted. Sessions keep
+  counting for the bot or workspace they started in. Rows that used to be `-` (proxied requests with no transcript)
+  now say so and name the tool. The table can be expanded past the top 8. Names come from `~/.orca` when it exists
+  (read only, `--orca-dir`); without it, from paths. On the next start all transcripts are read once more to fill in
+  the full path; costs do not change. New file `dashboard/projects.py` (keep it next to `server.py`).
 - **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
   Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
   tile and strip, the server address and version, and the footer. The server still evaluates alerts and

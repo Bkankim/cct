@@ -1423,7 +1423,7 @@ def test_account_attributes_sessions_by_hook_log(client, app, tmp_path, pricing)
     assert code == 200 and body["ok"] is True and body["label"] == "main"
     assert [s["session"] for s in body["sessions"]] == ["s-main"]
     s = body["sessions"][0]
-    assert s["project"] == "Hindsight-Crew"
+    assert s["project"] == "work/Hindsight-Crew"
     assert s["requests"] == 2 and s["input"] == 300 and s["output"] == 60
     assert s["start"] == t0 + 60 and s["end"] == t0 + 120
     assert s["cost"] == pytest.approx((300 * 3.0 + 60 * 15.0) / 1e6)
@@ -1458,7 +1458,7 @@ def test_account_resume_switch_and_breakdowns(client, app, tmp_path, pricing):
     assert main["summary"]["input"] == 110 and main["summary"]["cache_read"] == 1000
     assert {m["model"]: m["requests"] for m in main["models"]} == {
         "claude-known-1": 1, "claude-known-2": 1}
-    assert {p["project"]: p["requests"] for p in main["projects"]} == {"alpha": 1, "beta": 1}
+    assert {p["project"]: p["requests"] for p in main["projects"]} == {"w/alpha": 1, "w/beta": 1}
     assert main["models"][0]["cost"] >= main["models"][-1]["cost"]      # 비용 큰 순
 
 
@@ -2381,7 +2381,7 @@ def test_service_usage_attributed_as_own_origin(client, app, tmp_path, pricing):
     o = org[name]
     assert o["input"] + o["output"] + o["cache_create"] + o["cache_read"] == (2000 + 100) + 2 * (40 + 15 + 300)   # 두 서비스 세션 모두 3일 안
     ses = {x["session"]: x for x in body["sessions"]}
-    assert ses["s-svc"]["origin"] == name and ses["s-svc"]["project"] == "hindsight-x"
+    assert ses["s-svc"]["origin"] == name and ses["s-svc"]["project"] == name   # 임시 폴더에서 부른 서비스
     assert {"at": now - 870, "session": "s-svc", "kind": "five_hour",
             "resets_at": now - 900 + 7200} in body["limits"]
     # 서비스 기록이 호스트보다 이르게 시작해도 기록 시작 시점은 호스트 훅 기록이다
