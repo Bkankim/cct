@@ -498,7 +498,7 @@ def test_agy_talk_with_two_callers_is_unknown(w):
 def test_agy_talk_continued_through_the_shim_is_unknown(w):
     """껍데기 없이 연 대화를 이어 불렀으면, 앞의 응답은 그 세션의 것이 아니다."""
     w.talk(1, {}, at=T)
-    w.shim(T + 600, BOT_SID, 77, "agy", conv=1)
+    w.shim(T + 1, BOT_SID, 77, "agy", conv=1)
     w.read()
     assert w.who.of(digest(CID % 1)[:32]) is None
 
@@ -519,6 +519,35 @@ def test_command_of_another_session_lowers_the_grade(w):
     w.bash(T + 10, HOME_SID, "codex exec x")
     w.read()
     assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
+
+
+def test_locked_agy_log_folder_is_tried_again(w):
+    w.talk(1, {}, at=T)
+    w.shim(T - 2, BOT_SID, 102, "agy", conv=1)
+    logs = w.root / "log"
+    old = time.time() - 3 * DAY                            # 하루가 지난 실행은 못 찾으면 끝난 것으로 친다
+    with w.db.write() as conn:
+        conn.execute("INSERT INTO call_runs (uniq, at, sid, tool, pid) VALUES ('run:old', ?, ?, 'agy', 7)", (int(old), BOT_SID))
+    logs.chmod(0)
+    try:
+        w.read()
+        assert not w.who.ok and w.db.read("SELECT conv FROM call_runs WHERE uniq = 'run:old'") == [(None,)]
+    finally:
+        logs.chmod(0o700)
+    w.who.scan()
+    assert w.who.ok and w.who.of(digest(CID % 1)[:32]) == (BOT_SID, "실측")
+
+
+def test_talks_without_any_transcript(w):
+    """기록 없는 대화가 섞인 것은 보통이지만, 하나도 없으면 0 이 아니라 기록이 없는 것이다."""
+    folder = w.talk(1, {})
+    (w.root / "brain" / (CID % 2)).mkdir()
+    w.calls.tick()
+    assert w.calls.agy.state == "ok"
+    for f in folder.iterdir():
+        f.unlink()
+    w.calls.tick()
+    assert w.calls.agy.state == "missing"
 
 
 def test_agy_log_written_late(w):

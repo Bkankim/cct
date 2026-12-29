@@ -168,11 +168,13 @@ class Callers:
             return 0
         files = []
         try:
-            for f in self.agy_logs.glob("cli-*.log"):
+            for n in os.listdir(self.agy_logs):    # glob 은 못 연 폴더를 빈 폴더로 여긴다
                 try:
-                    files.append((datetime.strptime(f.stem, "cli-%Y%m%d_%H%M%S").timestamp(), f))
+                    files.append((datetime.strptime(n, "cli-%Y%m%d_%H%M%S.log").timestamp(), self.agy_logs / n))
                 except ValueError:
                     continue
+        except FileNotFoundError:
+            return 0
         except OSError:
             return 1
         found, lost = [], 0
@@ -291,7 +293,7 @@ class Callers:
         for at, sid, _tool, _pid, conv in runs:        # 시각 순서다
             if conv:
                 # 껍데기 없이 연 대화를 이어 부른 것이면, 연 이를 모르므로 빈 세션도 넣어 모름으로 둔다
-                exact.setdefault(conv, {sid} if at <= began.get(conv, at) + 1 else {sid, ""}).add(sid)
+                exact.setdefault(conv, {sid} if at <= began.get(conv, at) else {sid, ""}).add(sid)
         for tool in (CODEX, AGY):
             shim = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is not None]
             asked = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is None]

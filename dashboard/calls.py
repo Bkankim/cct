@@ -270,12 +270,14 @@ class AgyLog:
             self.state = "missing" if isinstance(exc, FileNotFoundError) else "unreadable"
             return 0
         born: dict[str, int | None] = {}
+        none = bool(names)                         # 대화는 있는데 기록 파일이 하나도 없다 - 자리가 바뀌었을 수 있다
         for name in names:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
                 # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽을 읽고, 못 읽은 줄만 다른 쪽에서 찾는다
                 full, spare = (self._stat(folder / n) for n in ("transcript_full.jsonl", "transcript.jsonl"))
                 sig = (full, spare)
+                none = none and not (full or spare)
                 if not (full or spare) or self._seen.get(name) == sig:
                     continue                       # 기록을 아직 남기지 않았거나 그대로다
                 if left <= 0:
@@ -293,9 +295,9 @@ class AgyLog:
                 if conv not in self._homes or start is not None and conv in self._undated:
                     born[name] = start
             except OSError:
-                lost += 1
+                lost, none = lost + 1, False
         self._folders(born, names)
-        self.state, self.read_at = "unreadable" if lost else "ok" if left > 0 else "reading", int(time.time())
+        self.state, self.read_at = "unreadable" if lost else "missing" if none else "ok" if left > 0 else "reading", int(time.time())
         return count
 
     @staticmethod
