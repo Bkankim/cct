@@ -153,7 +153,7 @@ class Projects:
         for oid, chain in chains:
             try:
                 links = json.loads(chain) if chain else []
-            except ValueError:
+            except (TypeError, ValueError):
                 continue
             for link in links if isinstance(links, list) else []:
                 handle = link.get("handle") if isinstance(link, dict) else None
@@ -223,7 +223,7 @@ class Projects:
             return self._git[cwd]
         found = None
         path = cwd
-        while path and path not in ("/", self.home) and not self.home.startswith(path + "/"):
+        while path.strip("/") and path != self.home and not self.home.startswith(path + "/"):
             known = self._places.get(path)
             if known and known[0]:
                 found = (path, known[0])
@@ -339,12 +339,20 @@ class Projects:
 
 
 def distinct_labels(rows: list[dict]) -> None:
-    """키는 다른데 표시 이름이 같은 줄에 상위 폴더(봇은 폴더 이름)를 붙인다. rows 를 그 자리에서 고친다."""
+    """키는 다른데 표시 이름이 같은 줄에 상위 폴더(봇은 폴더 이름)를 붙인다. rows 를 그 자리에서 고친다.
+
+    구별되는 만큼만 끝에서부터 붙인다. hint 는 전체 경로일 수 있고, 표시 이름은 응답에 나간다.
+    """
     same: dict[str, list[dict]] = {}
     for r in rows:
         same.setdefault(r["project"], []).append(r)
     for group in same.values():
-        if len({r["key"] for r in group}) > 1:
-            for r in group:
-                if r.get("hint"):
-                    r["project"] += " (" + r["hint"] + ")"
+        hints = {r["key"]: [x for x in (r.get("hint") or "").split("/") if x] for r in group}
+        if len(hints) < 2:
+            continue
+        depth = next((n for n in range(1, max(map(len, hints.values())) + 1)
+                      if len({tuple(h[-n:]) for h in hints.values()}) == len(hints)), 1)
+        for r in group:
+            tail = hints[r["key"]][-depth:]
+            if tail:
+                r["project"] += " (" + "/".join(tail) + ")"

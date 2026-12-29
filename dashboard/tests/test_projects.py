@@ -188,7 +188,29 @@ def test_distinct_labels_adds_parent_only_when_ambiguous():
     rows = [{"project": "app", "key": "dir:/a/app", "hint": "~/a"}, {"project": "app", "key": "dir:/b/app", "hint": "~/b"},
             {"project": "solo", "key": "dir:/a/solo", "hint": "~/a"}]
     pj.distinct_labels(rows)
-    assert [r["project"] for r in rows] == ["app (~/a)", "app (~/b)", "solo"]
+    assert [r["project"] for r in rows] == ["app (a)", "app (b)", "solo"]
+
+
+def test_distinct_labels_never_shows_the_full_path():
+    rows = [{"project": "api", "key": "dir:" + d + "/api", "hint": d}
+            for d in ("/srv/acme/team-a/code", "/srv/acme/team-b/code", "/mnt/old/code")]
+    rows.append(dict(rows[0]))                                   # 같은 키의 두 줄은 같은 이름
+    pj.distinct_labels(rows)
+    assert [r["project"] for r in rows] == ["api (team-a/code)", "api (team-b/code)", "api (old/code)", "api (team-a/code)"]
+
+
+@pytest.mark.parametrize("cwd", ["//", "//example", "//example/deep", "/"])
+def test_double_slash_path_does_not_hang(home, cwd):
+    assert make(home).place(cwd)["kind"] == "dir"
+
+
+@pytest.mark.parametrize("chain", [1, "x", {"handle": 1}, [1], [{"handle": 1}], [{"handle": {"sessionId": 1}}], None])
+def test_odd_orca_record_is_skipped_and_the_rest_is_read(home, chain):
+    orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
+    with sqlite3.connect(home / ".orca/agent-session-domain.db") as c:
+        assert c.execute("INSERT INTO agent_session_records (session_id, record_json) VALUES ('odd', ?)",
+                         (json.dumps({"providerHandleChain": chain}),)).rowcount == 1
+    assert make(home).db.session_parents() == {S_WORK: S_BOT}
 
 
 def old_schema_db(path: Path, rows: list[tuple]) -> None:
