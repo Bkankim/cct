@@ -138,7 +138,8 @@ def parse_line(raw: bytes) -> tuple | None:
             used = "est" if rough or d.get("cacheProvenance") in ("synthesized", "unknown") else "ok"
         except ValueError:
             used = "bad"
-    return ("ocx:" + rid[:120], GPT, ts // 1000, hit[1] or (label if MARK_RE.match(label) else ""),
+    # 요청 번호도 남의 글이라 해시로만 남긴다(메일이 들어 있거나 앞부분만 같을 수 있다)
+    return ("ocx:" + digest(rid), GPT, ts // 1000, hit[1] or (label if MARK_RE.match(label) else ""),
             text("conversationId"), text("clientName", "client"), text("servedModel", "resolvedModel", "model") or "?",
             text("responseServiceTier"), used, *tok)
 
@@ -162,7 +163,7 @@ def _response(raw: bytes) -> tuple | None:
                     if w and w["window_minutes"] == WEEK_MIN and w["used_percent"] > 0), None)
         total = _num(u["input_tokens"])
         # 토큰이 0 인 줄은 한도만 알리는 줄이다 - 토큰 기록 없는 요청과 짝지으면 안 된다
-        if p["type"] != "token_count" or at is None or type(win) is not int or not total:
+        if p["type"] != "token_count" or at is None or type(win) is not int or not 0 < win < 1 << 40 or not total:
             return None
         return at, total, _num(u["cached_input_tokens"]), _num(u["output_tokens"]), win
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -211,6 +212,7 @@ class CallLog:
         self._cards: list[tuple] | None = None
         self._convs: dict[str, tuple] | None = None    # 대화 -> (세션, 폴더)
         self._behind = self.sessions_dir is not None   # 세션 기록을 다시 볼 까닭이 있다
+        self._late_until = 0.0                         # 새 요청의 응답 줄은 늦게 적힐 수 있어 이때까지는 계속 본다
         self._read_sessions_at = 0.0
         self._thread: threading.Thread | None = None
         self._closed = False
@@ -232,7 +234,8 @@ class CallLog:
             with self.db.write() as conn:
                 conn.executemany("INSERT OR IGNORE INTO call_windows (acct, win) VALUES (?, ?)", seen)
             self.relink()
-        if (self._behind and self.state != "reading" and time.monotonic() - self._read_sessions_at >= SESSIONS_GAP
+        now = time.monotonic()
+        if ((self._behind or now < self._late_until) and self.state != "reading" and now - self._read_sessions_at >= SESSIONS_GAP
                 and not (self._thread and self._thread.is_alive())):
             self._behind = False
             self._thread = threading.Thread(target=self._sessions_quietly, name="calls-sessions", daemon=True)
@@ -336,7 +339,8 @@ class CallLog:
         self._pos = pos
         if ats:
             self.cells.note(ats)
-            self._behind = self.sessions_dir is not None
+            if self.sessions_dir is not None:
+                self._behind, self._late_until = True, time.monotonic() + LATE
 
     # -- 세션 기록
     def _sessions_quietly(self) -> None:
@@ -346,6 +350,7 @@ class CallLog:
             if not self._closed:
                 self.sessions_ok = False
                 log.warning("codex 세션 기록을 읽지 못함: %s", type(exc).__name__)
+        self._behind = self._behind or not self.sessions_ok        # 못 연 것은 열릴 때까지 다시 본다
         self._read_sessions_at = time.monotonic()
 
     def read_sessions(self) -> bool:
@@ -373,6 +378,7 @@ class CallLog:
                 if st.st_mtime < since or (ino == st.st_ino and pos == st.st_size):
                     continue
                 if ino != st.st_ino or pos > st.st_size:
+                    self._forget(conv)
                     pos, conv = 0, None
                 with open(f, "rb") as fh:
                     self._read_session(f, fh, st, pos, conv)
@@ -384,6 +390,21 @@ class CallLog:
         if lost and self.sessions_ok:
             log.warning("codex 세션 기록의 파일이나 폴더 %d개를 열지 못함", lost)
         return not lost
+
+    def _forget(self, conv: str | None) -> None:
+        """읽은 파일이 다른 파일로 바뀌었다. 그 대화에서 얻은 것을 버리고, 같은 대화의 다른 파일도 다음 번에 처음부터 읽는다."""
+        if conv is None:
+            return
+        with self.db.write() as conn:
+            ats = [r[0] for r in conn.execute("SELECT at FROM call_log WHERE conv = ? AND win IS NOT NULL", (conv,))]
+            conn.execute("UPDATE call_log SET win = NULL WHERE conv = ?", (conv,))
+            conn.execute("DELETE FROM call_sessions WHERE conv = ?", (conv,))
+            conn.execute("DELETE FROM call_files WHERE conv = ?", (conv,))
+        self._behind = True
+        self.cells.note(ats)
+        with self.cells.lock:
+            self._convs = None
+            self.cells.names_rev += 1
 
     def _read_session(self, path: Path, fh: Any, st: os.stat_result, pos: int, conv: str | None) -> None:
         now = time.time()
@@ -399,6 +420,7 @@ class CallLog:
                 root, sid = p.get("session_id") or p["id"], p["id"]
                 conv = digest(root)[:32]
                 cwd, creator, began = p.get("cwd"), p.get("creator_account_id"), _stamp(p.get("timestamp"))
+                digest("%s %s" % (root, cwd))      # 저장할 수 없는 글자가 있으면 ValueError
                 session = (conv, GPT, root, cwd if isinstance(cwd, str) else None, int(began) if began else None,
                            digest(creator) if isinstance(creator, str) and creator else None, int(root == sid))
             except (ValueError, KeyError, TypeError, AttributeError):
@@ -443,8 +465,8 @@ class CallLog:
         """(계정 표시, 주간 창) -> 카드 id. 같은 계정이라고 볼 근거끼리 묶고, 카드가 하나만 든 묶음만 그 카드로 본다.
 
         근거: 요청의 계정 표시와 그 응답의 주간 창 / 카드가 조회한 주간 창 / 표시 없는 요청(codex 본 계정)으로 시작한 세션을
-        만든 계정과 그 첫 요청의 창 / 카드 계정과 세션을 만든 계정이 같음. 한 묶음에 카드나 만든 계정이 둘이면
-        어느 쪽도 믿지 않는다.
+        만든 계정과 그 첫 요청의 창 / 카드 계정과 세션을 만든 계정이 같음. 한 묶음에 카드가 둘이거나 카드가 아닌 계정이
+        만든 세션이 있으면 어느 쪽도 믿지 않는다. 두 계정 id 는 같은 값(chatgpt_account_id)이다.
         """
         up: dict[tuple, tuple] = {}
 
@@ -483,7 +505,7 @@ class CallLog:
         out: dict[tuple, str] = {}
         for g in groups.values():
             accts = g.get("card", set())
-            if len(accts) != 1 or len(g.get("maker", ())) > 1:
+            if len(accts) != 1 or g.get("maker", set()) - accts:
                 continue
             pid = cards.get(next(iter(accts)))
             if pid:

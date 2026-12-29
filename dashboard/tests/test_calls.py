@@ -193,6 +193,17 @@ def test_broken_lines_are_counted_without_keeping_them(w, caplog):
     assert "secret" not in caplog.text and "secret" not in "\n".join(w.db.conn.iterdump())
 
 
+def test_request_ids_are_kept_as_hashes(w):
+    """앞부분이 같은 긴 번호는 다른 요청이고, 저장할 수 없는 글자가 있는 줄은 그 줄만 못 읽는다."""
+    w.write(w.line(requestId="x" * 130 + "a"), w.line(requestId="x" * 130 + "b"), w.line(requestId="who@example.com"),
+            w.line(requestId="\ud800"), w.line())
+    w.session("s1", "/work/\ud800")
+    w.read()
+    v = w.view(ca.UNKNOWN)
+    assert v["summary"]["requests"] == 4 and v["source"]["bad_lines"] == 1 and w.calls.sessions_ok
+    assert not any("@" in u for u, in w.db.read("SELECT uniq FROM call_log"))
+
+
 def test_missing_file_is_not_zero(w):
     w.calls.tick()
     assert w.view()["source"]["state"] == "missing"
@@ -409,6 +420,12 @@ def test_window_with_two_makers_is_not_used(w):
     assert requests(w)[ca.UNKNOWN] == 2
 
 
+def test_session_made_by_another_account_is_a_conflict(w):
+    """카드가 본 창이어도, 그 창에서 세션을 만든 계정이 카드의 계정이 아니면 믿지 않는다."""
+    linked(w, ("a", "openai", W1, "acct-other"), ("b", "openai", W2, "acct-two"))
+    assert requests(w) == {"openai": 0, "openai-2": 1, ca.UNKNOWN: 1}
+
+
 def test_untouched_window_is_not_evidence(w):
     """0% 인 창의 초기화 시각은 부를 때마다 밀린다."""
     w.write(w.line(sid="a"))
@@ -478,6 +495,44 @@ def test_answer_waits_for_its_request(w, late):
     w.calls.ingest()
     w.calls.read_sessions()
     assert requests(w)["openai"] == 1
+
+
+def test_answer_written_after_the_scan_is_found(w, monkeypatch):
+    """요청을 읽고 세션을 훑은 뒤에 응답이나 세션 파일이 생겨도, 새 요청 없이 다음 번에 잇는다."""
+    monkeypatch.setattr(ca, "SESSIONS_GAP", 0)
+    w.write(w.line(sid="a"))
+    w.read()
+    assert requests(w)["openai"] == 0
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.calls.tick()
+    w.calls._thread.join()
+    assert requests(w)["openai"] == 1
+
+
+def test_missing_session_folder_is_looked_for_again(w):
+    w.write(w.line(sid="a"))
+    shutil.rmtree(w.sessions)
+    w.calls.ingest()
+    w.calls._behind = False
+    w.calls._sessions_quietly()
+    assert w.calls._behind and not w.calls.sessions_ok
+
+
+def test_replaced_session_file_drops_what_it_said(w):
+    """세션 파일이 다른 파일로 바뀌면 전에 이은 계정과 폴더를 버리고 다시 읽는다. 같은 대화의 하위 세션 것도."""
+    w.write(w.line(sid="a"), w.line(sid="a", at=NOW - HOUR + 100, i=2000))
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.session("kid", "/work/a", [(NOW - HOUR + 130, 2000, 400, 50, W1)], root="a")
+    w.read()
+    assert requests(w)["openai"] == 2
+    new = w.session("a.new", "/work/.orca/bots/helper", [(NOW - HOUR + 30, 1000, 400, 50, W2)], root="a")
+    new.write_text(new.read_text().replace('"id": "a.new"', '"id": "a"'))
+    new.replace(w.sessions / "a.jsonl")
+    w.calls.read_sessions()
+    assert w.calls._behind                                 # 하위 세션은 다음 번에
+    w.calls.read_sessions()
+    assert requests(w) == {"openai": 1, "openai-2": 1, ca.UNKNOWN: 0}
+    assert w.view("openai-2")["projects"][0]["project"] == "helper bot"
 
 
 def test_half_written_answer_waits(w):
