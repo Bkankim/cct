@@ -221,7 +221,9 @@ class Callers:
 
     def _read_commands(self) -> int:
         """Claude 대화 기록에서 그 도구를 부른 Bash 명령의 시각과 세션."""
-        since = self.db.read("SELECT MIN(at) FROM call_log WHERE kind IN (%s)" % ",".join("?" * len(TOOLS)), tuple(TOOLS))[0][0]
+        # 부른 명령은 첫 응답이 아니라 대화의 시작보다 앞에 있다
+        since = self.db.read("SELECT MIN(MIN(l.at, COALESCE(s.started, l.at))) FROM call_log l"
+                             " LEFT JOIN call_sessions s ON s.conv = l.conv WHERE l.kind IN (%s)" % ",".join("?" * len(TOOLS)), tuple(TOOLS))[0][0]
         if self.claude_dir is None or since is None:
             return 0
         rx, needle = self._patterns()

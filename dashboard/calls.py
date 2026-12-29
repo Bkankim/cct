@@ -270,7 +270,7 @@ class AgyLog:
             self.state = "missing" if isinstance(exc, FileNotFoundError) else "unreadable"
             return 0
         born: dict[str, int | None] = {}
-        none = bool(names)                         # 대화는 있는데 기록 파일이 하나도 없다 - 자리가 바뀌었을 수 있다
+        none = True                                # 기록 파일이 하나도 없다 - 쓴 적이 없거나 자리가 바뀌었다
         for name in names:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
@@ -347,6 +347,12 @@ class AgyLog:
             half = not raw.endswith(b"\n")
             if half and time.time() - st.st_mtime < LATE or pos - begin > CHUNK:
                 whole = False
+                if half and other:                 # 다른 파일에는 이미 다 적혔을 수 있다
+                    try:
+                        row = self._twin(path, pos, other, conv)
+                        rows += [row] if row else []
+                    except (ValueError, RecursionError):
+                        pass
                 break
             count += 1
             row, odd = None, False

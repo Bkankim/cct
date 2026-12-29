@@ -548,6 +548,31 @@ def test_talks_without_any_transcript(w):
         f.unlink()
     w.calls.tick()
     assert w.calls.agy.state == "missing"
+    shutil.rmtree(w.root / "brain")
+    (w.root / "brain").mkdir()
+    w.calls.tick()
+    assert w.calls.agy.state == "missing"
+
+
+def test_other_file_fills_a_line_still_being_written(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    whole = f.read_text()
+    f.write_text(whole[:-30])
+    w.calls.tick()
+    assert w.agy()["summary"]["requests"] == 2
+    f.write_text(whole)
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
+
+
+def test_quiet_transcript_before_a_slow_answer_is_read(w):
+    """첫 응답이 늦은 대화: 부른 뒤로 조용한 세션의 파일도 후보를 찾을 때 본다."""
+    w.talk(1, {"created_at": iso(T + 90)}, at=T)
+    w.bash(T - 10, BOT_SID, "agy -p x")
+    w.bash(T - 5, HOME_SID, "agy -p y")
+    os.utime(w.claude / (BOT_SID + ".jsonl"), (T - 10, T - 10))
+    w.read()
+    assert w.who.of(digest(CID % 1)[:32]) is None
 
 
 def test_agy_log_written_late(w):
