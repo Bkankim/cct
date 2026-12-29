@@ -179,7 +179,7 @@ Known limits:
 
 ## Dashboard (optional)
 
-`dashboard/` holds a local web dashboard that shows wallet state on one screen: per-account 5h/7d/7f utilization and reset times, GPT/Grok/Antigravity subscription usage, API-equivalent cost of GPT requests by project and model, and local token and cost totals, with `cct doctor` diagnostics shown only when something is wrong. It is vanilla HTML/CSS/JS plus a standard-library Python server, with no build step and no external resources.
+`dashboard/` holds a local web dashboard that shows wallet state on one screen: per-account 5h/7d/7f utilization and reset times, GPT/Grok/Antigravity subscription usage, API-equivalent cost of GPT and Antigravity requests by project and model with the bot that started them, and local token and cost totals, with `cct doctor` diagnostics shown only when something is wrong. It is vanilla HTML/CSS/JS plus a standard-library Python server, with no build step and no external resources.
 
 ```sh
 uv run --script dashboard/server.py --port 8790          # real wallet
@@ -272,7 +272,7 @@ Tests use no network.<br>
 Shell tests run in a `mktemp` HOME with a fake `claude`; dashboard tests run in fixture mode only, so they make zero real account calls.
 
 ```sh
-shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
+shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh cct-call.sh
 zsh -n cct.sh
 bash tests/cct_test.sh all                     # all shell behavior
 uv run --with pytest pytest dashboard/tests -q # dashboard server and screen

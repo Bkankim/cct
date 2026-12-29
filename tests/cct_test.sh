@@ -4887,7 +4887,79 @@ PY
   rm -rf "$sb"
 }
 
+# 부른 세션만 적고 도구를 그대로 부르는 껍데기(cct-call.sh). 바로 부른 것과 나란히 돌려 견준다.
+test_call(){
+  echo "== call =="
+  local sb call log sid out pid rc how
+  sb="$(mktemp -d)"; call="$REPO/cct-call.sh"; log="$sb/state/cct/calls.jsonl"
+  sid="0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab"
+  mkdir -p "$sb/bin"
+  cat > "$sb/bin/codex" <<'SH'
+#!/bin/bash
+# 받은 것을 그대로 내보이는 가짜 도구
+case "$1" in
+  wait) trap 'echo caught; exit 7' TERM; echo "pid $$"; while :; do sleep 0.1; done ;;
+  die) kill -TERM $$ ;;
+esac
+printf 'arg:%s\n' "$@"
+echo "umask:$(umask) cwd:$PWD log:${log-unset} sid:${sid-unset} at:${at-unset}"
+echo "fd3:$(cat <&3 2>/dev/null)"
+cat
+echo "to stderr" >&2
+exit 42
+SH
+  chmod +x "$sb/bin/codex"
+  cx(){ # cx <바로|껍데기> <인자...>
+    how="$1"; shift
+    if [ "$how" = 껍데기 ]; then set -- "$call" codex "$@"; else set -- codex "$@"; fi
+    PATH="$sb/bin:$PATH" CCT_CALL_LOG="${CALL_LOG:-$log}" CLAUDE_CODE_SESSION_ID="${CALL_SID-$sid}" "$@"
+  }
+  for how in 바로 껍데기; do
+    printf 'one\ntwo no newline' | cx "$how" exec "a b" '' '*' '$HOME' "secret prompt" 3< <(printf three) > "$sb/$how.out" 2> "$sb/$how.err"
+    echo "rc $?" >> "$sb/$how.out"
+  done
+  chk "껍데기: 인자, 표준 입력, 출력, umask, 변수, 종료 코드가 바로 부른 것과 같음" "" "$(diff "$sb/바로.out" "$sb/껍데기.out" 2>&1)"
+  chk "껍데기: 종료 코드 42 와 표준 입력을 실제로 견줬음" "1" "$(grep -c '^two no newlinerc 42$' "$sb/껍데기.out")"
+  chk "껍데기: 표준 오류가 같음" "to stderr" "$(cat "$sb/껍데기.err")"
+  chk "껍데기: 한 줄에 네 칸만" "yes" "$(grep -qxE '\{"at":[0-9]{10},"session":"'"$sid"'","pid":[0-9]+,"tool":"codex"\}' "$log" && [ "$(wc -l < "$log" | tr -d ' ')" = 1 ] && echo yes || cat "$log")"
+  chk "껍데기: 기록에 인자와 폴더 0건" "0" "$(grep -c -e secret -e "$sb" "$log" || true)"
+  chk "껍데기: 기록 파일 mode 600" "600" "$(wallet_mode "$log")"
+  chk "껍데기: 기록 폴더 mode 700" "700" "$(wallet_mode "$sb/state/cct")"
+  chmod 644 "$log"; cx 껍데기 exec </dev/null >/dev/null 2>&1
+  chk "껍데기: 느슨한 권한을 600 으로 되돌림" "600" "$(wallet_mode "$log")"
+
+  # 신호: 적힌 번호가 도구 자신의 번호이고, 그 번호로 보낸 신호를 도구가 받는다
+  cx 껍데기 wait > "$sb/wait.out" 2>&1 & pid=$!
+  for _ in $(seq 100); do grep -q '^pid' "$sb/wait.out" 2>/dev/null && break; sleep 0.05; done
+  chk "껍데기: 적힌 번호 = 도구의 번호" "$(sed -n 's/^pid //p' "$sb/wait.out")" "$(tail -1 "$log" | sed 's/.*"pid":\([0-9]*\).*/\1/')"
+  kill -TERM "$(sed -n 's/^pid //p' "$sb/wait.out")"; rc=0; wait "$pid" || rc=$?
+  chk "껍데기: 신호를 도구가 받고 그 종료 코드가 나옴" "caught 7" "$(tail -1 "$sb/wait.out") $rc"
+  rc=0; ( cx 껍데기 die ) >/dev/null 2>&1 || rc=$?
+  chk "껍데기: 신호로 죽은 도구의 종료 코드" "143" "$rc"
+
+  # 기록할 수 없어도 명령은 그대로 돈다
+  : > "$sb/plain"; mkdir "$sb/dir"; mkfifo "$sb/pipe"; ln -s "$sb/elsewhere" "$sb/link"
+  mkdir "$sb/locked"; chmod 500 "$sb/locked"
+  for how in plain/x/calls.jsonl dir pipe link locked/calls.jsonl; do
+    out="$(CALL_LOG="$sb/$how" cx 껍데기 exec hi </dev/null 2>/dev/null)"; rc=$?
+    chk "껍데기: 기록 자리가 $how 여도 돈다" "42 arg:hi" "$rc $(printf '%s\n' "$out" | sed -n 2p)"
+  done
+  chk "껍데기: 링크를 따라 쓰지 않음" "no" "$([ -e "$sb/elsewhere" ] && echo yes || echo no)"
+  chmod 700 "$sb/locked"
+  out="$(env -i PATH="$sb/bin:/usr/bin:/bin" /bin/sh "$call" codex exec hi </dev/null 2>&1)"; rc=$?
+  chk "껍데기: HOME 이 없어도 돈다" "42" "$rc"
+  CALL_SID='x","tool":"evil' cx 껍데기 exec </dev/null >/dev/null 2>&1
+  chk "껍데기: 이상한 세션 번호는 비운다" "1" "$(tail -1 "$log" | grep -c '"session":"","pid"')"
+  rc=0; CCT_CALL_LOG="$log" "$call" no-such-tool-here >/dev/null 2>&1 || rc=$?
+  chk "껍데기: 없는 도구는 127" "127" "$rc"
+  rc=0; "$call" >/dev/null 2>&1 || rc=$?
+  chk "껍데기: 인자가 없으면 64" "64" "$rc"
+  unset -f cx
+  rm -rf "$sb"
+}
+
 case "${1:-all}" in
+  call)    test_call ;;
   install) test_install ;;
   cct)     test_cct ;;
   extra)   test_extra ;;
@@ -4914,8 +4986,8 @@ case "${1:-all}" in
   fallback) test_fallback ;;
   proxy)   test_proxy ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback; test_proxy ;;
-  *) echo "usage: $0 [install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|proxy|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback; test_proxy; test_call ;;
+  *) echo "usage: $0 [call|install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|proxy|fixture|all]"; exit 2 ;;
 esac
 
 echo

@@ -502,7 +502,7 @@ def test_projects_use_the_same_names_as_claude(w):
     assert {p["project"]: (p["kind"], p["task"]) for p in v["projects"]} == {
         "helper bot": ("bot", None), "shop / otter": ("workspace", "Fix login"), "임시 폴더": ("temp", None),
         "대화 기록 없음 · codex exec": ("nolog", None)}
-    assert v["reach"] == {"bot": 1050, "workspace": 1050, "temp": 1050, "nolog": 1050}
+    assert "reach" not in v and v["grades"] == {"실측": 1, "추정": 0, "모름": 3}
 
 
 def test_child_session_counts_for_its_root(w):
@@ -547,9 +547,9 @@ def test_first_seconds_are_reading_not_zero(w):
     w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
     w.calls.ingest()
     before = w.calls.version()
-    assert w.view(None)["source"]["state"] == "reading"
+    assert w.view(None)["sources"]["openai"]["state"] == "reading"
     w.read()
-    assert w.view(None)["source"]["state"] == "ok" and w.calls.version() != before
+    assert w.view(None)["sources"]["openai"]["state"] == "ok" and w.calls.version() != before
 
 
 def test_missing_session_folder_is_looked_for_again(w):
@@ -775,7 +775,7 @@ def test_api_checks_its_input(client, query, code):
 def test_fake_mode_fills_both_cards(tmp_path):
     for _ in range(2):                                      # 다시 켜도 같은 양이다
         db = srv.DashDB()
-        log, sessions = srv.seed_fake_calls(tmp_path / "codex")
+        log, sessions, *_rest = srv.seed_fake_calls(tmp_path / "codex")
         calls = ca.CallLog(db, srv.cl, srv.pj, log, sessions, cards=srv.pv.FakeProviderManager(FIXTURES).gpt_accounts)
         calls.tick()
         calls._thread.join()
@@ -837,16 +837,16 @@ def test_card_line(w, tmp_path):
     linked(w, ("a", "openai", W1, None))
     full = w.view(None)
     part, none, odd, early = (json.loads(json.dumps(x)) for x in (full, full, empty, empty))
-    early["source"].update(state="reading")
+    early["sources"]["openai"].update(state="reading")
     part["totals"]["openai"]["unread"] = 1
     none["totals"]["openai"].update(unread=1, input=0, cache_read=0, output=0, cost=0)
-    odd["source"].update(state="ok", bad_lines=3)
+    odd["sources"]["openai"].update(state="ok", bad_lines=3)
     cards = html(tmp_path, cards=[[empty, card], [full, card], [full, dict(card, id="openai-2")], [None, card],
                                   [part, card], [none, card], [odd, card], [early, card]])["cards"]
     assert "7일 API 환산 읽는 중" in text(cards.pop())
     lost = json.loads(json.dumps(full))
-    lost["source"]["state"] = "unreadable"
-    empty["source"].update(state="ok", sessions_ok=True)
+    lost["sources"]["openai"]["state"] = "unreadable"
+    empty["sources"]["openai"].update(state="ok", sessions_ok=True)
     two = dict(card, id="openai-2")
     odd = text(" / ".join(html(tmp_path, cards=[[lost, two], [full, card, True], [full, two, True], [None, card, True], [empty, card, True]])["cards"]))
     assert re.findall(r"7일 API 환산 (.+?) (?:갱신|/)", odd.replace("(갱신 실패)", "(실패)")) == [
