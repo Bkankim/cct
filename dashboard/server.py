@@ -42,12 +42,12 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 VERSION = "0.4.0"
@@ -67,7 +67,19 @@ VIEWED_SEC = 180        # 이 안에 누가 본 화면만 미리 만든다
 MAX_BODY = 64 * 1024    # 요청 바디 상한
 # 수집 중에 지우거나 이름·토큰을 바꾸면 늦게 끝난 프로브가 옛 계정의 값을 그 라벨에 남긴다
 PROBING_MSG = "'%s' 를 갱신하는 중입니다 - 끝난 뒤 다시 시도하세요"
-PROBE_WORKERS = 6       # usage 프로브 병렬도
+PROBE_WORKERS = 10      # usage 프로브 병렬도 - 답이 없는 계정 몇이 자리를 오래 잡아도 나머지가 줄을 서지 않게
+
+# 갱신을 누르면 묻기 전에 이미 아는 값부터 본다
+HEADER_FRESH_SEC = 60   # 프록시 헤더 값이 이 안이면 새로 묻지 않는다(COOLDOWN_SEC 과 같은 기준. 같은 때의 직접 조회와 값이 같다)
+SIDE_FRESH_SEC = 900    # 헤더에 없는 창(7f)은 전체 갱신에서 이만큼까지 그대로 둔다. 카드를 직접 누르면 HEADER_FRESH_SEC
+INVALID_RETRY_SEC = 86400   # 토큰이 그대로여도 하루에 한 번은 다시 묻는다(잠깐의 401 이 영영 남지 않게)
+WATCH_SEC = 25          # /api/watch 가 바뀜을 기다리는 최대 시간
+FOLLOW_SEC = 0.25       # 보는 화면이 있을 때 프록시 기록 파일을 확인하는 간격
+FOLLOW_GAP_SEC = 1.0    # 그 기록을 적재하는 최소 간격
+AGE_PUSH_SEC = 5        # 값은 그대로고 잰 시각만 새로울 때 화면에 알리는 최소 간격
+PREFETCH_SEC = 120      # 화면을 쓰는 동안 사용량을 쓰지 않는 조회(GPT, Grok, agy)를 미리 하는 간격
+PREFETCH_MAX_GAP = 3600     # 실패가 이어지면 간격을 두 배씩 늘려 여기까지
+PREFETCH_DAY_MAX = 80      # 미리 하는 조회의 하루 상한(칸 하나 = 1회). 그날 묻지 않고 넘긴 프로브 수도 넘지 않는다 - 외부 조회 합이 늘지 않게
 
 # cct 호출 타임아웃(초)
 TIMEOUT_USAGE = 60      # curl 25초 x 2 + 여유
@@ -1059,13 +1071,15 @@ class DashDB:
             " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
             "      + COALESCE(p.cache_write, 0)) > 0 AND p.sid = ? ORDER BY p.at", (label, since, session))
 
-    def proxy_latest(self, since: int) -> dict[str, tuple]:
-        """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7). at 은 그 값을 받은 시각.
+    def proxy_latest(self, since: int, asked: dict[str, int] | None = None) -> dict[str, tuple]:
+        """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7). at 은 마지막 헤더의 시각,
+        at5 와 at7 은 고른 값을 잰 때, last5 와 last7 은 그 창이 실린 마지막 헤더의 시각이다(한쪽 창만 실린 응답도 있다).
 
         사용률은 응답 머리에 실려 오는데 줄은 응답이 끝날 때 적힌다. 끝난 순서로 보면 오래 걸린 응답의 옛 값이
         새 값을 덮어 임계 근처에서 알림이 켜졌다 꺼지기를 되풀이한다. 그래서 헤더를 받은 시각(at - dur_ms) 순으로
         보고, 동시에 떠 있던 요청끼리 값이 조금씩 어긋나는 것은 같은 창의 UTIL_SETTLE_SEC 안 최고값으로 고른다
         (한 창 안에서 사용률은 줄지 않는다).
+        asked: 라벨별로 직접 물어 답을 받은 때. 그보다 먼저 잰 줄은 고르기 전에 뺀다 - 옛 최고값이 그 뒤의 값을 가리지 않게.
         """
         with self._lock:
             rows = self.conn.execute(
@@ -1073,23 +1087,24 @@ class DashDB:
                 " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY 2, at", (since,)).fetchall()
         by_label: dict[str, list[tuple]] = {}
         for row in rows:
-            by_label.setdefault(row[0], []).append(row[1:])
+            if int(row[1]) >= (asked or {}).get(row[0], 0):
+                by_label.setdefault(row[0], []).append(row[1:])
 
         def settle(seen: list[tuple]) -> tuple:
             seen = [x for x in seen if x[1] is not None]
             if not seen:
-                return None, None, None
+                return None, None, None, None, None
             at, _u, reset, _s = seen[-1]
             same = [x for x in seen if x[0] >= at - UTIL_SETTLE_SEC and (
                 x[2] == reset or None not in (x[2], reset) and abs(x[2] - reset) < RESET_JITTER_SEC)]
             top = max(same, key=lambda x: (x[1], x[0]))
-            return top[1], reset, top[3]
+            return top[1], reset, top[3], int(top[0]), int(at)     # 고른 값을 잰 때(뒤이은 낮은 값의 시각이 아니다)와 마지막으로 잰 때
 
         out: dict[str, tuple] = {}
         for label, seen in by_label.items():
-            u5, r5, s5 = settle([(x[0], x[1], x[2], x[3]) for x in seen])
-            u7, r7, s7 = settle([(x[0], x[4], x[5], x[6]) for x in seen])
-            out[label] = (int(seen[-1][0]), u5, u7, r5, r7, s5, s7)
+            u5, r5, s5, at5, last5 = settle([(x[0], x[1], x[2], x[3]) for x in seen])
+            u7, r7, s7, at7, last7 = settle([(x[0], x[4], x[5], x[6]) for x in seen])
+            out[label] = (int(seen[-1][0]), u5, u7, r5, r7, s5, s7, at5, at7, last5, last7)
         return out
 
     def proxy_errors(self, since: int) -> list[dict]:
@@ -2332,9 +2347,20 @@ class Cct:
         return CctResult(rc, mask(strip_ansi(out)), mask(strip_ansi(err)), ms,
                          mask("cct " + " ".join(args)))
 
+    def wallet_path(self) -> Path:
+        return Path(self.base_env().get("CCT_ENV_FILE") or self.home + "/.claude/tokens.env")
+
+    def wallet_sig(self) -> list[int] | None:
+        """지갑 파일의 지문. 토큰을 바꾸면 달라진다(내용은 읽지 않는다). 못 읽으면 None."""
+        try:
+            st = self.wallet_path().stat()
+        except OSError:
+            return None
+        return [st.st_ino, st.st_mtime_ns, st.st_size]
+
     def signature(self) -> tuple:
         """읽기 명령의 답을 바꾸는 파일들의 지문. 터미널에서 친 cct use 도 여기서 드러난다."""
-        wallet = Path(self.base_env().get("CCT_ENV_FILE") or self.home + "/.claude/tokens.env")
+        wallet = self.wallet_path()
         side = Path(str(wallet) + ".fallback")
         paths = [wallet, wallet.with_name("cct-active"), Path(str(wallet) + ".bak"), Path(str(wallet) + ".lock"),
                  side / "order", side / "blocked", side / "proxy", side / "proxy-devices", side / "runs",
@@ -2570,6 +2596,10 @@ class FakeCct(Cct):
                 if isinstance(w, dict) and isinstance(w.get("reset"), int):
                     w["reset"] += delta
         return json.dumps(obj, ensure_ascii=False) + "\n"
+
+    def wallet_sig(self) -> list[int] | None:
+        with self.lock:
+            return [sum(c["args"][0] in ("add", "rm", "rename") for c in self.calls)]
 
     # -- 실행
     def run(self, args: list[str], stdin_text: str | None = None,
@@ -2889,6 +2919,7 @@ class State:
     def __init__(self, path: str | Path, auto_min: int = DEFAULT_AUTO_MIN):
         self.path = Path(path).expanduser()
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()       # 계정마다 따로 끝나 저장이 겹친다 - 임시 파일 이름이 하나다
         self.data: dict[str, Any] = {
             "accounts": {},
             "settings": {"auto_min": auto_min, "alert_warn": ALERT_WARN_DEFAULT,
@@ -2897,7 +2928,7 @@ class State:
                          "show_titles": False},
             "alerts": {"active": {}, "events": []},
             "budget": {"day": today_str(), "usage_probes": 0, "fallback_probes": 0,
-                       "check_probes": 0},
+                       "check_probes": 0, "prefetches": 0, "spared": 0},
             "log": [],
         }
         self.load()
@@ -2956,6 +2987,10 @@ class State:
             self._roll_budget()
 
     def save(self) -> None:
+        with self._save_lock:
+            self._save()
+
+    def _save(self) -> None:
         with self._lock:
             payload = json.dumps(self.data, ensure_ascii=False, indent=1)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -2985,6 +3020,79 @@ class State:
             acc = self.data["accounts"].setdefault(label, {})
             acc["usage"] = usage
             acc["usage_at"] = at or now_i()
+            acc.pop("full_at", None)             # 앞 기록의 것이다
+
+    @staticmethod
+    def asked_at(acc: dict) -> int:
+        """직접 물은 때. 이보다 먼저 잰 헤더는 쓰지 않는다. full_at 을 적기 전의 기록은 출처가 없으면 직접 조회다."""
+        usage, at = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}, acc.get("usage_at") or 0
+        if usage and usage.get("state") != "ok":             # 먼저 잰 값이 그 뒤의 실패를 가리지 않는다
+            return max(acc.get("full_at", 0), at)
+        return acc.get("full_at", 0 if usage.get("source") else at)
+
+    def observe(self, label: str, usage: dict, at: int, partial: bool = False) -> dict | None:
+        """잰 값을 넣고 카드에 보일 usage 를 돌려준다. 더 새로 잰 값이 이미 있어 바뀐 것이 없으면 None.
+
+        창마다 잰 시각(at)을 둔다. 직접 조회와 프록시 헤더가 늦게 도착하는 순서는 정해져 있지 않으므로, 창 하나하나를
+        잰 시각으로 견줘 더 옛 값이 새 값을 덮지 않게 한다. 읽고 고치고 쓰는 동안 잠금을 놓지 않는다.
+        partial: 준 창만 안다(프록시 헤더에는 7f 가 없다). 나머지 창은 자기 시각과 함께 그대로 둔다.
+        """
+        with self._lock:
+            acc = self.data["accounts"].setdefault(label, {})
+            old = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}
+            usage_at = acc.get("usage_at") if isinstance(acc.get("usage_at"), int) else 0
+            seen: dict[str, dict] = {}
+            for key, w in (old.get("windows") or {}).items():
+                if not isinstance(w, dict):
+                    continue
+                if not isinstance(w.get("at"), int) and (key in ("5h", "7d") or not old.get("source")):
+                    w = {**w, "at": usage_at}        # 시각을 따로 적기 전의 기록. 헤더에 없던 창은 언제 것인지 모른다
+                seen[key] = w
+            new = {k: {"at": at, **w} if isinstance(w, dict) else w for k, w in (usage.get("windows") or {}).items()}
+            if partial:
+                # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
+                whole = self.asked_at(acc)
+                if old.get("state") == "ok":
+                    acc.setdefault("full_at", whole)     # 출처가 proxy 로 바뀐 뒤에도 옛 기록의 조회 때를 잃지 않게
+
+                def wins(key: str, w: dict) -> bool:
+                    was = seen.get(key)
+                    if was is None:
+                        return w["at"] >= whole
+                    later, more = w["at"] - was.get("at", 0), (w.get("utilization") or 0) - (was.get("utilization") or 0)
+                    ends, ended = w.get("reset"), was.get("reset")
+                    same = ends == ended or None not in (ends, ended) and abs(ends - ended) < RESET_JITTER_SEC
+                    # 같은 창에서 사용률은 줄지 않는다. 가까운 때에 잰 값이 어긋나면 어느 쪽을 먼저 쟀든, 늦게 적혔든
+                    # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
+                    # 기록에서 이미 고른 값이면 그 시각이 아니라 이 창을 마지막으로 잰 때(last)와 견준다 - 한도가 겹치지 않게.
+                    near = w.get("last", w["at"]) - was.get("at", 0) if later > 0 else -later
+                    if same and more and near <= UTIL_SETTLE_SEC:
+                        return more > 0 and (later >= 0 or w["at"] >= whole)
+                    return later > 0 or later == 0 and not same and (ends or 0) > (ended or 0)
+                new = {k: {x: v for x, v in w.items() if x != "last"} for k, w in new.items() if wins(k, w)}
+                if not new:
+                    return None
+                merged = {**old, **usage, "windows": {**(old.get("windows") or {}), **seen, **new}}
+            else:
+                newer = {k: w for k, w in seen.items() if w.get("at", 0) > at}
+                if newer and usage.get("state") != "ok":
+                    return None                      # 재는 사이 프록시가 더 새 값을 받았다 - 실패가 그 값을 지우지 않는다
+                merged = {**usage, "windows": {**new, **newer}} if new or newer else dict(usage)
+                if usage.get("state") == "ok":
+                    acc["full_at"] = at              # 7f 까지 물은 때. 7f 가 없는 계정인지는 물어야만 안다
+            acc["usage"] = merged
+            acc["usage_at"] = max([w["at"] for w in (merged.get("windows") or {}).values()
+                                   if isinstance(w, dict) and isinstance(w.get("at"), int)] or [at])
+            return merged
+
+    def mark_invalid(self, label: str, sig: list[int] | None) -> None:
+        """토큰이 거부됐을 때의 지갑 지문. 지갑이 그대로인 동안 전체 갱신은 이 계정을 묻지 않는다."""
+        with self._lock:
+            acc = self.data["accounts"].setdefault(label, {})
+            if sig is None:
+                acc.pop("invalid", None)
+            else:
+                acc["invalid"] = {"sig": sig, "at": now_i()}
 
     def set_check(self, label: str, result: str) -> None:
         with self._lock:
@@ -3142,7 +3250,7 @@ class State:
         budget = self.data["budget"]
         if budget.get("day") != today_str():
             budget.update({"day": today_str(), "usage_probes": 0,
-                           "fallback_probes": 0, "check_probes": 0})
+                           "fallback_probes": 0, "check_probes": 0, "prefetches": 0, "spared": 0})
 
     def bump_usage(self, probes: int = 1, fallbacks: int = 0) -> None:
         with self._lock:
@@ -3155,6 +3263,21 @@ class State:
             self._roll_budget()
             self.data["budget"]["check_probes"] += probes
 
+    def take_prefetch(self) -> bool:
+        """미리 하는 무료 조회 한 번을 하루 상한에서 뺀다. 다 썼으면 거짓."""
+        with self._lock:
+            self._roll_budget()
+            if self.data["budget"]["prefetches"] >= min(PREFETCH_DAY_MAX, self.data["budget"]["spared"]):
+                return False
+            self.data["budget"]["prefetches"] += 1
+            return True
+
+    def bump_spared(self, n: int) -> None:
+        """아는 값이 있거나 토큰이 무효라 묻지 않고 넘긴 프로브 수."""
+        with self._lock:
+            self._roll_budget()
+            self.data["budget"]["spared"] += n
+
     def budget_view(self, auto_min: int, next_auto_at: int | None) -> dict:
         with self._lock:
             self._roll_budget()
@@ -3166,6 +3289,7 @@ class State:
                 "day": b["day"],
                 "usage_probes": b["usage_probes"],
                 "check_probes": b["check_probes"],
+                "prefetches": b["prefetches"],
                 "est_tokens": est,
                 "auto_min": auto_min,
                 "floor_min": FLOOR_MIN,
@@ -3228,8 +3352,15 @@ class App:
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
         self.agy = agy                        # AgyUsage | None (로컬 agy CLI 로 읽는 사용량)
         self._agy_logged: str | None = None   # 마지막으로 로그에 남긴 agy 오류 코드
+        self.boot = "%016x" % time.time_ns()              # 띄운 때. 화면이 어느 서버가 더 새로 떴는지 견준다
+        self.pulse = pb.Pulse()               # 보이는 값이 바뀔 때마다 오른다. 화면은 /api/watch 로 기다린다
+        self._active_at = float("-inf")       # 누가 화면을 쓰고 있다고 마지막으로 알린 시각(단조)
+        self._prefetch: dict[str, list] = {}  # 칸 -> [마지막 시도(단조), 이어진 실패 수]
         if agy is not None:
             agy.on_done = self._agy_done
+        for source in (providers, agy):
+            if source is not None:
+                source.on_change = self.pulse.bump
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
         self.projects = projects or pj.Projects(self.db, sessions_file=sessions_file)
         self._marks: tuple = (0, {}, {}, set())
@@ -3249,11 +3380,14 @@ class App:
         self.fake = bool(getattr(cct, "fake", False))
         self.started_at = now_i()
         self.refreshing = False
-        self.refreshing_labels: list[str] = []      # 지금 수집 중인 라벨
+        self._running: dict[str, object] = {}       # 지금 수집 중인 라벨 -> 맡은 표
         self._probe_failed: set[str] = set()        # 마지막 프로브가 실패한 라벨
         self.refresh_started_at: int | None = None
         self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
-        self._refresh_lock = threading.Lock()
+        self._refresh_lock = threading.RLock()      # _running 을 고칠 때
+        self._proxy_lock = threading.Lock()         # 프록시 기록 적재는 한 번에 하나(읽은 자리를 DB 에 적는다)
+        self._pushed_at = 0.0                       # 프록시 값으로 화면을 마지막으로 깨운 시각(단조)
+        self._hist_seen: dict[str, tuple] = {}      # 라벨 -> 히스토리에 마지막으로 적은 프록시 값 (시각, 값)
         sig = cct.signature
         self._snap = pb.Watched(self._read_snapshot, sig, SNAPSHOT_TTL, lambda v: not v[0].get("_missed"))
         self._shell = {path: pb.Watched(read, sig, SNAPSHOT_TTL, lambda v: v[1].ran)
@@ -3264,6 +3398,7 @@ class App:
         self._last_body: dict[str, Any] = {}        # 경로 -> 마지막 응답(내용이 같으면 압축을 다시 하지 않는다)
         self._static: dict[str, tuple] = {}         # 정적 파일 -> (지문, 응답)
         self._last_probe: dict[str, float] = {}
+        self._spared: dict[str, float] = {}         # 라벨 -> 묻지 않고 넘긴 것으로 마지막에 센 시각
         self._passive_seen: tuple[int, int] | None = None   # statusline 캐시 (mtime_ns, size)
         self._pool = ThreadPoolExecutor(max_workers=PROBE_WORKERS, thread_name_prefix="probe")
         self._stop = threading.Event()
@@ -3278,6 +3413,8 @@ class App:
             return
         self._sched = threading.Thread(target=self._sched_loop, name="auto-refresh", daemon=True)
         self._sched.start()
+        if self.proxy_log is not None:
+            threading.Thread(target=self._follow_loop, name="proxy-follow", daemon=True).start()
 
     def start_warm(self) -> None:
         """첫 방문이 기다리지 않게 뒤에서 채운다. 셸의 읽기 명령만 부르고 프로브는 하지 않는다."""
@@ -3285,6 +3422,7 @@ class App:
 
     def close(self) -> None:
         self._stop.set()
+        self.pulse.close()
         self.calls.close()
         self._pool.shutdown(wait=False, cancel_futures=True)
         if self.providers is not None:
@@ -3329,13 +3467,17 @@ class App:
                 self._prebuild()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("미리 만들기 실패: %s", type(exc).__name__)
+            try:
+                self._prefetch_tick()
+            except Exception as exc:                      # 스케줄러는 죽지 않는다
+                log.warning("미리 읽기 실패: %s", type(exc).__name__)
             nxt = self.next_auto_at
             if not nxt or time.time() < nxt:
                 continue
             try:
-                labels = [e["label"] for e in self.snapshot()[2] if e["has_token"]
-                          and time.time() - self._last_probe.get(e["label"], 0.0) >= COOLDOWN_SEC]
-                self._run_refresh(labels)     # 방금 활성 조회한 라벨은 다시 쏘지 않는다
+                labels = [e["label"] for e in self.snapshot()[2] if e["has_token"]]
+                for job in self._refresh(labels)[0].values():     # 방금 재었거나 토큰이 무효인 라벨은 쏘지 않는다
+                    job.result()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("자동갱신 실패: %s", type(exc).__name__)
             finally:
@@ -3377,12 +3519,9 @@ class App:
             return
         at = int(st.st_mtime)
         acc = self.state.account(label)
-        if isinstance(acc.get("usage_at"), int) and acc["usage_at"] > at:
-            return                            # 캐시보다 새 프로브가 이미 있다
         prev = acc.get("usage")
-        usage = dict(prev) if isinstance(prev, dict) else {}
-        windows = dict(usage.get("windows") or {})
-        fresh = False
+        windows = (prev.get("windows") if isinstance(prev, dict) else None) or {}
+        fresh: dict[str, dict] = {}
         for key, src in (("5h", "five_hour"), ("7d", "seven_day")):
             w = limits.get(src)
             pct, reset = (w.get("used_percentage"), w.get("resets_at")) if isinstance(w, dict) else (None, None)
@@ -3394,13 +3533,13 @@ class App:
                         and old["utilization"] > pct / 100):
                     # 같은 창(같은 reset) 안에서 사용률은 줄지 않는다 - 더 낮으면 세션이 들고 있던 낡은 값이다
                     continue
-                windows[key] = {"utilization": pct / 100, "reset": reset,
-                                "status": "rejected" if pct >= 100 else "allowed"}
-                fresh = True
-        if not fresh:
+                fresh[key] = {"utilization": pct / 100, "reset": reset,
+                              "status": "rejected" if pct >= 100 else "allowed"}
+        usage = fresh and self.state.observe(
+            label, {"label": label, "state": "ok", "windows": fresh, "source": "statusline"}, at, partial=True)
+        if not usage:
             return
-        usage.update({"label": label, "state": "ok", "windows": windows, "source": "statusline"})
-        self.state.set_usage(label, usage, at=at)
+        self.pulse.bump()
         self.db.record_usage(label, usage, at=at, src="statusline")
         self._update_alerts(label, usage)
         self.state.save()
@@ -3419,41 +3558,105 @@ class App:
         live["label_guess"] = label_guess
         return live
 
-    def _proxy_tick(self) -> None:
-        """프록시 요청 로그를 DB 에 적재하고, 라벨별 마지막 응답 사용률을 그 라벨에 반영한다(실호출 없음)."""
-        if self.proxy_log is None:
+    def _follow_loop(self) -> None:
+        """보는 화면이 있는 동안 프록시 기록이 늘면 바로 반영한다. 아무도 안 보면 5초마다 도는 스케줄러로 충분하다."""
+        seen, last = None, 0.0
+        while not self._stop.wait(FOLLOW_SEC):
+            if not self.pulse.waiting or time.monotonic() - last < FOLLOW_GAP_SEC:
+                continue
+            stamp = file_stamp(self.proxy_log)
+            if stamp == seen:
+                continue
+            seen, last = stamp, time.monotonic()
+            try:
+                self._proxy_tick()
+            except Exception as exc:                      # 다음 줄에서 다시 해 본다
+                log.warning("프록시 로그 반영 실패: %s", type(exc).__name__)
+
+    def _proxy_tick(self, entries: list | None = None, wait: float = -1) -> None:
+        """프록시 요청 로그를 DB 에 적재하고, 라벨별 마지막 응답 사용률을 그 라벨에 반영한다(실호출 없음).
+
+        갱신을 누른 요청도 이것을 먼저 부른다. 다른 스레드가 적재 중이면 wait 초까지만 기다린다.
+        """
+        if self.proxy_log is None or not self._proxy_lock.acquire(timeout=wait):
             return
-        added = proxy_ingest(self.db, self.proxy_log)
-        if not added:
+        try:
+            if not proxy_ingest(self.db, self.proxy_log):
+                return
+            if self.db.links_changed:
+                self.db.links_changed = False
+                self.projects.reload()
+            self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
+            known = {e["label"] for e in (entries or self.snapshot(lazy=True)[2]) if e["has_token"]}
+            moved = aged = False
+            asked = {label: self.state.asked_at(self.state.account(label)) for label in known}
+            latest = self.db.proxy_latest(now_i() - LIVE_STALE_SEC, asked)
+            for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7) in latest.items():
+                if label not in known:
+                    continue
+                windows = {key: {"utilization": u, "reset": r, "at": at, "last": last,
+                                 "status": st or ("rejected" if u >= 1 else "allowed")}
+                           for key, u, r, st, at, last in (("5h", u5, r5, s5, at5, last5), ("7d", u7, r7, s7, at7, last7))
+                           if u is not None and r is not None}
+                with self.state._lock:                    # 읽고 넣는 사이에 실패가 끼어들지 않게
+                    healed = (self.state.account(label).get("usage") or {}).get("state") != "ok"
+                    usage = self.state.observe(label, {"label": label, "state": "ok", "windows": windows, "source": "proxy"},
+                                               _at, partial=True)
+                if usage is None:
+                    continue
+                at, aged = max(w["at"] for w in windows.values()), True
+                value = [(w["utilization"], w["reset"], w["status"]) for w in windows.values()]
+                was = self._hist_seen.get(label, (0, None))
+                if not healed and was[1] == value and at - was[0] < AGE_PUSH_SEC:
+                    continue                              # 값이 그대로면 히스토리는 예전 간격으로만 적는다
+                moved = moved or healed or was[1] != value
+                self._hist_seen[label] = (at, value)
+                self.db.record_usage(label, usage, at=at, src="proxy")
+                self._update_alerts(label, usage)
+            if moved or aged and time.monotonic() - self._pushed_at >= AGE_PUSH_SEC:
+                self._pushed_at = time.monotonic()
+                self.pulse.bump()
+                self.state.save()
+        finally:
+            self._proxy_lock.release()
+
+    # -- 사용량을 쓰지 않는 조회를 미리 해 두기
+    def _prefetch_tick(self) -> None:
+        """화면을 쓰고 있는 동안 GPT, Grok, agy 를 PREFETCH_SEC 마다 읽어 둔다. 누르기 전에 이미 새 값이 보이게.
+
+        보기만 하는 화면은 예전처럼 화면 쪽의 15분 규칙(provAutoRefresh)을 따른다. 계정 프로브는 여기서 하지 않는다.
+        """
+        if time.monotonic() - self._active_at > WATCH_SEC + 10:
             return
-        if self.db.links_changed:
-            self.db.links_changed = False
-            self.projects.reload()
-        self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
-        known = {e["label"] for e in self.snapshot()[2] if e["has_token"]}
-        changed = False
-        for label, (at, u5, u7, r5, r7, s5, s7) in self.db.proxy_latest(now_i() - LIVE_STALE_SEC).items():
-            if label not in known:
+        views = (self.providers.view() if self.providers is not None else []) \
+            + ([self.agy.view()] if self.agy is not None else [])
+        for v in views:
+            if not v["connected"] or v["refreshing"]:
                 continue
-            acc = self.state.account(label)
-            if isinstance(acc.get("usage_at"), int) and acc["usage_at"] >= at:
+            tried, fails = self._prefetch.setdefault(v["id"], [float("-inf"), 0])
+            gap = min(PREFETCH_SEC * 2 ** min(fails, 10), PREFETCH_MAX_GAP)
+            if time.monotonic() - tried < gap or time.time() - (v["usage_at"] or 0) < gap:
                 continue
-            prev = acc.get("usage")
-            usage = dict(prev) if isinstance(prev, dict) else {}
-            windows = dict(usage.get("windows") or {})
-            for key, u, r, st in (("5h", u5, r5, s5), ("7d", u7, r7, s7)):
-                if u is not None and r is not None:
-                    windows[key] = {"utilization": u, "reset": r,
-                                    "status": st or ("rejected" if u >= 1 else "allowed")}
-            if not any(k in windows for k in ("5h", "7d")):
-                continue
-            usage.update({"label": label, "state": "ok", "windows": windows, "source": "proxy"})
-            self.state.set_usage(label, usage, at=at)
-            self.db.record_usage(label, usage, at=at, src="proxy")
-            self._update_alerts(label, usage)
-            changed = True
-        if changed:
-            self.state.save()
+            if not self.state.take_prefetch():
+                return
+            self.state.save()                             # 묻기 전에 적는다 - 바로 꺼져도 쓴 횟수가 남는다
+            self._prefetch[v["id"]][0] = time.monotonic()
+            if v["id"] == pv.AGY_ID:
+                self.agy.refresh(quiet=True)              # 실패 수는 _agy_done 이 센다
+            else:
+                self.providers.start_refresh_usage(v["id"], quiet=True, on_done=self._provider_done(v["id"]))
+
+    def _provider_done(self, pid: str | None) -> Callable[[Any, int], None]:
+        def done(error: Any, ms: int) -> None:
+            self._count_fail(pid, error)
+            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms,
+                               note=getattr(error, "code", None))
+        return done
+
+    def _count_fail(self, pid: str | None, error: Any) -> None:
+        if pid is not None:
+            rec = self._prefetch.setdefault(pid, [float("-inf"), 0])
+            rec[1] = rec[1] + 1 if error else 0
 
     # -- 읽기 스냅샷(status/doctor/ls)
     def _read_snapshot(self) -> tuple[dict, dict, list]:
@@ -3469,21 +3672,30 @@ class App:
             status = {**status, "_missed": missed}       # 끝까지 못 돈 읽기 - 있던 값을 덮지 않고 곧 다시 읽는다(Watched)
         return status, doctor, entries
 
-    def snapshot(self) -> tuple[dict, dict, list]:
-        return self._snap.get()[0]
+    def snapshot(self, lazy: bool = False) -> tuple[dict, dict, list]:
+        """lazy: 지갑과 설정 파일이 그대로면 수명이 지났어도 지난 읽기를 쓰고 셸을 띄우지 않는다."""
+        return self._snap.get(ttl=float("inf") if lazy else None)[0]
+
+    @property
+    def refreshing_labels(self) -> list[str]:
+        return list(self._running)
 
     def invalidate(self) -> None:
         """쓰기 명령 뒤에 부른다. 이 앞에 시작한 읽기는 결과를 남기지 못한다."""
         for w in (self._snap, *self._shell.values()):
             w.invalidate()
+        self.pulse.bump()            # 목록을 버린 뒤에 올린다 - 옛 목록으로 만든 상태에는 이보다 작은 번호가 붙는다
 
     def labels(self) -> list[str]:
         return [e["label"] for e in self.snapshot()[2]]
 
     # -- 상태 조립(PLAN 4.3)
-    def build_state(self, snap: tuple | None = None) -> dict:
-        # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다
-        refreshing, running = self.refreshing, list(self.refreshing_labels)
+    def build_state(self, snap: tuple | None = None, seq: int | None = None) -> dict:
+        """snap 을 넘길 때는 그것을 읽기 전의 번호(seq)도 넘긴다."""
+        # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다.
+        # 번호도 먼저다 - 값을 읽는 사이 바뀐 것은 더 큰 번호로 다시 알려진다
+        seq = self.pulse.seq if seq is None else seq
+        refreshing, running = self.refreshing, self.refreshing_labels
         status, doctor, entries = snap or self.snapshot()
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
@@ -3518,7 +3730,9 @@ class App:
         live = self._live_or_blank(active)
         auto = self.state.auto_min()
         return {
+            "seq": seq,
             "server": {
+                "boot": self.boot,
                 "version": VERSION,
                 "started_at": self.started_at,
                 "bind": "%s:%d" % (self.bind, self.port),
@@ -3544,8 +3758,9 @@ class App:
         }
 
     # -- 공통 헬퍼
-    def _ok(self, extra: dict | None = None) -> tuple[int, dict]:
-        payload = {"ok": True, "state": self.build_state()}
+    def _ok(self, extra: dict | None = None, lazy: bool = False) -> tuple[int, dict]:
+        seq = self.pulse.seq
+        payload = {"ok": True, "state": self.build_state(self.snapshot(lazy), seq)}
         if extra:
             payload.update(extra)
         return 200, payload
@@ -3577,10 +3792,13 @@ class App:
 
     # -- 프로브
     def _probe_one(self, label: str) -> dict:
+        # 묻기 전에 적는다. 프록시 기록의 시각도 요청을 보낸 때이고, 묻는 사이 바뀐 지갑의 새 토큰에 이 결과를 씌우지 않는다
+        at, sig = now_i(), self.cct.wallet_sig()
         usage, result = self.cct.usage(label)
-        self.state.set_usage(label, usage)
+        merged = self.state.observe(label, usage, at)
+        self.state.mark_invalid(label, sig if usage.get("state") == "token_invalid" else None)
         self.db.record_usage(label, usage)
-        self._update_alerts(label, usage)
+        self._update_alerts(label, usage if usage.get("state") != "ok" else merged or usage)
         probe = usage.get("probe") or {}
         fallback = 1 if isinstance(probe, dict) and probe.get("fallback") else 0
         self.state.bump_usage(1, fallback)
@@ -3668,67 +3886,127 @@ class App:
                 except Exception:                     # 알림 실패는 기능에 영향 없다
                     log.warning("알림 발송 실패")
 
-    def _run_refresh(self, labels: list[str]) -> tuple[int, dict]:
-        """동기 실행 - 자동 갱신 스케줄러처럼 이미 뒤에서 도는 호출자용."""
-        if not self._refresh_lock.acquire(blocking=False):
-            return self._err(409, "busy", "이미 갱신이 진행 중입니다")
-        self._mark_refresh(labels)
-        return self._run_refresh_locked(labels)
+    def _run_refresh(self, labels: list[str]) -> list[str]:
+        """끝날 때까지 기다린다 - 자동 갱신 스케줄러처럼 이미 뒤에서 도는 호출자용."""
+        jobs = self._start_refresh(labels)
+        return [label for label, job in jobs.items() if job.result()]
 
-    def _mark_refresh(self, labels: list[str]) -> None:
-        self.refreshing_labels = list(labels)
-        self.refresh_started_at = now_i()
-        self.refreshing = True
+    def _refresh(self, labels: list[str], direct: bool = False) -> tuple[dict[str, Future], tuple]:
+        """물을 계정을 고르고 바로 시작한다. 한 잠금 안이라, 고른 뒤 다른 요청이 먼저 다 물은 계정을 또 묻지 않는다."""
+        with self._refresh_lock:
+            picked = self._triage(labels, direct)
+            return self._start_refresh(picked[0]), picked
 
-    def _unmark_refresh(self) -> None:
-        self.refreshing = False
-        self.refreshing_labels = []
-        self._refresh_lock.release()
+    def _start_refresh(self, labels: list[str]) -> dict[str, Future]:
+        """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 도는 라벨은 빼고, 시작한 라벨을 돌려준다.
 
-    def _start_refresh(self, labels: list[str]) -> bool:
-        """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 돌고 있으면 새로 시작하지 않는다.
-
-        갱신 버튼이 수집 완료를 기다리지 않는 것이 핵심이다. 화면은 state 의
-        refreshing 을 폴링하고, 완료 시각은 refreshed_at 으로 받는다.
+        라벨마다 따로 돌고 따로 끝난다. 끝난 라벨은 바로 화면에 나가고(pulse), 답이 없는 계정 하나가 다른 계정의
+        결과나 다음 갱신을 막지 않는다. 화면은 state 의 refreshing_labels 로 어느 카드가 도는 중인지 본다.
         """
-        if not self._refresh_lock.acquire(blocking=False):
-            return False
-        self._mark_refresh(labels)
+        with self._refresh_lock:
+            mine = {label: object() for label in labels if label not in self._running}
+            if mine and not self._running:
+                self.refresh_started_at = now_i()
+            self._running.update(mine)
+            self.refreshing = bool(self._running)
+        jobs: dict[str, Future] = {}
         try:
-            threading.Thread(target=self._run_refresh_locked, args=(labels,),
-                             name="manual-refresh", daemon=True).start()
+            for label, claim in mine.items():
+                jobs[label] = self._pool.submit(self._refresh_one, label, claim)
         except BaseException:
-            self._unmark_refresh()
+            for label, claim in mine.items():
+                if label not in jobs:                     # 스레드를 못 띄웠으면 줄에 남은 일도 표가 없어 돌지 않는다
+                    self._release_refresh(label, claim)
             raise
-        return True
+        if mine:
+            self.pulse.bump()
+        return jobs
 
-    def _run_refresh_locked(self, labels: list[str]) -> tuple[int, dict]:
+    def _release_refresh(self, label: str, claim: object) -> None:
+        with self._refresh_lock:
+            if self._running.get(label) is claim:
+                del self._running[label]
+            self.refreshing = bool(self._running)
+        self.pulse.bump()
+
+    def _refresh_one(self, label: str, claim: object) -> bool:
+        if self._running.get(label) is not claim:
+            return False
+        ok = False
         try:
-            futures = {label: self._pool.submit(self._probe_one, label) for label in labels}
-            done, any_ok = [], False
-            for label, fut in futures.items():
-                try:
-                    if fut.result().get("state") == "ok":
-                        self._probe_failed.discard(label)
-                        any_ok = True
-                    else:
-                        self._probe_failed.add(label)
-                    done.append(label)
-                except Exception as exc:
-                    self._probe_failed.add(label)
-                    log.warning("프로브 실패 %s: %s", label, type(exc).__name__)
-                    self.state.log_add("cct usage --json %s" % label, 125, 0)
-            if any_ok:                      # 전부 실패했으면 낡은 값이 새것처럼 보이지 않게 둔다
-                self.refreshed_at = now_i()
-            self.state.save()
-            return 200, {"refreshed": done}
+            ok = self._probe_one(label).get("state") == "ok"
+        except Exception as exc:
+            log.warning("프로브 실패 %s: %s", label, type(exc).__name__)
+            self.state.log_add("cct usage --json %s" % label, 125, 0)
         finally:
-            self._unmark_refresh()
+            (self._probe_failed.discard if ok else self._probe_failed.add)(label)
+            if ok:                          # 실패한 조회로는 올리지 않는다 - 낡은 값이 새것처럼 보이지 않게
+                self.refreshed_at = now_i()
+            self._release_refresh(label, claim)
+        self.state.save()                   # 화면에 먼저 알리고 디스크에 적는다
+        return ok
+
+    def _triage(self, labels: list[str], direct: bool = False) -> tuple[list[str], list[str], list[str], list[str]]:
+        """(물을 것, 방금 물은 것, 프록시가 방금 잰 것, 토큰이 무효인 채인 것)으로 나눈다. direct: 카드 하나를 직접 눌렀다."""
+        ask, cool, live, held = [], [], [], []
+        now, sig = time.time(), self.cct.wallet_sig()
+        for label in labels:
+            rec = self.state.account(label)
+            bad = rec.get("invalid") or {}
+            if now - self._last_probe.get(label, 0.0) < COOLDOWN_SEC:
+                cool.append(label)
+            elif self._just_measured(rec, now, direct):
+                live.append(label)
+            elif (not direct and sig is not None and bad.get("sig") == sig
+                  and (rec.get("usage") or {}).get("state") == "token_invalid"
+                  and now - bad.get("at", 0) < INVALID_RETRY_SEC):
+                held.append(label)
+            else:
+                ask.append(label)
+        # 잇달아 눌러도 한 번으로 세고, 이미 묻는 중인 계정은 아낀 것이 아니다
+        spared = [x for x in live + held if x not in self._running and now - self._spared.get(x, 0.0) >= COOLDOWN_SEC]
+        self._spared.update(dict.fromkeys(spared, now))
+        self.state.bump_spared(len(spared))
+        return ask, cool, live, held
+
+    @staticmethod
+    def _just_measured(rec: dict, now: float, direct: bool) -> bool:
+        """프록시를 지나간 요청의 헤더가 5h 와 7d 를 방금 쟀고, 헤더에 없는 7f 도 충분히 새로운지. 아니면 묻는다."""
+        usage = rec.get("usage") or {}
+        if usage.get("source") != "proxy" or usage.get("state") != "ok":
+            return False
+        windows = usage.get("windows") or {}
+        seen = [w for w in (windows.get("5h"), windows.get("7d")) if isinstance(w, dict)]
+        if not seen or any(now - w.get("at", 0) > HEADER_FRESH_SEC for w in seen):
+            return False
+        premium = windows.get("7d_oi")
+        if isinstance(premium, dict):
+            return now - premium.get("at", 0) <= (HEADER_FRESH_SEC if direct else SIDE_FRESH_SEC)
+        return now - rec.get("full_at", 0) <= SIDE_FRESH_SEC      # 7f 가 없던 계정도 생겼는지 가끔 묻는다
 
     # -- API
     def api_state(self) -> Any:
+        seq = self.pulse.seq
         snap, at, stale = self._snap.get()
-        return pb.Body(self.build_state(snap), at, stale)
+        return pb.Body(self.build_state(snap, seq), at, stale)
+
+    def api_watch(self, query: dict) -> Any:
+        """상태가 화면이 본 것(boot, since)과 달라질 때까지 기다렸다가 준다. 시간이 다 되면 번호만 준다."""
+        def arg(key: str) -> str:
+            return (query.get(key) or [""])[0]
+
+        if arg("active") == "1":
+            self._active_at = time.monotonic()
+        since = int(arg("since")) if re.fullmatch(r"[0-9]{1,15}", arg("since")) else -1
+        if arg("boot") == self.boot:
+            changed = self.pulse.wait(since, WATCH_SEC)
+            if changed is None:
+                return self._err(503, "too_many", "기다리는 화면이 너무 많습니다")
+            if not changed:
+                return 200, {"same": True, "seq": since}
+        seq = self.pulse.seq
+        snap, at, stale = self._snap.get(ttl=float("inf"))
+        return pb.Body(self.build_state(snap, seq), at, stale)
 
     def api_live(self) -> tuple[int, dict]:
         status = self.snapshot()[0]
@@ -3736,7 +4014,8 @@ class App:
         return 200, self._live_or_blank(None if active in (None, "", "none", "invalid") else active)
 
     def api_refresh(self, body: dict) -> tuple[int, dict]:
-        entries = self.snapshot()[2]
+        """이미 아는 새 값(프록시 헤더)은 바로 돌려주고, 물어야 하는 계정만 뒤에서 묻는다."""
+        entries = self.snapshot(lazy=True)[2]
         known = {e["label"]: e for e in entries}
         if body.get("all"):
             targets = [l for l, e in known.items() if e["has_token"]]
@@ -3751,18 +4030,14 @@ class App:
             targets = [label]
         if not targets:
             return self._err(409, "no_token", "프로브할 계정이 없습니다")
-        now = time.time()
-        fresh = [l for l in targets if (now - self._last_probe.get(l, 0.0)) < COOLDOWN_SEC]
-        targets = [l for l in targets if l not in fresh]
-        if self.refreshing:
-            # 이미 수집 중이면 중복으로 시작하지 않고 그 상태를 바로 돌려준다.
-            return self._ok({"started": False, "refreshing": True, "skipped": fresh})
-        if not targets:
+        self._proxy_tick(entries, wait=0.3)           # 방금 끝난 요청의 헤더까지 읽고 판단한다
+        jobs, (ask, cool, live, held) = self._refresh(targets, direct=not body.get("all"))
+        if not (ask or live or held):
             return self._err(429, "too_soon",
-                             "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(fresh)))
-        started = self._start_refresh(targets)
-        return self._ok({"started": started, "refreshing": True,
-                         "targets": targets, "skipped": fresh})
+                             "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(cool)))
+        # done: 물을 것이 없어 이 응답의 값이 곧 결과다. started 가 거짓이고 done 도 아니면 이미 도는 갱신과 겹친 것이다
+        return self._ok({"started": bool(jobs), "done": not ask, "refreshing": self.refreshing,
+                         "targets": ask, "skipped": cool, "live": live, "held": held}, lazy=True)
 
     def api_check(self, body: dict) -> tuple[int, dict]:
         label, err = self._require_label(body)
@@ -4756,6 +5031,7 @@ class App:
 
     def _agy_done(self, error, ms: int) -> None:
         code = error.code if error else None
+        self._count_fail(pv.AGY_ID, error)
         # 미설치·로그인 안 됨은 자동 조회마다 되풀이된다. 처음 한 번만 남겨 다른 기록이 밀리지 않게 한다.
         if code in ("agy_missing", "agy_login") and code == self._agy_logged:
             return
@@ -4778,13 +5054,9 @@ class App:
         if pid is not None and (not isinstance(pid, str) or pid not in pv.PROVIDER_IDS):
             return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
 
-        def done(error, ms: int) -> None:
-            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms,
-                               note=getattr(error, "code", None))
-
         try:
             started = self.providers.start_refresh_usage(
-                pid, force=bool(body.get("force", True)), on_done=done)
+                pid, force=bool(body.get("force", True)), on_done=self._provider_done(pid))
         except pv.ProviderError as exc:
             return self._provider_err(exc)
         return self._ok({"started": started,
@@ -4906,7 +5178,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         """열린 화면은 몇 초마다 읽기를 되풀이한다. 성공한 읽기는 debug 로 두고, 쓰기·실패·느린 응답만 남긴다."""
         ms = int((time.monotonic() - getattr(self, "_t0", time.monotonic())) * 1000)
-        routine = self.command in ("GET", "HEAD") and isinstance(code, int) and code < 400 and ms < SLOW_REQUEST_MS
+        routine = self.command in ("GET", "HEAD") and isinstance(code, int) and code < 400 \
+            and (ms < SLOW_REQUEST_MS or self.path.startswith("/api/watch"))      # 기다리는 것이 일인 읽기
         log.log(logging.DEBUG if routine else logging.INFO, "%s %s", self.address_string(),
                 mask('"%s" %s %dms' % (self.requestline, int(code) if isinstance(code, int) else code, ms)))
 
@@ -5049,7 +5322,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         app, query = self.app, parse_qs(url.query)
-        reads = {"/api/state": app.api_state, "/api/live": app.api_live, "/api/split": app.api_split,
+        reads = {"/api/state": app.api_state, "/api/watch": lambda: app.api_watch(query), "/api/live": app.api_live, "/api/split": app.api_split,
                  "/api/fallback": app.api_fallback, "/api/proxy": app.api_proxy, "/api/services": app.api_services,
                  "/api/history": lambda: app.api_history(query), "/api/account": lambda: app.api_account(query),
                  "/api/tokens": lambda: app.api_tokens(query), "/api/calls": lambda: app.api_calls(query)}

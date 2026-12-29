@@ -7,6 +7,7 @@
 (function(){
 var M = 60e3, H = 3600e3, D = 86400e3;
 var RESERVED = ['help','ls','list','add','run','rm','rename','status','doctor','check','fp','who','usage','off','active','refresh','use','fallback','proxy'];
+var COOLDOWN = 60;                // 서버의 COOLDOWN_SEC - 이 안에 다시 누르면 묻지 않는다
 var WARN_AT = 65, CRIT_AT = 90;   // 사용률 임계 기본값 - 서버 settings 가 단일 출처(색·배지·macOS 알림 공용)
 var S = null;          // 뷰모델
 var RAW = null;        // 마지막 /api/state 원본
@@ -29,12 +30,20 @@ function ago(ts){ if(!ts) return '-'; var s=Math.round((Date.now()-ts)/1000); if
 // 지난 시간은 글자만 따로 고친다(tickAgo) - 시간이 흘렀다고 카드 전체를 다시 그리지 않게.
 function agoTag(ts){ return ts ? '<b data-ago="'+ts+'">'+ago(ts)+'</b>' : '<b>-</b>'; }
 function tickAgo(){ each(document, '[data-ago]', function(n){ var t = ago(+n.getAttribute('data-ago')); if(n.textContent !== t) n.textContent = t; }); }
-// 지난 시간만 다른 HTML 은 같은 것으로 본다
-function sameHtml(h){ return h.replace(/(data-ago="\d+">)[^<]*/g, '$1'); }
+// 잰 시각과 지난 시간만 다른 HTML 은 같은 것으로 본다. 프록시 값은 몇 초마다 시각만 새로워지는데,
+// 그때마다 카드를 갈아 끼우면 누르던 단추가 사라진다. 시각은 syncAgo 가 그 자리에서 고친다.
+function sameHtml(h){ return h.replace(/data-ago="\d+">[^<]*/g, 'data-ago>'); }
+function syncAgo(root, html){
+  var ts = html.match(/data-ago="\d+"/g);
+  if(ts) each(root, '[data-ago]', function(n, i){
+    var t = ts[i] && ts[i].slice(10, -1);
+    if(t && n.getAttribute('data-ago') !== t){ n.setAttribute('data-ago', t); n.textContent = ago(+t); }
+  });
+}
 // 내용이 그대로면 DOM 을 건드리지 않는다. 바꿨으면 true
 function setHtml(host, html){
   var k = sameHtml(html);
-  if(host._html === k) return false;
+  if(host._html === k){ syncAgo(host, html); return false; }
   host._html = k; host.innerHTML = html;
   return true;
 }
@@ -43,7 +52,7 @@ function patchList(host, parts){
   var keys = parts.map(function(p){ return p[0]; }).join('\n'), now = parts.map(function(p){ return sameHtml(p[1]); });
   var was = host._list;
   if(was && was.keys === keys && host.children.length === parts.length){
-    parts.forEach(function(p, i){ if(was.html[i] !== now[i]) host.children[i].outerHTML = p[1]; });
+    parts.forEach(function(p, i){ if(was.html[i] !== now[i]) host.children[i].outerHTML = p[1]; else syncAgo(host.children[i], p[1]); });
   } else host.innerHTML = parts.map(function(p){ return p[1]; }).join('');
   host._list = {keys: keys, html: now};
 }
@@ -204,7 +213,7 @@ function renderSources(){
 }
 
 // ── /api/state → 뷰모델 ───────────────────────────────────────────
-function win(w){ return w ? {u:w.utilization, r:ms(w.reset), s:w.status} : null; }
+function win(w){ return w ? {u:w.utilization, r:ms(w.reset), s:w.status, at:ms(w.at)} : null; }
 // cct status 는 활성 라벨이 없을 때 none/invalid 를 그대로 출력한다. 서버와 같은 규칙으로 정규화한다.
 function label0(v){ return (v===null||v===undefined||v===''||v==='none'||v==='invalid'||v==='-') ? '' : v; }
 function toView(st){
@@ -232,7 +241,8 @@ function toView(st){
         hidden: hid && !a.active,   // 활성 계정은 숨겨 두었어도 카드를 보인다
         ok: !!(u && u.state === 'ok'),
         state: u ? u.state : null,
-        probeAt: ms(a.usage_at), org: u ? u.org : null,
+        probeAt: ms(a.usage_at), org: u ? u.org : null, src: u ? u.source : null,
+        asking: (st.refreshing_labels || []).indexOf(a.label) >= 0,
         denied: (u && u.probe) ? u.probe.denied : null,
         w5: win(w['5h']), w7: win(w['7d']), wf: win(w['7d_oi']),
         check: a.check ? {res:a.check.result, at:ms(a.check.at)} : null
@@ -247,6 +257,17 @@ function toView(st){
   document.documentElement.style.setProperty('--warn-at', WARN_AT+'%');
   document.documentElement.style.setProperty('--crit-at', CRIT_AT+'%');
   return v;
+}
+
+// 받은 상태를 화면의 것으로 삼는다. 같은 서버가 더 늦게 만든 상태를 이미 보이고 있으면 버리고 false -
+// 폴링, 밀어 준 답, 단추의 응답이 서로 앞질러 와도 옛 값이 새 값을 덮지 않는다.
+function accept(st){
+  if(RAW && RAW.server && st.server){
+    var a = RAW.server.boot, b = st.server.boot;       // 서버를 띄운 때(자릿수가 같은 16진수). 앞서 떴던 서버의 늦은 답도 옛 답이다
+    if(a === b ? RAW.seq > st.seq : a > b) return false;
+  }
+  RAW = st; S = toView(st);
+  return true;
 }
 
 // 저장한 카드 순서에 있는 라벨을 그 순서로 앞에 두고, 나머지는 서버가 준 순서 그대로 뒤에 붙인다.
@@ -397,6 +418,15 @@ function cardMenu(a){
 // 프로브 결과에 창이 하나라도 있는가. 5h 만 보면 안 된다 - 주간 차단 뒤 5h 창이 끝나면
 // API 가 5h 를 빼고 7d 만 준다(2026-11-01 실측). 그때 7d 100%·차단이 "미확인"에 묻혔다.
 function hasWin(a){ return !!(a.w5 || a.w7 || a.wf); }
+// 카드의 "확인" 시각보다 먼저 잰 창은 따로 적는다. 프록시 헤더에는 7f 가 없어서 5h 와 7d 만 새로울 수 있다.
+function oldWins(a){
+  return [['5h',a.w5], ['7d',a.w7], ['7f',a.wf]].map(function(p){
+    var w = p[1];
+    if(!w || a.denied && p[0]==='7f' || w.at && w.at >= a.probeAt) return '';
+    if(!w.at && !(p[0]==='7f' && a.src)) return '';           // 창마다 시각을 적기 전의 기록 - 카드의 시각과 같다
+    return '<span class="mi">'+p[0]+' 값 '+(w.at ? agoTag(w.at) : '<b>시각 모름</b>')+'</span>';
+  }).join('');
+}
 // noActive: 활성 계정이 없는 상태 - 그때는 기본 계정으로 실행된다
 function accountCard(a, dups, noActive){
   var fail = failWord(a);
@@ -404,6 +434,7 @@ function accountCard(a, dups, noActive){
   var sw = SWT && SWT.label === a.label ? SWT : null, moving = sw && sw.phase !== 'fail';
   var cls = 'acct t c2' + (a.isActive?' is-active':'') + (moving?' is-pending':'');
   var badges = moving ? '<span class="badge acc" role="status"><span class="spin"></span>'+(sw.phase==='wait' ? '앞 작업 뒤 전환' : sw.slow ? '아직 응답 없음 · 계속 확인 중' : '전환 중')+'</span>' : '';
+  if(a.asking) badges += '<span class="badge"><span class="spin" aria-hidden="true"></span>조회 중</span>';
   if(a.isActive) badges += '<span class="badge on">활성</span>';
   if(a.isDefault) badges += '<span class="badge">'+(noActive ? '활성 없음 · 기본으로 실행' : '기본')+'</span>';
   if(a.plan && a.plan.name) badges += '<span class="badge plan" title="'+esc(a.plan.auto
@@ -433,7 +464,7 @@ function accountCard(a, dups, noActive){
     note = '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 재지 못했습니다. 잠시 뒤 다시 갱신하고, 계속되면 토큰을 점검하세요.</div>';
   } else if(a.state==='token_invalid'){
     body = naMetric('5h','토큰 무효') + naMetric('7d','토큰 무효') + naMetric('7f','토큰 무효');
-    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>';
+    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요. 그 전까지 전체 갱신은 이 계정을 건너뜁니다. 이 카드의 갱신을 누르면 다시 묻습니다.</div>';
   } else if(a.state==='parse_error'){
     body = naMetric('5h','해석 실패') + naMetric('7d','해석 실패') + naMetric('7f','해석 실패');
     note = '<div class="ac-note bad">usage 출력 해석 실패 - 서버 로그를 확인하세요.</div>';
@@ -452,7 +483,7 @@ function accountCard(a, dups, noActive){
     + (sw.unsure ? '전환됐는지 확인하지 못했습니다' : a.isActive ? '활성 계정은 바뀌었지만 전환 중 문제가 있었습니다' : '전환 실패, 활성 계정은 그대로입니다')
     + ': '+esc(sw.msg)+'</div>';
   var probeTxt = a.probeAt ? agoTag(a.probeAt) : (a.token ? '<b>미확인</b>' : '<b>-</b>');
-  var meta = '<div class="ac-meta"><span class="mi">확인 '+probeTxt+'</span></div>';
+  var meta = '<div class="ac-meta"><span class="mi">확인 '+probeTxt+'</span>'+(hasWin(a) ? oldWins(a) : '')+'</div>';
   var dis = a.token ? '' : ' disabled';
   // sticky 활성 카드라도 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 전환 버튼을 낸다
   var force = a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label);
@@ -656,7 +687,7 @@ function agyRefresh(btn){
   // 몇 초가 걸리므로 act() 의 전역 busy 를 잡지 않는다 - 다른 버튼은 그대로 쓸 수 있다.
   btn.disabled = true; agyManual = agyStamp();
   return api('/api/providers/refresh', {provider: 'agy', force: true})
-    .then(function(){ return load(true); }).then(startAgyPoll)
+    .then(function(res){ if(res.state && accept(res.state)) render(menuOpen()); startAgyPoll(); })
     .catch(function(e){ agyManual = null; btn.disabled = false; toast('사용량 갱신 실패: '+e.message, true); });
 }
 function agyPollEnd(){
@@ -674,19 +705,19 @@ function startAgyPoll(){
   agyPoll = setInterval(function(){
     var p = agyView();
     if(!(p && p.refreshing) || ++ticks>20) return agyPollEnd();
-    if(!busy) load(true).catch(function(){});
+    if(!busy && !(pushed() && ticks%5)) load(true).catch(function(){});
   }, 2e3);
 }
 // 뒤에서 도는 갱신마다 추적을 하나씩 둔다 - 겹쳐 시작해도 앞선 갱신의 결과를 잃지 않는다.
 // check(상태 원본)는 아직 도는 중이면 null, 끝났으면 {msg, bad}(msg 가 없으면 조용히 끝낸다)를 돌려준다.
 var watches = [], watchTimer = null, watchLoading = false;
-function watchRefresh(label, check, btn){
-  watches.push({label: label, check: check, btn: btn, ticks: 0});
+function watchRefresh(label, check, btn, seq){
+  watches.push({label: label, check: check, btn: btn, ticks: 0, seq: seq});
   if(!watchTimer) watchTimer = setInterval(watchTick, 2e3);
 }
 function watchTick(){
   watches.forEach(function(w){ w.ticks++; });
-  if(busy || watchLoading) return watchSettle(null);
+  if(busy || watchLoading || pushed() && watches.every(function(w){ return w.ticks%5; })) return watchSettle(null);   // 바뀌면 서버가 바로 알려 준다
   watchLoading = true;
   var asked = watches.slice();   // 요청을 보낸 뒤에 시작한 갱신은 이 응답으로 판정하지 않는다(시작 전 상태일 수 있다)
   load(true).then(function(st){ watchLoading = false; watchSettle(st, asked); },
@@ -695,7 +726,7 @@ function watchTick(){
 function watchSettle(st, asked){
   var msgs = [], bad = false, ended = false;
   watches = watches.filter(function(w){
-    var r = st && asked.indexOf(w)>=0 && w.check(st);
+    var r = st && (asked ? asked.indexOf(w)>=0 : st.seq >= w.seq) && w.check(st);
     if(!r && w.ticks < 60) return true;          // 최대 2분
     if(!r) r = w.label ? {msg: w.label+' 결과를 확인하지 못했습니다', bad: true} : {};
     if(w.btn) w.btn.disabled = false;
@@ -715,15 +746,22 @@ function refreshAct(btn, label, fn, makeCheck){
   return fn().then(function(res){
     var started = res.started !== false;
     if(!started) btn.disabled = false;
-    RAW = res.state; S = toView(res.state); render();
+    accept(res.state); render();
+    if(res.done){ btn.disabled = false; return toast(label+': 새로 물을 계정 없음 · '+known(res)); }
     if(!started) toast('이미 다른 갱신이 진행 중입니다 - '+label+'은 시작하지 않았습니다', true);
     var check = makeCheck(res);
     // 시작하지 않은 요청은 화면만 따라가고 결과는 알리지 않는다.
-    watchRefresh(started ? label : null, started ? check : function(st){ return check(st) && {}; }, started ? btn : null);
+    watchRefresh(started ? label : null, started ? check : function(st){ return check(st) && {}; }, started ? btn : null, res.state.seq);
+    watchSettle(RAW);                              // 이 응답보다 먼저 온 상태가 이미 끝을 알렸을 수 있다
   }).catch(function(e){
     btn.disabled = false;
     toast(label+' 실패: '+e.message, true);
   });
+}
+// 묻지 않은 계정과 그 까닭. 새 값이 이미 있거나(프록시 헤더, 방금 한 조회) 토큰이 거부된 채 그대로다.
+function known(res){
+  return [['live', '방금 지나간 요청의 값 '], ['skipped', COOLDOWN+'초 안에 조회함 '], ['held', '토큰 무효 ']]
+    .filter(function(p){ return (res[p[0]] || []).length; }).map(function(p){ return p[1]+res[p[0]].length+'개'; }).join(', ');
 }
 function accountsRefresh(btn, label, body){
   return refreshAct(btn, label, function(){ return api('/api/refresh', body); }, function(res){
@@ -732,7 +770,7 @@ function accountsRefresh(btn, label, body){
       var run = st.refreshing_labels || [];
       if(res.started===false ? st.refreshing : targets.some(function(l){ return run.indexOf(l)>=0; })) return null;
       var failed = (st.refresh_failed || []).filter(function(l){ return targets.indexOf(l)>=0; });
-      if(!failed.length) return {msg: label+' 완료'};
+      if(!failed.length) return {msg: label+' 완료'+(known(res) ? ' · 묻지 않음: '+known(res) : '')};
       return {msg: label+(failed.length<targets.length ? ' 일부 실패: ' : ' 실패: ')+(body.label ? '사용량 응답을 받지 못했습니다' : failed.join(', ')), bad: true};
     };
   });
@@ -822,7 +860,7 @@ function pushThresholds(){
   if(w===st.alert_warn && c===st.alert_crit) return;
   if(!(w>=1 && w<c && c<=99)){ toast('임계는 1 <= 주의 < 위험 <= 99 여야 합니다', true); syncSettings(); return; }
   api('/api/settings', {alert_warn:w, alert_crit:c}).then(function(r){
-    if(r.state){ RAW = r.state; S = toView(r.state); render(menuOpen()); }
+    if(r.state){ accept(r.state); render(menuOpen()); }
     toast('임계 갱신: 주의 '+w+'% · 위험 '+c+'%');
   }).catch(function(e){ toast('임계 변경 실패: '+e.message, true); syncSettings(); });
 }
@@ -1211,7 +1249,7 @@ function cardSaveMove(label, refLabel, item, refEl, liftedFrom){
   var saved = api('/api/card-order', {labels: order});
   return Promise.all([saved, shown]).then(function(rs){
     var r = rs[0];
-    if(r.state){ RAW = r.state; S = toView(r.state); render(); }
+    if(r.state){ accept(r.state); render(); }
   }).catch(function(e){
     toast('카드 순서 저장 실패: '+e.message, true);
     renderCards();   // 서버 순서로 되돌린다
@@ -1273,7 +1311,7 @@ function coSend(btn, body, msg){
   if(!writeOn()) return;
   fbInflight(btn, api('/api/card-order', body))
     .then(function(r){
-      if(r.state){ RAW = r.state; S = toView(r.state); render(); }
+      if(r.state){ accept(r.state); render(); }
       el('co-list').innerHTML = cardOrderList(S.accounts);
       toast(msg);
     })
@@ -1326,10 +1364,54 @@ function load(quiet){
   return api('/api/state').then(function(st){
     showErr('');
     if(RAW === st && S && !quietStale()){ tickAgo(); return st; }   // 그대로다(304)
-    RAW = st; S = toView(st); render(quiet && menuOpen());
-    renderSources(); renderServices0(); renderProxy0();
-    return st;
+    show(st, quiet);
+    return RAW;
   }).catch(function(e){ showErr(e.message); throw e; });
+}
+function show(st, quiet){
+  if(!accept(st) && !quietStale()) return;
+  render(quiet && menuOpen());
+  renderSources(); renderServices0(); renderProxy0();
+}
+// 바뀐 상태를 서버가 바로 밀어 준다. 본 번호(seq)를 들고 기다리다가 답이 오면 그리고 다시 기다린다.
+// 보이는 탭만 기다린다. 30초 폴링은 그대로 두어 이 길이 끊겨도 값은 온다.
+var WATCH = null, WATCH_FAILS = 0, WATCH_LATER = null;
+var IDLE_MS = 2*M, INPUT_AT = Date.now();        // 화면을 쓰는 동안에만 서버가 GPT, Grok, agy 를 미리 읽는다
+function inUse(){ return Date.now() - INPUT_AT < IDLE_MS; }
+function pushed(){ return !!WATCH && !WATCH_FAILS; }
+function unwatch(){
+  var w = WATCH; WATCH = null;
+  clearTimeout(WATCH_LATER); WATCH_LATER = null;
+  if(w){ clearTimeout(w.timer); if(w.ctl) w.ctl.abort(); }
+}
+function watch(){
+  if(WATCH || WATCH_LATER || document.hidden === true || !(RAW && RAW.server && RAW.server.boot)) return;
+  var me = WATCH = {epoch: EPOCH, use: inUse(), ctl: typeof AbortController === 'undefined' ? null : new AbortController()};
+  var boot = RAW.server.boot, seq = RAW.seq, opt = {method: 'GET', headers: headers(), priority: 'low'};
+  if(me.ctl){ opt.signal = me.ctl.signal; me.timer = setTimeout(function(){ me.ctl.abort(); }, 40e3); }
+  function end(fails){
+    if(WATCH !== me) return false;                 // 숨은 탭이 끊었거나 새로 걸었다
+    WATCH = null; WATCH_FAILS = fails; clearTimeout(me.timer);
+    if(fails) WATCH_LATER = setTimeout(function(){ WATCH_LATER = null; watch(); }, Math.min(60e3, 1e3*Math.pow(2, fails)));
+    return true;
+  }
+  fetch('/api/watch?boot='+boot+'&since='+seq+'&active='+(me.use ? 1 : 0), opt).then(parse).then(function(st){
+    var fresh = !st.same && !(st.server.boot === boot && st.seq === seq);
+    if(!end(st.same || fresh ? 0 : WATCH_FAILS+1)) return;      // 바뀐 것 없이 바로 온 답이면 물러선다 - 쉬지 않고 묻지 않게
+    // 단추를 누르기 전에 만든 답은 누른 뒤 화면을 덮지 않는다
+    if(fresh && me.epoch === EPOCH){
+      showErr(''); show(st, true);
+      watchSettle(st);
+      var p = agyView();
+      if(agyPoll && !(p && p.refreshing)) agyPollEnd();
+    }
+    if(!WATCH_FAILS) watch();
+  }).catch(function(){ end(WATCH_FAILS+1); });
+}
+// 쉬다가 돌아오면 바로 알린다
+function touched(){
+  INPUT_AT = Date.now();
+  if(WATCH && !WATCH.use){ unwatch(); watch(); }
 }
 // 같은 응답이어도 다시 그려야 하는 때: 메뉴를 열었거나 카드를 끌고 있어 지난번에 건너뛰었다
 var SKIPPED = false;
@@ -1344,7 +1426,7 @@ function act(btn, label, fn){
   var old = btn ? btn.innerHTML : null;
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
   return fn().then(function(res){
-    if(res && res.state){ RAW=res.state; S=toView(res.state); render(); } else { return load(); }
+    if(res && res.state){ accept(res.state); render(); } else { return load(); }
   }).then(function(){ toast(label+' 완료'); })
     .catch(function(e){ toast(label+' 실패: '+e.message, true); if(btn){ btn.disabled=false; btn.innerHTML=old; } })
     .then(function(){ busy=false; if(btn && document.body.contains(btn)){ btn.disabled=false; btn.innerHTML=old; } runQueued(); });
@@ -1504,7 +1586,7 @@ el('in-crit').addEventListener('blur', pushThresholds);
 el('sel-notify').addEventListener('change', function(){
   var v = this.value, names = {off:'끔', crit:'위험만', warn:'주의부터'};
   api('/api/settings', {notify:v}).then(function(r){
-    if(r.state){ RAW = r.state; S = toView(r.state); }
+    if(r.state) accept(r.state);
     toast('macOS 알림: '+(names[v]||v));
   }).catch(function(e){ toast('알림 설정 실패: '+e.message, true); syncSettings(); });
 });
@@ -1764,7 +1846,7 @@ function useRun(l, path){
     done = r;
     if(r.proxy) PX = r.proxy;
     LAST_SWITCH = {label: l, notes: r.notes || []};
-    SWT = null; RAW = r.state; S = toView(r.state);
+    SWT = null; accept(r.state);
     renderProxy(); render();
     if(S.degraded.length) load().catch(function(){});   // 전환은 됐지만 일부를 못 읽었다 - 30초를 기다리지 않는다
     impact(l);
@@ -1775,7 +1857,7 @@ function useRun(l, path){
     var bad = SWT = {label: l, phase: 'fail', msg: e.message, unsure: true};
     toast(l+' 로 전환 실패: '+e.message, true);
     // 일부만 바뀌었거나 답만 끊겼을 수 있어 실제 상태를 다시 읽는다. 읽기 전에는 그대로라고 말하지 않는다
-    return api('/api/state').then(function(st){ bad.unsure = false; RAW = st; S = toView(st); render(); }, function(){}).then(function(){ return load(); })
+    return api('/api/state').then(function(st){ bad.unsure = false; accept(st); render(); }, function(){}).then(function(){ return load(); })
       .catch(function(){}).then(function(){ if(S) renderCards(); });
   }).then(function(){ clearTimeout(slow); busy = false; return runQueued(); });
 }
@@ -2427,8 +2509,9 @@ FOLLOW = {'/api/state': function(){ load(true).catch(function(){}); }, '/api/pro
 var first = load();
 detRoute();
 loadHist(); loadTok(); loadCalls();
+['pointerdown', 'pointermove', 'keydown', 'wheel'].forEach(function(ev){ document.addEventListener(ev, touched, {passive: true}); });
 first.then(function(){
-  provAutoRefresh();
+  provAutoRefresh(); watch();
   // 첫 화면이 끝난 뒤 남는 시간에 보이는 계정의 상세를 하나씩 받아 둔다
   if(window.requestIdleCallback && !detOpen()) requestIdleCallback(function(){
     S.accounts.filter(function(a){ return a.token && !a.hidden; }).forEach(function(a){ prefetch(a.label); });
@@ -2437,11 +2520,14 @@ first.then(function(){
 // 보이지 않는 탭은 묻지 않는다. 돌아오면 바로 한 번 읽는다.
 function every(fn, gap){ setInterval(function(){ if(document.hidden !== true) fn(); }, gap); }
 document.addEventListener('visibilitychange', function(){
-  if(document.hidden === true || busy) return;
+  if(document.hidden === true) return unwatch();
+  INPUT_AT = Date.now(); WATCH_FAILS = 0; watch();
+  if(busy) return;
   tickAgo(); load(true).catch(function(){}); loadHist(); loadTok(); loadCalls();
   if(detOpen()){ loadDetail(); renderDetail(); }     // 답이 오기 전까지는 지난 값에 그 시각을 붙인다
 });
-every(function(){ if(!busy) load(true).catch(function(){}); if(detOpen()) loadDetail(); }, 30e3);
+every(function(){ if(!busy) load(true).then(watch, function(){}); if(detOpen()) loadDetail(); }, 30e3);
+every(tickAgo, 5e3);
 every(provAutoRefresh, 600e3);                                 // 프로바이더 10분 주기 - 소비 0
 every(function(){ if(S){ renderTop(); renderTokMeta(); if(!menuOpen()){ renderCards(); renderProviders(); } tickAgo(); motion(); } }, 60e3);
 every(function(){ if(PX && PX.installed) loadProxy(); }, 10e3);    // 전역 계정·기기 상태 10초 - 로컬 읽기만
