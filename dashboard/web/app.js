@@ -483,6 +483,10 @@ function renderCards(){
   var host = el('cards');
   if(!S.accounts.length){
     host._list = null;
+    if(S.degraded.indexOf('계정 목록') >= 0){
+      host.innerHTML = '<div class="empty t c6"><b>계정 목록을 읽지 못했습니다</b><span><code>cct ls</code> 가 끝나지 않았습니다. 곧 다시 읽습니다.</span></div>';
+      return;
+    }
     host.innerHTML = '<div class="empty t c6"><b>등록된 계정이 없습니다</b>'
       + '<span>터미널에서 <code>cct add &lt;라벨&gt;</code> 로 setup-token 을 등록하면 여기에 카드가 생깁니다.</span></div>' + addCard();
     return;
@@ -1645,6 +1649,7 @@ function useRun(l, path){
     LAST_SWITCH = {label: l, notes: r.notes || []};
     SWT = null; RAW = r.state; S = toView(r.state);
     renderProxy(); render();
+    if(S.degraded.length) load().catch(function(){});   // 전환은 됐지만 일부를 못 읽었다 - 30초를 기다리지 않는다
     impact(l);
     // 안내가 있으면 오래 띄운다. 끝났다는 말은 서버 응답 뒤인 여기서만 한다
     var extra = done.notes || [];

@@ -106,6 +106,7 @@ class Watched:
     - 지문이 바뀌었거나 invalidate() 뒤면 옛 값을 주지 않고 새로 읽을 때까지 기다린다(한 번만 읽고 함께 받는다).
     - 지문은 같고 ttl 만 지났으면 옛 값을 바로 주고 뒤에서 한 번 다시 읽는다.
     - 뒤에서 다시 읽은 것이 실패(good 이 거짓이거나 예외)면 옛 값을 그 시각 그대로 두고 다음 get() 이 다시 시도한다.
+    - 옛 값이 없을 때 실패한 읽기는 그 값이라도 주되 옛 값이라고 알리고, ttl 을 기다리지 않고 다시 읽는다.
     - 읽는 도중 invalidate() 가 오면 그 결과는 버린다. 전환 전에 시작한 읽기가 전환 뒤 화면을 덮지 않는다.
     """
 
@@ -113,7 +114,7 @@ class Watched:
                  good: Callable[[Any], bool] = lambda value: True):
         self._read, self._signature, self.ttl, self._good = read, signature, ttl, good
         self._cond = threading.Condition()
-        self._made: tuple | None = None        # (값, 지문, 세대, 읽기 시작(단조), 읽기 시작(시계))
+        self._made: tuple | None = None        # (값, 지문, 세대, 읽기 시작(단조), 읽기 시작(시계), 성공)
         self._running: int | None = None       # 읽는 중인 세대
         self.gen = 0
 
@@ -131,15 +132,19 @@ class Watched:
 
     def _run(self, gen: int, keep_old: bool = False) -> tuple:
         """한 번 읽는다. self._running 은 부른 쪽이 잡아 두었다. keep_old 면 실패한 읽기로 옛 값을 덮지 않는다."""
-        made, keep = None, False
+        made = None
         try:
             t0, wall, sig = time.monotonic(), time.time(), self._signature()
-            made = (self._read(), sig, gen, t0, wall)
-            keep = not keep_old or self._good(made[0])
+            value = self._read()
+            try:
+                ok = bool(self._good(value))
+            except Exception:                  # 판정하지 못한 값은 성공이 아니다
+                ok = False
+            made = (value, sig, gen, t0, wall, ok)
             return made
         finally:
             with self._cond:
-                if keep and gen == self.gen:
+                if made is not None and gen == self.gen and (made[5] or not keep_old):
                     self._made = made
                 if self._running == gen:
                     self._running = None
@@ -160,9 +165,9 @@ class Watched:
                 made, gen = self._made, self.gen
                 if made is not None and made[2] == gen:
                     if made[3] >= entered:
-                        return made[0], made[4], False
+                        return made[0], made[4], not made[5]
                     if made[1] == sig and not fresh:
-                        if time.monotonic() - made[3] < self.ttl:
+                        if made[5] and time.monotonic() - made[3] < self.ttl:
                             return made[0], made[4], False
                         if self._running is None:
                             self._running = gen
@@ -177,7 +182,8 @@ class Watched:
                     continue
                 self._running = gen
             made = self._run(gen)
-            if again and gen != self.gen:      # 읽는 사이 전환이 끝났다. 한 번만 다시 읽는다 - 전환이 이어져도 답은 나간다
+            late = gen != self.gen             # 읽는 사이 전환이 끝났다
+            if late and again:                 # 한 번만 다시 읽는다 - 전환이 이어져도 답은 나간다
                 again = False
                 continue
-            return made[0], made[4], False
+            return made[0], made[4], late or not made[5]     # 또 겹쳤거나 실패했으면 알린다. 화면이 곧 다시 묻는다

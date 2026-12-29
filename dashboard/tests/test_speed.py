@@ -653,18 +653,18 @@ def test_watched_answers_even_if_switches_never_stop():
         w.invalidate()
         return n[0]
     w = pb.Watched(read, lambda: 0, 60)
-    assert w.get()[0] == 2 and n[0] == 2
+    value, _at, stale = w.get()
+    assert value == 2 and n[0] == 2 and stale   # 한 번만 다시 읽고, 또 겹친 값은 옛 값이라고 알린다
 
 
 def test_watched_broken_check_does_not_lock_the_reader():
     def good(value):
-        checked.set()
+        checks.append(value)
         raise RuntimeError("판정 실패")
-    checked, got = threading.Event(), []
+    checks, got = [], []
     w = pb.Watched(lambda: 1, lambda: 0, 0.0, good)
-    w.get()
-    w.get()                                     # 뒤에서 다시 읽기를 시킨다
-    assert checked.wait(5)
+    assert w.get()[2] and w.get()[2]            # 판정 못 한 값은 옛 값이라고 알리고, 뒤에서 다시 읽는다
+    wait_for(checks, 2 - len(checks))
     finish([threading.Thread(target=lambda: got.append(w.get(fresh=True)[0]))], 5)
     assert got == [1]
 
@@ -755,6 +755,29 @@ def test_reads_during_switches_never_go_back(client, app):  # noqa: F811
                 bad.append(("read", k, active))
     finish([threading.Thread(target=switch), *(threading.Thread(target=read) for _ in range(4))], 40)
     assert len(done) == len(order) and len(reads) >= 5 * len(order) and bad == []
+
+
+@pytest.mark.parametrize("name, missed", [("doctor", "진단"), ("ls", "계정 목록")])
+def test_switch_survives_another_command_timing_out(client, app, monkeypatch, name, missed):  # noqa: F811
+    def state():
+        r = app.api_state()
+        return json.loads(r.raw), r.stale
+
+    def active(body):
+        return [x["label"] for x in body["accounts"] if x["active"]]
+    assert active(state()[0]) != ["alt4"]                                  # 옛 값이 만들어져 있다
+    real, dead = getattr(app.cct, name), srv.CctResult(124, "", "시간 초과", 1, "cct")
+    monkeypatch.setattr(app.cct, name, lambda: ({"at": 0, "rc": 124, "items": []} if name == "doctor" else [], dead))
+    code, body = client.post("/api/use", {"label": "alt4"})
+    assert code == 200 and body["state"]["status"]["active"] == "alt4" and body["state"]["degraded"] == [missed]
+    got, stale = state()
+    assert got["status"]["active"] == "alt4" and got["degraded"] == [missed] and stale      # 못 읽은 것은 못 읽었다고 알린다
+    monkeypatch.setattr(app.cct, name, real)
+    end = time.monotonic() + 3                                             # ttl(5초)을 기다리지 않고 낫는다
+    while state()[1] and time.monotonic() < end:
+        time.sleep(0.05)
+    got, stale = state()
+    assert active(got) == ["alt4"] and got["degraded"] == [] and not stale
 
 
 def test_totals_stay_whole_while_writes_arrive(busy):

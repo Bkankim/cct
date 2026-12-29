@@ -133,6 +133,11 @@ const CASES = {
     await boot(); dead.add(USE); put(ST, stateOf('b'), {last: true}); await switchTo('b');
     return {after: look(), said: card('b').includes('활성 계정은 바뀌었지만'), wrong: cards().includes('그대로입니다')};
   },
+  async list_unread(){                   // 전환은 됐는데 목록을 못 읽었으면 '계정이 없다'고 하지 않고 바로 다시 읽는다
+    await boot(); hold.add(ST); put(USE, {ok: true, state: Object.assign(stateOf('b'), {accounts: [], degraded: ['계정 목록']}), notes: [], message: 'ok'});
+    put(ST, stateOf('b')); await switchTo('b'); const gap = cards(); await free(ST);
+    return {said: gap.includes('계정 목록을 읽지 못했습니다'), wrong: gap.includes('등록된 계정이 없습니다'), after: look()};
+  },
   async queued(){                        // 다른 작업이 도는 중에 누른 전환은 버리지 않고 이어서 한다
     await boot(); put('/api/check', {ok: true, state: stateOf('a')}); hold.add('/api/check');
     put(USE, {ok: true, state: stateOf('b'), notes: [], message: 'ok'});

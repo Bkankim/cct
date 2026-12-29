@@ -3240,7 +3240,7 @@ class App:
         self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
         self._refresh_lock = threading.Lock()
         sig = cct.signature
-        self._snap = pb.Watched(self._read_snapshot, sig, SNAPSHOT_TTL, lambda v: v[0].get("_ran", True))
+        self._snap = pb.Watched(self._read_snapshot, sig, SNAPSHOT_TTL, lambda v: not v[0].get("_missed"))
         self._shell = {path: pb.Watched(read, sig, SNAPSHOT_TTL, lambda v: v[1].ran)
                        for path, read in (("/api/proxy", cct.proxy_state), ("/api/fallback", cct.fallback_show),
                                           ("/api/services", cct.svc_ls))}
@@ -3442,8 +3442,9 @@ class App:
         for r in (r1, r2, r3):
             if r.rc != 0:     # 정상 읽기는 로그를 채우지 않는다(30초 폴링이라 소음)
                 self.state.log_add(r.cmd, r.rc, r.ms)
-        if not (r1.ran and r2.ran and r3.ran):
-            status = {**status, "_ran": False}           # 끝까지 못 돈 읽기 - 있던 값을 덮지 않는다(Watched)
+        missed = [name for name, r in (("활성 계정", r1), ("진단", r2), ("계정 목록", r3)) if not r.ran]
+        if missed:
+            status = {**status, "_missed": missed}       # 끝까지 못 돈 읽기 - 있던 값을 덮지 않고 곧 다시 읽는다(Watched)
         return status, doctor, entries
 
     def snapshot(self) -> tuple[dict, dict, list]:
@@ -3465,8 +3466,8 @@ class App:
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
             active = None
-        status = {k: v for k, v in status.items() if k != "_ran"}
-        degraded: list[str] = []
+        degraded: list[str] = list(status.get("_missed", ()))
+        status = {k: v for k, v in status.items() if k != "_missed"}
 
         def part(name: str, read: Callable[[], Any], blank: Any) -> Any:
             """한 부분이 죽어도 나머지는 보인다. 빠진 부분은 이름을 화면에 알린다."""
