@@ -648,6 +648,21 @@ def test_answers_that_disagree_are_not_evidence(w):
     assert requests(w) == {"openai": 1, "openai-2": 0, ca.UNKNOWN: 1}
 
 
+def test_disagreeing_answers_beat_the_label(w):
+    linked(w, ("a", "openai-pa1b2c3", W1, None))
+    w.write(w.line(sid="b", provider="openai-pa1b2c3", i=3000))
+    w.session("b", "/work/a", [(NOW - HOUR + 30, 3000, 400, 50, W1), (NOW - HOUR + 40, 3000, 400, 50, W3)])
+    w.calls.ingest()
+    w.calls.read_sessions()
+    assert requests(w) == {"openai": 1, "openai-2": 0, ca.UNKNOWN: 1}
+
+
+def test_fake_mode_leaves_real_records_alone(w, tmp_path):
+    linked(w, ("a", "openai", W1, None))
+    log, sessions = srv.seed_fake_calls(w.db, tmp_path / "codex")
+    assert not log.exists() and not sessions.exists() and requests(w)["openai"] == 1
+
+
 def test_idle_scan_notices_a_replaced_session(w, monkeypatch):
     linked(w, ("a", "openai", W1, None))
     w.calls._behind, w.calls._late_until, w.calls._thread = False, 0.0, None
@@ -706,6 +721,7 @@ def test_nothing_private_is_stored_or_sent(w):
     w.session("someone@example.com", "/work/a")
     w.session("other", "/work/Drive-someone@example.com/docs")
     w.session("other2", "/work/someone@example.한국/docs")
+    w.session("other3", "/work/someone@[127.0.0.1]/docs")
     with open(f, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": "message", "payload": {"text": 'PRIVATE "token_count" words'}}) + "\n")
     w.read()

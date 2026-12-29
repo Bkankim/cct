@@ -5327,6 +5327,9 @@ FAKE_CALLS = [("/work/.orca/bots/bot-1", "openai", "", "orca_desktop", "gpt-6.3-
 def seed_fake_calls(db: DashDB, root: Path) -> tuple[Path, Path]:
     """픽스처 모드의 GPT 요청 기록과 codex 세션 기록(결정적 수식만, 실측 아님). 실제 형식으로 써서 같은 길로 읽는다."""
     now, requests = now_i(), []
+    if db.meta_get("calls_pos") and not db.meta_get("calls_fake"):
+        return root / "none.jsonl", root / "none"   # 실제 기록이 든 DB 다. 지우거나 섞지 않는다
+    db.meta_set("calls_fake", "1")
     with db.write() as conn:                       # 매 기동 다시 만든다
         for table in ("call_log", "call_sessions", "call_files", "call_windows"):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():

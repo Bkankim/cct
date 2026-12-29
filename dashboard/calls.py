@@ -31,7 +31,7 @@ log = logging.getLogger("cct-dash.calls")
 GPT = "openai"
 UNKNOWN = GPT + "-unknown"          # 카드로 잇지 못한 요청이 모이는 자리의 id
 GPT_RE = re.compile(r"^(?:openai|chatgpt|openai-multi)(?:-(?:main|(p[0-9a-f]{6})))?$")
-MAIL_RE = re.compile(r"[^\s/@]+@[^\s/@]+\.[^\W\d_]{2,}[^\s/@]*")      # 메일로 이름을 지은 폴더(클라우드 동기화 등)
+MAIL_RE = re.compile(r"[^/@]+@[^/]*")      # 메일로 이름을 지은 폴더(클라우드 동기화 등). 모양을 따지지 않고 그 폴더 이름을 통째로 가린다
 MARK_RE = re.compile(r"^p[0-9a-f]{6}$")
 NAME_RE = re.compile(r"^[\w.:/+ -]{1,80}$")       # 모델, 도구, 등급 이름. 메일처럼 생긴 글은 남기지 않는다
 CHUNK = 32 << 20                    # 한 번에 이어 읽는 양 - 첫 적재가 다른 일을 오래 막지 않게 나눠 읽는다
@@ -548,6 +548,8 @@ class CallLog:
         return list(groups.values())
 
     def card_of(self, mark: str, win: int | None) -> str:
+        if win == 0:                               # 응답끼리 어긋난 요청은 표시가 있어도 믿지 않는다
+            return UNKNOWN
         return self._links.get(("mark", mark) if mark else ("win", win), UNKNOWN)
 
     # -- 화면
@@ -574,7 +576,7 @@ class CallLog:
 
     def view(self, projects: Any, pid: str | None, days: int, tool: Callable[[str], str], now: int) -> dict:
         """pid 가 없으면 카드마다의 합계만, 있으면 그 카드의 프로젝트별 표와 모델별 표까지."""
-        since, until = now - days * 86400, now + 86400
+        since, until = now - days * 86400, now + 86400      # 시계가 조금 앞선 기록까지. 클로드 쪽 집계와 같은 끝이다
         with self.cells.lock:
             self.cells.sync()
 
