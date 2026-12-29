@@ -287,9 +287,11 @@ class Callers:
             % ",".join("?" * len(TOOLS)), tuple(TOOLS)) if CLI_RE.match(client)]
         runs = self.db.read("SELECT at, sid, tool, pid, conv FROM call_runs ORDER BY at")
         exact: dict[str, set[str]] = {}
-        for _at, sid, _tool, _pid, conv in runs:
+        began = {conv: at for conv, _tool, at in convs}
+        for at, sid, _tool, _pid, conv in runs:        # 시각 순서다
             if conv:
-                exact.setdefault(conv, set()).add(sid)
+                # 껍데기 없이 연 대화를 이어 부른 것이면, 연 이를 모르므로 빈 세션도 넣어 모름으로 둔다
+                exact.setdefault(conv, {sid} if at <= began.get(conv, at) + 1 else {sid, ""}).add(sid)
         for tool in (CODEX, AGY):
             shim = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is not None]
             asked = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is None]
@@ -308,13 +310,13 @@ class Callers:
                     sids = {sid for _at, sid in between(asked, at - CMD_NEAR, at + 1) + between(shim, at - CMD_NEAR, at)}
                     grade, near = "추정", between(shim, at - RUN_NEAR, at) if tool == CODEX else []
                     if near and len(sids) == 1:
-                        a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
+                        a, b = near[0][0], near[-1][0] + RUN_NEAR
                         group = between(shim, a, b)
                         # 그 사이에 다른 세션의 호출이 없고 대화가 그때까지의 껍데기 기록보다 많은 적이 없을 때만 실측이다. 껍데기를 거치지
                         # 않은 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
                         opened = begun[bisect_left(begun, a):bisect_right(begun, b)]
                         # 못 연 기록이 있으면 다른 후보를 놓쳤을 수 있다
-                        if self.ok and {sid for _at, sid in between(asked, a, b) + group} == sids \
+                        if self.ok and {sid for _at, sid in between(asked, a - 1, b) + group} == sids \
                                 and all(n < bisect_right(group, (t0, "\uffff")) for n, t0 in enumerate(opened)):
                             grade = "실측"
                 if len(sids) == 1 and "" not in sids:

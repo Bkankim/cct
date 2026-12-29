@@ -283,7 +283,10 @@ class AgyLog:
                 f, other = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
                 if not (full and full[1]):         # 없거나 비어 있다
                     f, other = (other, f) if spare else (f, other)
-                lines, size, start, whole = self._read(f, conv, other if full and spare else None)
+                # 다 읽은 뒤에 어느 쪽이든 바뀌었는데 못 읽은 것이 남아 있으면, 이번에는 읽힐 수 있어 처음부터 다시 읽는다
+                again = self._seen.pop(name, None) is not None and bool(
+                    self.db.read("SELECT 1 FROM call_log WHERE conv = ? AND used = 'bad' LIMIT 1", (conv,)))
+                lines, size, start, whole = self._read(f, conv, other if full and spare else None, again)
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
                     self._seen[name] = sig
@@ -316,15 +319,15 @@ class AgyLog:
             raw = next((x for i, x in enumerate(fh) if i == n), b"")
         return parse_agy(raw, conv)
 
-    def _read(self, path: Path, conv: str, other: Path | None) -> tuple[int, int, int | None, bool]:
+    def _read(self, path: Path, conv: str, other: Path | None, again: bool) -> tuple[int, int, int | None, bool]:
         """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나)"""
         with open(path, "rb") as fh:
-            return self._read_open(path, fh, conv, other)
+            return self._read_open(path, fh, conv, other, again)
 
-    def _read_open(self, path: Path, fh: Any, conv: str, other: Path | None) -> tuple[int, int, int | None, bool]:
+    def _read_open(self, path: Path, fh: Any, conv: str, other: Path | None, again: bool) -> tuple[int, int, int | None, bool]:
         key, st = _key(path), os.fstat(fh.fileno())
         ino, pos, tail = (self.db.read("SELECT ino, pos, tail FROM call_files WHERE path = ?", (key,)) or [(0, 0, "")])[0]
-        fresh = not pos or ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail
+        fresh = again or not pos or ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail
         if fresh:
             pos = 0                                # 처음이거나 다른 내용으로 바뀌었다. 같은 응답은 다시 읽어도 하나로 남는다
         fh.seek(0)
@@ -335,6 +338,7 @@ class AgyLog:
         fh.seek(pos)
         # 못 읽은 줄의 시각: 앞줄의 시각이고, 이어 읽는 첫 줄이면 방금 적힌 줄이라 파일을 고친 시각이다
         begin, count, rows, last, whole = pos, 0, [], int(fresh and first or st.st_mtime), True
+        told = dict(self.db.read("SELECT uniq, at FROM call_log WHERE conv = ? AND kind = ?", (conv, "?" + AGY)))
         for raw in fh:
             # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다.
             # 그래도 자리는 넘기지 않는다. 뒤늦게 이어 적히면 그 줄을 처음부터 다시 읽는다
@@ -353,7 +357,8 @@ class AgyLog:
                 try:
                     row = self._twin(path, pos, other, conv) or row
                 except (ValueError, RecursionError):
-                    row = row or ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
+                    uniq = "bad:" + digest("%s %d" % (key, pos))
+                    row = row or (uniq, "?" + AGY, told.get(uniq, last), "", conv, "", "", "", "bad", 0, 0, 0, 0)
                     log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
             pos += 0 if half else len(raw)
             if row:

@@ -4915,13 +4915,14 @@ SH
     PATH="$sb/bin:$PATH" CCT_CALL_LOG="${CALL_LOG:-$log}" CLAUDE_CODE_SESSION_ID="${CALL_SID-$sid}" "$@"
   }
   for how in 바로 껍데기; do
+    # shellcheck disable=SC2016  # 풀리지 않은 글자 그대로 넘어가는지 본다
     printf 'one\ntwo no newline' | cx "$how" exec "a b" '' '*' '$HOME' "secret prompt" 3< <(printf three) > "$sb/$how.out" 2> "$sb/$how.err"
     echo "rc $?" >> "$sb/$how.out"
   done
   chk "껍데기: 인자, 표준 입력, 출력, umask, 변수, 종료 코드가 바로 부른 것과 같음" "" "$(diff "$sb/바로.out" "$sb/껍데기.out" 2>&1)"
   chk "껍데기: 종료 코드 42 와 표준 입력을 실제로 견줬음" "1" "$(grep -c '^two no newlinerc 42$' "$sb/껍데기.out")"
   chk "껍데기: 표준 오류가 같음" "to stderr" "$(cat "$sb/껍데기.err")"
-  chk "껍데기: 한 줄에 네 칸만" "yes" "$(grep -qxE '\{"at":[0-9]{10},"session":"'"$sid"'","pid":[0-9]+,"tool":"codex"\}' "$log" && [ "$(wc -l < "$log" | tr -d ' ')" = 1 ] && echo yes || cat "$log")"
+  chk "껍데기: 한 줄에 네 칸만" "1 1" "$(grep -cxE '\{"at":[0-9]{10},"session":"'"$sid"'","pid":[0-9]+,"tool":"codex"\}' "$log") $(wc -l < "$log" | tr -d ' ')"
   chk "껍데기: 기록에 인자와 폴더 0건" "0" "$(grep -c -e secret -e "$sb" "$log" || true)"
   chk "껍데기: 기록 파일 mode 600" "600" "$(wallet_mode "$log")"
   chk "껍데기: 기록 폴더 mode 700" "700" "$(wallet_mode "$sb/state/cct")"

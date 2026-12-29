@@ -251,6 +251,25 @@ def test_broken_line_added_today_to_an_old_talk(w):
     assert w.agy()["source"]["bad_lines"] == 1
 
 
+def test_other_file_that_is_written_later(w):
+    """주 파일의 깨진 줄을 지나간 뒤에 다른 파일의 같은 줄이 완성돼도 찾는다. 끝내 없으면 못 읽은 시각은 그대로다."""
+    f = w.talk(1, {}, {}, at=NOW - 20 * DAY) / "transcript_full.jsonl"
+    spare = f.with_name("transcript.jsonl")
+    whole = spare.read_text()
+    f.write_text("".join(f.read_text().splitlines(keepends=True)[:-1]))
+    w.calls.tick()
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write("{broken\n")
+    spare.write_text(whole[:-30])
+    w.calls.tick()
+    spare.write_text(whole[:-20])
+    w.calls.tick()
+    assert (w.agy(30)["summary"]["requests"], w.agy(7)["source"]["bad_lines"]) == (1, 1)
+    spare.write_text(whole)
+    w.calls.tick()
+    assert (w.agy(30)["summary"]["requests"], w.agy(30)["source"]["bad_lines"]) == (2, 0)
+
+
 def test_repaired_file_forgets_the_broken_line(w):
     f = w.talk(1, {}, {}, {}, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
     good = f.read_text()
@@ -476,6 +495,14 @@ def test_agy_talk_with_two_callers_is_unknown(w):
     assert w.who.of(digest(CID % 1)[:32]) is None
 
 
+def test_agy_talk_continued_through_the_shim_is_unknown(w):
+    """껍데기 없이 연 대화를 이어 불렀으면, 앞의 응답은 그 세션의 것이 아니다."""
+    w.talk(1, {}, at=T)
+    w.shim(T + 600, BOT_SID, 77, "agy", conv=1)
+    w.read()
+    assert w.who.of(digest(CID % 1)[:32]) is None
+
+
 def test_terminal_call_is_a_candidate_too(w):
     """터미널에서 부른 대화를 곁의 세션 것으로 적지 않는다."""
     gpt(w, "a", T + 1)
@@ -512,6 +539,7 @@ def test_agy_log_written_late(w):
     ([(-2, BOT_SID)], [0, 1], "추정"),                        # 기록 없는 호출이 섞였다
     ([(-2, BOT_SID), (17, BOT_SID)], [0, 1], "추정"),          # 둘째 기록보다 대화 둘이 먼저다
     ([(-2, BOT_SID), (3, BOT_SID)], [0, 5], "실측"),
+    ([(-21, BOT_SID), (-20, BOT_SID)], [0, 0], "추정"),        # 20초 안의 기록은 하나뿐이다
     ([(1, BOT_SID)], [0], None),                             # 대화가 먼저 열렸다
     ([(-2, "")], [0], None),                                 # 터미널에서 부른 것
     ([(-90, BOT_SID)], [0], None),
