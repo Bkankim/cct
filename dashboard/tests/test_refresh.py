@@ -201,11 +201,14 @@ def test_other_window_does_not_end_the_wait(app, proxied):
         assert seen["utilization"] == 0.9 and "last" not in seen
 
 
-def test_header_before_the_probe_does_not_hide_one_after_it(app, proxied):
+@pytest.mark.parametrize("older_record", [False, True])
+def test_header_before_the_probe_does_not_hide_one_after_it(app, proxied, older_record):
     # 직접 조회(50%) 앞의 90% 헤더가 뒤에 온 70% 헤더를 가리지 않는다
     now = int(time.time())
     proxied(ago=30, u5=0.9)
     probed(app, ago=20, **{"5h": window(0.5, now // 18000 * 18000 + 18000)})
+    if older_record:                                                  # full_at 을 적기 전의 상태 파일
+        del app.state.data["accounts"]["main"]["full_at"]
     proxied(ago=10, u5=0.7)
     app._proxy_tick()
     assert app.state.account("main")["usage"]["windows"]["5h"]["utilization"] == 0.7

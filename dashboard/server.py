@@ -3012,6 +3012,12 @@ class State:
             acc["usage"] = usage
             acc["usage_at"] = at or now_i()
 
+    @staticmethod
+    def asked_at(acc: dict) -> int:
+        """모든 창을 물어 답을 받은 때. full_at 을 적기 전의 기록은 출처가 없으면 직접 조회다."""
+        usage = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}
+        return acc.get("full_at", 0 if usage.get("source") else acc.get("usage_at") or 0)
+
     def observe(self, label: str, usage: dict, at: int, partial: bool = False) -> dict | None:
         """잰 값을 넣고 카드에 보일 usage 를 돌려준다. 더 새로 잰 값이 이미 있어 바뀐 것이 없으면 None.
 
@@ -3035,7 +3041,7 @@ class State:
                 if old and old.get("state") != "ok":     # 실패한 조회보다 먼저 잰 값이 실패를 가리지 않는다
                     new = {k: w for k, w in new.items() if w["at"] >= usage_at}
                 # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
-                whole = acc.get("full_at", 0 if old.get("source") else usage_at)
+                whole = self.asked_at(acc)
 
                 def wins(key: str, w: dict) -> bool:
                     was = seen.get(key)
@@ -3559,7 +3565,7 @@ class App:
             self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
             known = {e["label"] for e in (entries or self.snapshot(lazy=True)[2]) if e["has_token"]}
             moved = aged = False
-            asked = {label: self.state.account(label).get("full_at", 0) for label in known}
+            asked = {label: self.state.asked_at(self.state.account(label)) for label in known}
             latest = self.db.proxy_latest(now_i() - LIVE_STALE_SEC, asked)
             for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7) in latest.items():
                 if label not in known:
