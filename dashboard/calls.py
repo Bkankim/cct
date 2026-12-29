@@ -36,6 +36,7 @@ MARK_RE = re.compile(r"^p[0-9a-f]{6}$")
 NAME_RE = re.compile(r"^[\w.:/+ -]{1,80}$")       # 모델, 도구, 등급 이름. 메일처럼 생긴 글은 남기지 않는다
 CHUNK = 32 << 20                    # 한 번에 이어 읽는 양 - 첫 적재가 다른 일을 오래 막지 않게 나눠 읽는다
 TAIL = 8192                         # 읽은 자리 바로 앞의 이만큼이 그대로여야 이어 읽는다(한 줄보다 길어 요청 번호가 든다)
+SESSIONS_IDLE = 600                 # 새 요청이 없어도 세션 기록이 바뀌었는지 보는 간격(초)
 SESSIONS_GAP = 30                   # 세션 기록을 다시 훑는 최소 간격(초)
 LATE = 900                          # 짝이 될 요청이 아직 없는 응답을 기다리는 한도(초)
 MATCH_BACK = 7200                   # 응답 시각에서 요청 시작까지 거슬러 볼 한도(초)
@@ -84,6 +85,11 @@ def price(model: str, tier: str, i: int, cr: int, cw: int, o: int) -> float | No
 
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _key(path: Path) -> str:
+    """표에 남길 파일 이름. 폴더 이름에 무엇이 들어 있을지 몰라 해시로만 남긴다."""
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
 def _tail(fh: Any, pos: int) -> str:
@@ -193,7 +199,7 @@ class CallLog:
         with db.write() as conn:
             for sql in (
                     # 요청 하나. input 은 캐시를 뺀 입력, output 은 추론을 포함한 출력, win 은 그 응답이 알려 준 주간 창의 초기화
-                    # 시각. kind 가 '?' 인 줄은 형식이 어긋나 어느 프로바이더인지도 모르는 줄이다(내용 없이 해시만).
+                    # 시각(0 = 응답끼리 어긋남). kind 가 '?' 인 줄은 형식이 어긋나 어느 프로바이더인지도 모르는 줄이다(내용 없이 해시만).
                     "CREATE TABLE IF NOT EXISTS call_log (uniq TEXT PRIMARY KEY, kind TEXT NOT NULL, at INTEGER NOT NULL,"
                     " mark TEXT NOT NULL, conv TEXT NOT NULL, client TEXT NOT NULL, model TEXT NOT NULL,"
                     " tier TEXT NOT NULL, used TEXT NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL,"
@@ -245,7 +251,9 @@ class CallLog:
                 conn.executemany("INSERT OR IGNORE INTO call_windows (acct, win) VALUES (?, ?)", seen)
             self.relink()
         now = time.monotonic()
-        if ((self._behind or now < self._late_until) and self.state != "reading" and now - self._read_sessions_at >= SESSIONS_GAP
+        gap = SESSIONS_GAP if self._behind or now < self._late_until else SESSIONS_IDLE
+        # 요청 기록을 다 읽은 뒤에만 훑는다. 아니면 짝이 될 요청을 못 본 채 응답을 지나친다
+        if (self.sessions_dir is not None and self.state == "ok" and now - self._read_sessions_at >= gap
                 and not (self._thread and self._thread.is_alive())):
             self._behind = False
             self._thread = threading.Thread(target=self._sessions_quietly, name="calls-sessions", daemon=True)
@@ -321,7 +329,7 @@ class CallLog:
                 row = parse_line(raw)
             except (ValueError, RecursionError):
                 bad += 1
-                row = ("bad:" + hashlib.sha256(raw).hexdigest(), "?", last, *[""] * 5, "bad", 0, 0, 0, 0)
+                row = ("bad:" + hashlib.sha256(b"%d:" % pos + raw).hexdigest(), "?", last, *[""] * 5, "bad", 0, 0, 0, 0)
             if row:
                 rows.append(row)
                 last = row[2]                      # 시각을 모르는 줄은 앞줄의 시각에 둔다
@@ -332,10 +340,10 @@ class CallLog:
         return count
 
     def _save(self, rows: list[tuple], pos: dict) -> None:
-        """새 줄과 달라진 줄만 쓰고, 그 칸만 다시 읽게 한다. 토큰이나 대화가 고쳐진 요청은 전에 이은 창을 버리고 응답을 다시 찾는다."""
+        """새 줄과 달라진 줄만 쓰고, 그 칸만 다시 읽게 한다. 시각이나 토큰이나 대화가 고쳐진 요청은 전에 이은 창을 버리고 응답을 다시 찾는다."""
         ats: set[int] = set()
         again: set[str] = set()
-        same = [ROW.index(n) for n in ("kind", "conv", "input", "cache_read", "cache_write", "output")]
+        same = [ROW.index(n) for n in ("kind", "at", "conv", "input", "cache_read", "cache_write", "output")]
         with self.db.write() as conn:
             for row in rows:
                 *old, win = conn.execute("SELECT %s, win FROM call_log WHERE uniq = ?" % ", ".join(ROW), row[:1]).fetchone() or (None,)
@@ -388,7 +396,7 @@ class CallLog:
                 st = f.lstat()
                 if not stat.S_ISREG(st.st_mode):
                     continue                       # 링크는 따라가지 않는다 - 다른 파일(인증 등)을 가리킬 수 있다
-                ino, pos, conv, mtime, tail = known.get(str(f), (0, 0, None, 0, ""))
+                ino, pos, conv, mtime, tail = known.get(_key(f), (0, 0, None, 0, ""))
                 if st.st_mtime < since or (ino, pos, mtime) == (st.st_ino, st.st_size, st.st_mtime_ns):
                     continue
                 with open(f, "rb") as fh:
@@ -425,6 +433,7 @@ class CallLog:
     def _read_session(self, path: Path, fh: Any, st: os.stat_result, pos: int, conv: str | None) -> None:
         now = time.time()
         session, seen = None, []
+        fh.seek(pos)
         if not pos:
             raw = fh.readline()
             if not raw.endswith(b"\n"):
@@ -437,6 +446,8 @@ class CallLog:
                 conv = digest(root)[:32]
                 cwd, creator, began = p.get("cwd"), p.get("creator_account_id"), _stamp(p.get("timestamp"))
                 digest("%s %s" % (root, cwd))      # 저장할 수 없는 글자가 있으면 ValueError
+                if not re.fullmatch(r"[\w-]{1,80}", root):
+                    raise ValueError("세션 번호가 아님")
                 cwd = MAIL_RE.sub("(메일)", cwd) if isinstance(cwd, str) else None
                 session = (conv, GPT, root, cwd, int(began) if began else None,
                            digest(creator) if isinstance(creator, str) and creator else None, int(root == sid))
@@ -460,17 +471,19 @@ class CallLog:
                     " creator=excluded.creator, root=excluded.root WHERE excluded.root > call_sessions.root", session)
             for start, at, total, cached, out, win in seen:
                 rows = conn.execute(
-                    "SELECT rowid, at FROM call_log WHERE conv = ? AND at BETWEEN ? AND ? AND win IS NULL"
+                    "SELECT rowid, at, win FROM call_log WHERE conv = ? AND at BETWEEN ? AND ?"
                     " AND input + cache_read + cache_write = ? AND cache_read = ? AND output = ? AND kind = ? LIMIT 2",
                     (conv, int(at) - MATCH_BACK, int(at) + 5, total, cached, out, GPT)).fetchall()
                 if len(rows) == 1:                 # 둘이면 어느 요청의 응답인지 모른다
-                    conn.execute("UPDATE call_log SET win = ? WHERE rowid = ?", (win, rows[0][0]))
-                    ats.append(rows[0][1])
+                    row, when, old = rows[0]
+                    if old is None or old and abs(old - win) > 2:         # 다른 창을 말하는 응답이 또 있으면 0(어긋남)으로 둔다
+                        conn.execute("UPDATE call_log SET win = ? WHERE rowid = ?", (win if old is None else 0, row))
+                        ats.append(when)
                 elif not rows and at > now - LATE:
                     pos, self._behind = start, True        # 요청 기록이 아직 안 왔다 - 여기부터 다시 읽는다
                     break
             conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv, mtime, tail) VALUES (?, ?, ?, ?, ?, ?)",
-                         (str(path), st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))
+                         (_key(path), st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))
         self.cells.note(ats)
         if session:
             with self.cells.lock:
@@ -488,13 +501,15 @@ class CallLog:
         makers: dict[int, set[str]] = {}
         for win, creator in self.db.read(
                 "SELECT DISTINCT l.win, s.creator FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
-                " WHERE s.creator IS NOT NULL AND l.kind = ? AND l.mark = '' AND l.win IS NOT NULL"
+                " WHERE s.creator IS NOT NULL AND l.kind = ? AND l.mark = '' AND l.win > 0"
                 " AND l.at BETWEEN s.started - 5 AND s.started + ?"
                 " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv)", (GPT, FIRST_CALL)):
             makers.setdefault(win, set()).add(creator)
-        marks = self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,))
+        marks = self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win > 0", (GPT,))
         seen = self.db.read("SELECT acct, win FROM call_windows")
-        cards = {acct: pid for pid, acct, _win in self._cards or ()}
+        cards: dict[str, str | None] = {}
+        for pid, acct, _win in self._cards or ():
+            cards[acct] = None if acct in cards else pid       # 두 카드의 계정 id 가 같으면 가를 근거가 없다
         wins = {win for _mark, win in marks if len(makers.get(win, ())) < 2}
         while True:
             groups = self._groups(marks, seen, wins)

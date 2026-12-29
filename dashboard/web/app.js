@@ -631,7 +631,8 @@ function renderProviders(){
   setHtml(host, P.length ? P.map(provCard).join('')
     : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>');
   var rest = P.length && PC_SUMS && PC_SUMS.totals[PC_UNKNOWN];
-  setHtml(el('prov-rest'), rest && rest.requests ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT · 계정 모름</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건 · API 환산 '+pcBrief(rest, PC_SUMS.source) : '');
+  // 최근 7일에 없어도 더 긴 기간에는 있을 수 있어 길은 늘 남긴다
+  setHtml(el('prov-rest'), rest && PC_SUMS.source.since ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT · 계정 모름</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건'+(rest.requests ? ' · API 환산 '+pcBrief(rest, PC_SUMS.source) : '') : '');
 }
 var provPoll = null;
 function startProvPoll(){

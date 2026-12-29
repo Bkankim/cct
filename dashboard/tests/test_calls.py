@@ -208,7 +208,7 @@ def test_missing_file_is_not_zero(w):
     w.calls.tick()
     assert w.view()["source"]["state"] == "missing"
     w.write(w.line())
-    w.calls.tick()
+    w.read()
     assert w.view()["source"]["state"] == "ok"
     os.unlink(w.log)
     w.calls.tick()
@@ -318,6 +318,14 @@ def test_corrected_request_moves_and_loses_its_old_link(w):
     w.write(fixed)
     w.calls.ingest()
     assert requests(w) == {"openai": 0, "openai-2": 0, ca.UNKNOWN: 1}
+
+
+def test_moved_request_leaves_its_old_answer(w):
+    linked(w, ("a", "openai", W1, None))
+    w.write(dict(w.line(sid="a", at=NOW - 60), requestId="req-1"))
+    w.calls.ingest()
+    w.calls.read_sessions()
+    assert requests(w)[ca.UNKNOWN] == 1
 
 
 def test_corrected_model_keeps_its_link(w):
@@ -586,6 +594,39 @@ def test_session_file_rewritten_in_place(w):
     assert requests(w) == {"openai": 0, "openai-2": 1, ca.UNKNOWN: 0}
 
 
+def test_session_file_rewritten_and_longer(w):
+    linked(w, ("a", "openai", W1, None))
+    f = w.sessions / "a.jsonl"
+    new = f.read_text().replace(str(W1), str(W2)) + "{}\n" * 10
+    f.write_text(new)
+    w.calls.read_sessions()
+    assert requests(w) == {"openai": 0, "openai-2": 1, ca.UNKNOWN: 0}
+    assert w.view("openai-2")["projects"][0]["kind"] != "nolog"
+
+
+def test_sessions_wait_while_the_log_is_unreadable(w, monkeypatch):
+    """요청 기록을 못 여는 동안 응답을 지나치면 나중에 읽힌 요청이 짝을 잃는다."""
+    monkeypatch.setattr(ca, "SESSIONS_GAP", 0)
+    w.write(w.line(sid="old"))
+    w.read()
+    w.write(w.line(sid="a"))
+    kept = w.log.rename(w.tmp / "away")
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.calls._thread = None
+    w.calls.tick()
+    assert w.calls.state == "missing" and w.calls._thread is None
+    kept.rename(w.log)
+    w.calls.tick()
+    w.calls._thread.join()
+    assert requests(w)["openai"] == 1
+
+
+def test_two_cards_with_one_account_id_are_not_guessed(w):
+    w.cards[1] = ("openai-2", digest("acct-one"), W2)
+    linked(w, ("a", "openai", W1, None), ("b", "openai", W2, None))
+    assert requests(w) == {"openai": 0, "openai-2": 0, ca.UNKNOWN: 2}
+
+
 def test_half_written_answer_waits(w):
     w.write(w.line(sid="a"))
     f = w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
@@ -596,6 +637,25 @@ def test_half_written_answer_waits(w):
     f.write_bytes(whole)
     w.calls.read_sessions()
     assert requests(w)["openai"] == 1
+
+
+def test_answers_that_disagree_are_not_evidence(w):
+    """토큰이 같은 응답이 서로 다른 창을 말하면, 먼저 적힌 쪽을 고르지 않는다."""
+    w.write(w.line(sid="a"), w.line(sid="b", i=3000))
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1), (NOW - HOUR + 40, 1000, 400, 50, W2), (NOW - HOUR + 50, 1000, 400, 50, W1)])
+    w.session("b", "/work/a", [(NOW - HOUR + 30, 3000, 400, 50, W1), (NOW - HOUR + 40, 3000, 400, 50, W1 + 1)])
+    w.read()
+    assert requests(w) == {"openai": 1, "openai-2": 0, ca.UNKNOWN: 1}
+
+
+def test_idle_scan_notices_a_replaced_session(w, monkeypatch):
+    linked(w, ("a", "openai", W1, None))
+    w.calls._behind, w.calls._late_until, w.calls._thread = False, 0.0, None
+    w.calls.tick()
+    assert w.calls._thread is None                         # 볼 까닭이 없으면 자주 훑지 않는다
+    monkeypatch.setattr(ca, "SESSIONS_IDLE", 0)
+    w.calls.tick()
+    assert w.calls._thread is not None
 
 
 def test_twin_requests_are_not_guessed(w):
@@ -643,6 +703,7 @@ def test_nothing_private_is_stored_or_sent(w):
     w.write(w.line(sid="x", clientName="someone@example.com", model="someone@example.com"))
     w.write(w.line(sid="sess-private", prompt="PRIVATE words", email="someone@example.com", accountEmail="someone@example.com"))
     f = w.session("sess-private", "/work/orca/workspaces/shop/otter", [(NOW - HOUR + 30, 1000, 400, 50, W1)], "acct-one")
+    w.session("someone@example.com", "/work/a")
     w.session("other", "/work/Drive-someone@example.com/docs")
     w.session("other2", "/work/someone@example.한국/docs")
     with open(f, "a", encoding="utf-8") as fh:
