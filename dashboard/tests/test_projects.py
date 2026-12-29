@@ -306,3 +306,22 @@ def test_failed_orca_reader_is_logged_and_the_others_still_run(home, monkeypatch
     p = make(home)
     assert p.db.session_parents() == {S_WORK: S_BOT} and p.place(str(home / ".orca/bots/bot-1"))["label"] == "helper"
     assert [r.getMessage() for r in caplog.records] == ["Orca 자료 읽기 실패(<lambda>): ZeroDivisionError"]
+
+
+def test_old_row_without_path_keeps_its_folder_name(home):
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    p = make(home)
+    h = p.home
+    assert p.resolve("s", None, 1, folder="blog", start=h)["label"] == "blog"
+    assert p.resolve("s", None, 1, folder="blog", start=h + "/w/blog")["key"] == "dir:" + h + "/w/blog"
+    assert p.resolve("s", None, 1, folder="blog", start=str(d))["label"] == "helper"          # 봇에서 시작했으면 봇 몫
+    assert p.resolve("s", h + "/w/x", 1, folder="blog", start=h)["label"] == "w/x"            # 경로를 알면 경로
+
+
+def test_relative_orca_dir(home, monkeypatch):
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
+    monkeypatch.chdir(home)
+    p = pj.Projects(srv.DashDB(), home=home, orca_dir=".orca")
+    p.refresh()
+    assert p.place(str(d))["label"] == "helper" and p.db.session_parents() == {S_WORK: S_BOT}
