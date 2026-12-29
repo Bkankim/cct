@@ -3044,7 +3044,9 @@ class State:
                     same = ends == ended or None not in (ends, ended) and abs(ends - ended) < RESET_JITTER_SEC
                     # 같은 창에서 사용률은 줄지 않는다. 가까운 때에 잰 값이 어긋나면 어느 쪽을 먼저 쟀든, 늦게 적혔든
                     # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
-                    if same and more and abs(later) <= UTIL_SETTLE_SEC:
+                    # 이미 고른 값(w)의 시각이 아니라 마지막으로 잰 때(at)와 견준다 - 한도가 두 번 겹치지 않게.
+                    near = at - was.get("at", 0) if later > 0 else -later
+                    if same and more and near <= UTIL_SETTLE_SEC:
                         return more > 0 and (later >= 0 or w["at"] >= whole)
                     return later > 0 or later == 0 and not same and (ends or 0) > (ended or 0)
                 new = {k: w for k, w in new.items() if wins(k, w)}

@@ -179,6 +179,16 @@ def test_newer_lower_value_waits_until_values_settle(app):
     assert seen(0.01, now, shift=5 * 3600) == 0.01                    # 새 창은 바로 받는다
 
 
+def test_settling_limit_does_not_add_up(app, proxied):
+    # 기록에서 고른 값(110초 때의 50%)을 화면 값과 또 견줄 때도 한도는 마지막으로 잰 때부터 한 번만 센다
+    shown = []
+    for ago, used in ((200, 0.9), (90, 0.5), (70, 0.4)):
+        proxied(ago=ago, u5=used)
+        app._proxy_tick()
+        shown.append(app.state.account("main")["usage"]["windows"]["5h"]["utilization"])
+    assert shown == [0.9, 0.9, 0.5]
+
+
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):
     now = ts._passive_setup(app, tmp_path, five=42, seven=1)
     app.state.observe("main", ok(**{"5h": window(0.1, now + 3600, now - 60), "7d": window(0.5, now + 86400, now + 60)}), now - 60)
