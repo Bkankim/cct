@@ -33,6 +33,7 @@ h1,h2,h3{margin:0;font-weight:600}
 
 /* ── 컨트롤 ───────────────────────────────────────────────────────── */
 .btn{font:500 12px/1 var(--font);color:var(--fg-2);background:var(--surface-3);border:1px solid var(--line);border-radius:var(--r-ctl);height:28px;padding:0 12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:var(--t);transition-property:background-color,border-color,color}
+a.btn{text-decoration:none}
 .btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong);color:var(--fg)}
 .btn:disabled{opacity:.42;cursor:not-allowed}
 .ac-act .btn[data-needs-write]:disabled{opacity:.65}   /* 옆에 이유를 적으므로 글자는 읽히게 둔다 */
