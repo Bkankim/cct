@@ -88,6 +88,7 @@
       <span class="hint">GPT·Grok·Antigravity 구독 사용량 · 메타데이터 조회만이라 사용량을 소비하지 않음 · 토큰은 이 기기에만 저장</span>
     </div>
     <div class="bento" id="providers"></div>
+    <p class="hint" id="prov-rest"></p>
   </section>
 
   <section class="block">
@@ -125,7 +126,7 @@
     <ul class="loglist" id="log"></ul>
   </details>
 </div>
-<!-- 계정 상세 (#/account/<라벨>) - 카드를 누르면 열린다. /api/account 만 읽는다(프로브 0회). -->
+<!-- 계정 상세 (#/account/<라벨>)와 GPT 상세 (#/provider/<카드>) - 카드를 누르면 열린다. /api/account 와 /api/calls 만 읽는다(프로브 0회). -->
 <div class="app" id="detail" hidden></div>
 <div class="tip" id="dt-tip" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

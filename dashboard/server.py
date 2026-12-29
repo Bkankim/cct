@@ -43,10 +43,11 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 VERSION = "0.4.0"
@@ -109,7 +110,8 @@ PROXY_CLIENT_RE = re.compile(r"^[a-z0-9:._-]{1,32}$")   # cct-proxy.py CLIENT_RE
 # 프록시가 기록한 클라이언트 종류(cct-proxy.py client_kind) -> 화면 이름. 표에 없는 cc:<entrypoint> 는 그 이름,
 # 그 밖(UA 제품 이름)은 그대로. cc-compat = Claude CLI UA 를 흉내 내되 세션 헤더가 없는 도구(실측은 gjc 뿐, 같은 모양의 다른 도구도 여기 묶인다) - 더 나누지 않는다.
 CLIENT_NAMES = {"cc:cli": "Claude CLI", "cc:sdk-cli": "Claude CLI -p", "cc:orca": "Orca",
-                "cc:sdk-py": "Agent SDK", "cc:sdk-ts": "Agent SDK", "cc-compat": "Claude 호환(gjc 등)"}
+                "cc:sdk-py": "Agent SDK", "cc:sdk-ts": "Agent SDK", "cc-compat": "Claude 호환(gjc 등)",
+                "codex_exec": "codex exec", "codex_cli": "Codex CLI", "orca_desktop": "Orca"}
 
 
 def client_name(client: str | None) -> str | None:
@@ -133,7 +135,7 @@ log = logging.getLogger("cct-dash")
 
 
 def _load_sibling(name: str, filename: str):
-    """옆 파일(providers.py, projects.py, cells.py, published.py)을 파일 경로로 로드한다.
+    """옆 파일(providers.py, projects.py, cells.py, published.py, calls.py)을 파일 경로로 로드한다.
 
     server.py 자체가 importlib 로 로드되는 테스트 환경에서도 sys.path 에
     의존하지 않도록 같은 방식으로 옆 파일을 읽는다. 이미 로드돼 있으면 재사용.
@@ -154,6 +156,7 @@ pv = _load_sibling("cct_dash_providers", "providers.py")
 pj = _load_sibling("cct_dash_projects", "projects.py")
 cl = _load_sibling("cct_dash_cells", "cells.py")
 pb = _load_sibling("cct_dash_published", "published.py")
+ca = _load_sibling("cct_dash_calls", "calls.py")
 
 
 def mask(text: str) -> str:
@@ -706,6 +709,12 @@ class DashDB:
     def read(self, sql: str, args: tuple = ()) -> list[tuple]:
         with self._read_lock:
             return self._reader.execute(sql, args).fetchall()
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """쓰기 한 묶음(트랜잭션 하나). calls.py 가 자기 표를 만들고 고칠 때 쓴다."""
+        with self._lock, self.conn:
+            yield self.conn
 
     def usage_rows(self, a: int, b: int) -> tuple[list[tuple], list[tuple]]:
         """a <= at < b 의 대화 기록과 프록시 기록. 서로의 짝(rid)을 붙이고 한 시점의 DB 로 읽는다.
@@ -3201,7 +3210,8 @@ class App:
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
                  tokens_enabled: bool = True, services_dir: str | Path | None = None,
                  proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
-                 device_names: DeviceNames | None = None, agy=None, projects=None):
+                 device_names: DeviceNames | None = None, agy=None, projects=None,
+                 codex_log: str | Path | None = None, codex_dir: str | Path | None = None):
         self.cct = cct
         self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
@@ -3226,6 +3236,9 @@ class App:
         self._callers: tuple[tuple | None, dict, dict] = (None, {}, {})      # _caller_namer 의 기억
         self.cells = cl.Cells(self.db, self._marks_view, label_at, origin_at, proxy_cost, proxy_weight,
                               SVC_ORIGIN_RE.match)
+        # GPT 요청 기록(opencodex)과 codex 세션 기록 - 카드 상세의 프로젝트별, 모델별 표
+        self.calls = ca.CallLog(self.db, cl, pj, codex_log, codex_dir,
+                                cards=providers.gpt_accounts if providers is not None else list)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
         self.web_dir = Path(web_dir).expanduser()
@@ -3271,6 +3284,7 @@ class App:
 
     def close(self) -> None:
         self._stop.set()
+        self.calls.close()
         self._pool.shutdown(wait=False, cancel_futures=True)
         if self.providers is not None:
             self.providers.close()
@@ -3292,6 +3306,10 @@ class App:
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("프록시 로그 반영 실패: %s", type(exc).__name__)
             try:
+                self.calls.tick()
+            except Exception as exc:                      # 스케줄러는 죽지 않는다
+                log.warning("GPT 요청 기록 반영 실패: %s", type(exc).__name__)
+            try:
                 self._passive_tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("statusline 반영 실패: %s", type(exc).__name__)
@@ -3302,7 +3320,9 @@ class App:
             try:
                 if self.db.touched_elsewhere():
                     self.cells.forget()
+                    self.calls.cells.forget()
                 self.cells.sync()                         # 보는 사람이 없어도 쌓인 변경 표시는 비운다
+                self.calls.cells.trim(now_i() - (TOKENS_DAYS_MAX + 1) * 86400)
                 if self.cells.trim(now_i() - 40 * 86400):
                     self._warm()                          # 다음 방문이 다시 읽기를 기다리지 않게
                 self._prebuild()
@@ -4143,9 +4163,22 @@ class App:
             return self._err(400, "bad_request", "top 은 1~1000 정수여야 합니다")
         return self._publish(("account", label, days, int(raw) if raw else 0))
 
+    def api_calls(self, query: dict) -> tuple[int, dict]:
+        """구독 프로바이더 호출 기록. provider 가 없으면 카드마다의 합계, 있으면 그 카드의 프로젝트별, 모델별 표."""
+        pid = (query.get("provider") or [None])[0]
+        if pid is not None and pid not in (*pv.GPT_SLOTS, ca.UNKNOWN):
+            return self._err(400, "bad_provider", "호출 기록이 없는 프로바이더입니다")
+        try:
+            days = int((query.get("days") or ["7"])[0])
+        except (TypeError, ValueError):
+            return self._err(400, "bad_request", "days 는 정수여야 합니다")
+        return self._publish(("calls", pid, max(1, min(days, TOKENS_DAYS_MAX))))
+
     # -- 만들어 둔 응답(published.py)
     def _version(self, name: tuple) -> tuple:
         """이 응답이 기대는 것 전부의 지금 판 번호. 하나라도 다르면 다시 만든다."""
+        if name[0] == "calls":
+            return self.calls.version(), today_str(), self.projects.rev
         rev, kind, today = self.cells.sync(), name[0], today_str()
         if kind == "history":
             return rev, today
@@ -4163,6 +4196,8 @@ class App:
     def _build(self, name: tuple) -> tuple[dict, float]:
         now, kind = now_i(), name[0]
         until: float = now + VIEW_TTL
+        if kind == "calls":
+            return self.calls.view(self.projects, name[1], name[2], lambda c: client_name(c) or "도구 모름", now), until
         if kind == "history":
             return {"ok": True, "hours": name[1], "series": self.db.history_series(name[1])}, until
         if kind == "tokens":
@@ -5016,7 +5051,7 @@ class Handler(BaseHTTPRequestHandler):
         reads = {"/api/state": app.api_state, "/api/live": app.api_live, "/api/split": app.api_split,
                  "/api/fallback": app.api_fallback, "/api/proxy": app.api_proxy, "/api/services": app.api_services,
                  "/api/history": lambda: app.api_history(query), "/api/account": lambda: app.api_account(query),
-                 "/api/tokens": lambda: app.api_tokens(query)}
+                 "/api/tokens": lambda: app.api_tokens(query), "/api/calls": lambda: app.api_calls(query)}
         if path in reads:
             try:
                 result = reads[path]()
@@ -5276,6 +5311,62 @@ def seed_fake_sessions(db: DashDB, cct: "FakeCct", path: Path, ledger_path: Path
                 fh.write(json.dumps(line) + "\n")
 
 
+# (폴더, 카드, 계정 표시, 도구, 모델, 요청 수). 폴더가 없으면 세션 기록을 남기지 않은 호출이다
+FAKE_CALLS = [("/work/.orca/bots/bot-1", "openai", "", "orca_desktop", "gpt-6.3-astra", 40),
+              ("/work/orca/workspaces/api-server/otter", "openai", "", "orca_desktop", "gpt-6.3-astra", 26),
+              ("/work/.orca/bots/bot-2", "openai", "", "codex_exec", "gpt-6.2-sol", 12),
+              ("/work/cct/dashboard", "openai", "", "codex_exec", "gpt-6.1-terra", 9),
+              ("/tmp/review", "openai", "", "codex_exec", "gpt-6.3-astra", 8),
+              ("/work/.orca/bots/bot-2", "openai-2", "pa1b2c3", "orca_desktop", "gpt-6.3-astra", 22),
+              ("/work/cct/dashboard", "openai-2", "", "codex_exec", "gpt-6.2-astra", 6),
+              ("/work/blog", "openai-2", "pa1b2c3", "codex_exec", "gpt-example-preview", 5),
+              (None, "openai-2", "pa1b2c3", "codex_exec", "gpt-6-luna", 7),
+              (None, "openai", "", "codex_exec", "gpt-6.3-astra", 14)]
+
+
+def seed_fake_calls(db: DashDB, root: Path) -> tuple[Path, Path]:
+    """픽스처 모드의 GPT 요청 기록과 codex 세션 기록(결정적 수식만, 실측 아님). 실제 형식으로 써서 같은 길로 읽는다."""
+    now, requests = now_i(), []
+    with db.write() as conn:                       # 매 기동 다시 만든다
+        for table in ("call_log", "call_sessions", "call_files", "call_windows"):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
+                conn.execute("DELETE FROM " + table)
+        conn.execute("DELETE FROM meta WHERE key = 'calls_pos'")
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    for n, (cwd, slot, mark, client, model, count) in enumerate(FAKE_CALLS):
+        sid = "00000000-0000-4000-9000-%012d" % n
+        start, gap = now - 9 * 86400 + n * 1800, 9 * 86400 // count
+        meta = {"id": sid, "session_id": sid, "cwd": cwd, "timestamp": iso(start), "creator_account_id": "fake-" + slot}
+        lines = [{"timestamp": iso(start), "type": "session_meta", "payload": meta}]
+        for q in range(count):
+            at, total = start + 5 + q * gap, 60_000 + (q * 7 + n * 3) % 9 * 14_000
+            if at > now - 60:
+                break
+            cached, out = total * 85 // 100, 700 + (q * 5 + n) % 6 * 260
+            req = {"requestId": "fake-%d-%d" % (n, q), "timestamp": at * 1000, "provider": "openai" + (mark and "-" + mark),
+                   "model": model, "servedModel": model, "clientName": client, "responseServiceTier": "default",
+                   "conversationId": hashlib.sha256(sid.encode()).hexdigest()[:32], "status": 200}
+            if q % 11 == 10:
+                req["status"] = 429                # 거절된 요청에는 토큰 기록이 없다
+            else:
+                req["usage"] = {"inputTokens": total, "cachedInputTokens": cached, "cacheReadInputTokens": cached,
+                                "cacheCreationInputTokens": 0, "outputTokens": out, "reasoningOutputTokens": out // 3,
+                                "totalTokens": total + out}
+                lines.append({"timestamp": iso(at + 20), "type": "event_msg", "payload": {
+                    "type": "token_count", "info": {"last_token_usage": {
+                        "input_tokens": total, "cached_input_tokens": cached, "output_tokens": out}},
+                    "rate_limits": {"secondary": None, "primary": {
+                        "window_minutes": 10080, "used_percent": 20.0, "resets_at": now - now % 86400 + (2 if slot == "openai-2" else 1) * 86400}}}})
+            requests.append(req)
+        if cwd:
+            (sessions / ("rollout-%d.jsonl" % n)).write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+    usage = root / "usage.jsonl"
+    usage.write_text("".join(json.dumps(x) + "\n" for x in sorted(requests, key=lambda x: x["timestamp"])), encoding="utf-8")
+    return usage, sessions
+
+
 def seed_fake_db(db: DashDB, cct: "FakeCct") -> None:
     """픽스처 모드 렌더 검증용 합성 데이터(결정적 수식만, 실측 아님).
 
@@ -5353,8 +5444,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Orca 데이터 폴더 - 봇·작업 이름을 읽기만 한다 (기본 ~/.orca, 없으면 건너뜀)")
     p.add_argument("--sources-dir", default="~/.local/share/cct-attribution",
                    help="대화 기록에 없는 요청의 출처표 폴더(<이름>/attribution.jsonl) - 읽기만 한다 (없으면 건너뜀)")
+    p.add_argument("--codex-log", default="~/.opencodex/usage.jsonl",
+                   help="opencodex 요청 기록 - GPT 카드의 상세가 읽기만 한다 (기본 ~/.opencodex/usage.jsonl, 없으면 건너뜀)")
+    p.add_argument("--codex-dir", default="~/.codex/sessions",
+                   help="codex 세션 기록 폴더 - 폴더와 토큰 수만 읽는다 (기본 ~/.codex/sessions, 없으면 건너뜀)")
     p.add_argument("--no-tokens", action="store_true",
-                   help="JSONL 토큰 스캔 비활성화")
+                   help="JSONL 토큰 스캔과 GPT 요청 기록 읽기 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
                    help="cct.sh 경로 (기본 ~/.claude/cct.sh)")
     p.add_argument("--live-file", default=None,
@@ -5416,7 +5511,7 @@ def main(argv: list[str] | None = None) -> int:
 
     state = State(args.state_file or default_state)
     db = DashDB(args.db_file or default_db)
-    fake_sessions = fake_ledger = None
+    fake_sessions = fake_ledger = fake_calls = None
     if args.fake:
         seed_fake_db(db, cct)            # type: ignore[arg-type]
         fake_sessions = Path(args.state_file or default_state).with_name("cct-sessions.fake.jsonl")
@@ -5425,6 +5520,7 @@ def main(argv: list[str] | None = None) -> int:
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
         projects = fake_projects(db, fake_sessions)
+        fake_calls = seed_fake_calls(db, fake_sessions.with_name("cct-codex.fake"))
         providers = agy = None
         if not args.no_providers:
             providers, agy = pv.FakeProviderManager(fixtures), pv.FakeAgyUsage(fixtures)
@@ -5462,6 +5558,8 @@ def main(argv: list[str] | None = None) -> int:
         proxy_config_path=None if args.fake else args.proxy_config,
         device_names=DeviceNames(fixed=FAKE_DEVICE_NAMES) if args.fake else DeviceNames(args.device_names),
         projects=projects,
+        codex_log=None if args.no_tokens else fake_calls[0] if args.fake else args.codex_log,
+        codex_dir=None if args.no_tokens else fake_calls[1] if args.fake else args.codex_dir,
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,
