@@ -6,6 +6,8 @@
   - `cct use` and `cct proxy use` answer after the proxy has applied the new account (about 0.4 s, at most about
     5 s). Before, a request started right after the answer could still go to the old account and write its prompt
     cache there. If the proxy or another connected machine has not applied the switch in time, cct says so.
+  - A switch made while the proxy was reading the previous state is no longer missed. Before, the proxy could stay on
+    the old account until the next change.
   - A 429 that arrives after the global account changed is retried on the current account, not on the first account
     in the fallback order, so it no longer overrides the account you just chose.
   - The usage probe asks for 1 output token instead of 32, and a 401 is no longer followed by a second call with

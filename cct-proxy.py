@@ -453,7 +453,9 @@ class Master:
             except (ValueError, IndexError):
                 eprint("스냅샷 JSON 오류")
                 return False
-            self._sig = self._signature()
+            # 부르기 전의 서명을 남긴다. 부른 뒤에 다시 찍으면 스냅샷을 읽은 뒤에 쓴 전환을 본 것으로 쳐서 다음 변경이
+            # 있을 때까지 놓친다. 스냅샷 자신이 파일을 만들었으면 다음 감시에서 한 번 더 부르고 멎는다.
+            self._sig = sig
             changed = self.state.apply(snap)
             if not changed and not _retry and self._content_differs(snap):
                 # cct 밖에서 지갑을 고쳐 version 은 그대로인데 내용이 다르다 - version 을 올리고 다시 읽는다.

@@ -1010,6 +1010,30 @@ def test_usage_keeps_1h_cache_write_share():
     assert sc.finish() == {"in": 1, "cw": 9}         # 나눈 값이 없으면 0 이 아니라 없음
 
 
+def test_switch_during_a_snapshot_is_not_lost(env, monkeypatch):
+    """감시가 스냅샷을 읽는 사이에 쓴 전환도 다음 감시에서 적용된다. 바뀐 것이 없으면 셸을 다시 부르지 않는다."""
+    for k, v in env.env().items():
+        monkeypatch.setenv(k, v)
+    st = cp.State()
+    mst = cp.Master({"wallet": str(env.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")}, st, cp.RequestLog(None))
+    env.cct("proxy", "use", "a")
+    mst.refresh()
+    assert st.label == "a"
+    real, calls = mst.call, []
+
+    def call(*a, **k):
+        calls.append(a)
+        r = real(*a, **k)
+        if len(calls) == 1:
+            env.cct("proxy", "use", "c")
+        return r
+    monkeypatch.setattr(mst, "call", call)
+    env.cct("proxy", "use", "b")
+    for _ in range(3):
+        mst.refresh()
+    assert st.label == "c" and len(calls) == 2
+
+
 def test_health_counts_connected_peers_behind(env, up):
     m = env.master(up)
     assert health(m["port"])["pending"] == 0
