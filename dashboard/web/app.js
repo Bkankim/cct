@@ -1859,13 +1859,25 @@ function detSessions(){
         + (open ? '<tr class="dt-sub"><td colspan="11"><div class="dt-req">'+reqTable(s.session)+'</div></td></tr>' : '');
     }).join('') + moreRow(DET.sessions.length, 'ses', 11) + '</tbody></table></div>';
 }
-// 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇
+// 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇. 대화 기록에 없는 요청은 출처의 근거 등급과 부른 봇(봇의 등급은 따로 적는다)
+var GRADES = ['실측', '추정', '모름'];
+function gradeTxt(g){ return GRADES.filter(function(k){ return g[k] !== undefined; }).map(function(k){ return k+' '+usd(g[k]); }).join(' · '); }
+function callerTxt(list){
+  var by = Object.create(null), names = [];
+  list.forEach(function(c){ if(!by[c.bot]){ by[c.bot] = {}; names.push(c.bot); } by[c.bot][c.grade] = 1; });
+  var txt = names.slice(0, 3).map(function(n){
+    var g = by[n]; return n + (g['실측'] ? (g['추정'] || g['모름'] ? '(일부 추정)' : '') : g['추정'] ? '(추정)' : '(모름)'); });
+  return txt.length ? '부른 봇 '+txt.join(', ')+(names.length > 3 ? ' 외 '+(names.length-3) : '') : '';
+}
 function projSub(r){
+  if(Object.keys(r.grades || {}).length) return [gradeTxt(r.grades), callerTxt(r.callers || [])].filter(Boolean).join(' · ');
   return [r.task].concat((r.bots || []).length ? ['띄운 봇 '+r.bots.join(', ')] : []).filter(Boolean).join(' · ');
 }
 function detProjects(){
-  var all = DET.projects, rest = all.length - HB_SHOW;
-  return hbars(all, function(r){ return r.project; }, function(){ return 'var(--bar)'; }, projSub, DET_MORE.proj ? all.length : HB_SHOW)
+  var all = DET.projects, rest = all.length - HB_SHOW, sum = {}, cost = 0;
+  all.forEach(function(r){ Object.keys(r.grades || {}).forEach(function(g){ sum[g] = (sum[g] || 0) + r.grades[g]; cost += r.grades[g]; }); });
+  return (cost ? '<p class="hint">대화 기록에 없는 요청 '+usd(cost)+'의 출처: '+gradeTxt(sum)+'</p>' : '')
+    + hbars(all, function(r){ return r.project; }, function(){ return 'var(--bar)'; }, projSub, DET_MORE.proj ? all.length : HB_SHOW)
     + (rest > 0 ? '<button class="btn sm ghost" type="button" data-more="proj">'
         + (DET_MORE.proj ? '접기' : '나머지 '+rest+'개 펼치기 ('+usd(all.slice(HB_SHOW).reduce(function(t, r){ return t+r.cost; }, 0))+')')+'</button>' : '');
 }

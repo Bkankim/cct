@@ -10,6 +10,13 @@
   now say so and name the tool. The table can be expanded past the top 8. Names come from `~/.orca` when it exists
   (read only, `--orca-dir`); without it, from paths. On the next start all transcripts are read once more to fill in
   the full path; costs do not change. New file `dashboard/projects.py` (keep it next to `server.py`).
+- **Calls without a transcript are traced to the session that made them.** The proxy log now records the session id
+  Claude Code sends (`sid`) and the parent session (`parent`). The session hook adds the parent to the base URL in a
+  session's Bash environment (`/_cct/from/<session id>`); the proxy strips it, so it is never sent to Anthropic.
+  Direct calls carry no mark and `ANTHROPIC_CUSTOM_HEADERS` is left alone. In the account detail, helper calls count
+  for their session's project and a `claude -p` that kept no transcript shows under the calling bot or workspace.
+  Older requests can be listed by source with an evidence grade from a source table (`--sources-dir`). Update the
+  proxy before the hook (`install.sh` copies both; restart the proxy). Older proxies on other machines keep working.
 - **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
   Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
   tile and strip, the server address and version, and the footer. The server still evaluates alerts and

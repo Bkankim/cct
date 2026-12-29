@@ -3432,10 +3432,20 @@ _cct_px_unset_env() {
   fi
 }
 
+# 이 셸에서 쓸 프록시 URL. claude 세션의 Bash 안이면 세션 훅이 붙인 부모 표시(/_cct/from/<세션ID>)를 지킨다.
+_cct_px_env_url() {
+  local url
+  url="$(_cct_px_url)"
+  case "${CCT_PROXY_URL:-}" in
+    "$url"/_cct/from/*) [ "${ANTHROPIC_BASE_URL:-}" != "$CCT_PROXY_URL" ] || url="$CCT_PROXY_URL" ;;
+  esac
+  builtin printf '%s\n' "$url"
+}
+
 _cct_px_shell_env() {
   local url
   if _cct_px_ready; then
-    url="$(_cct_px_url)"
+    url="$(_cct_px_env_url)"
     # 사용자가 직접 넣은 다른 BASE_URL(게이트웨이 등)은 덮지 않는다 - 비었거나 우리 표식과 같을 때만.
     if [ -z "${ANTHROPIC_BASE_URL:-}" ] || [ "${ANTHROPIC_BASE_URL:-}" = "${CCT_PROXY_URL:-}" ]; then
       export ANTHROPIC_BASE_URL="$url" CCT_PROXY_URL="$url"
@@ -3934,7 +3944,7 @@ _cct_launch_label() {
   # 응답이 없으면 아래 예전 경로(헬퍼 + 런별 폴백)가 비상구다.
   if [ -x /usr/bin/env ] && _cct_px_ready; then
     px=1
-    pxurl="$(_cct_px_url)"
+    pxurl="$(_cct_px_env_url)"
     pxlabel="$_cct_px_hlabel"
   # 헬퍼는 CCT_FALLBACK_CCT_SH(아래 run_env)로 지금 source 된 cct.sh 를 읽는다. 그 파일이 없으면 폴백을 켜지 않는다.
   elif [ -f "$fbs" ] && [ -x "$fbs" ] && [ -x /usr/bin/env ] && [ -f "${_CCT_SCRIPT_FILE:-}" ] &&
