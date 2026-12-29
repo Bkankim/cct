@@ -192,12 +192,23 @@ def test_settling_limit_does_not_add_up(app, proxied):
 
 def test_other_window_does_not_end_the_wait(app, proxied):
     # 7d 만 실린 응답이 뒤에 와도 5h 를 마지막으로 잰 때는 그대로다
-    shown = []
-    for ago, used in ((200, 0.9), (90, 0.5), (70, None)):
+    now = int(time.time())
+    probed(app, ago=200, **{"5h": window(0.9, now // 18000 * 18000 + 18000)})
+    for ago, used in ((90, 0.5), (70, None)):
         proxied(ago=ago, u5=used)
         app._proxy_tick()
-        shown.append(app.state.account("main")["usage"]["windows"]["5h"]["utilization"])
-    assert shown == [0.9, 0.9, 0.9] and "last" not in app.state.account("main")["usage"]["windows"]["5h"]
+        seen = app.state.account("main")["usage"]["windows"]["5h"]
+        assert seen["utilization"] == 0.9 and "last" not in seen
+
+
+def test_header_before_the_probe_does_not_hide_one_after_it(app, proxied):
+    # 직접 조회(50%) 앞의 90% 헤더가 뒤에 온 70% 헤더를 가리지 않는다
+    now = int(time.time())
+    proxied(ago=30, u5=0.9)
+    probed(app, ago=20, **{"5h": window(0.5, now // 18000 * 18000 + 18000)})
+    proxied(ago=10, u5=0.7)
+    app._proxy_tick()
+    assert app.state.account("main")["usage"]["windows"]["5h"]["utilization"] == 0.7
 
 
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):

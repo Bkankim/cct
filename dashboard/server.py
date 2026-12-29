@@ -1062,7 +1062,7 @@ class DashDB:
             " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
             "      + COALESCE(p.cache_write, 0)) > 0 AND p.sid = ? ORDER BY p.at", (label, since, session))
 
-    def proxy_latest(self, since: int) -> dict[str, tuple]:
+    def proxy_latest(self, since: int, asked: dict[str, int] | None = None) -> dict[str, tuple]:
         """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7). at 은 마지막 헤더의 시각,
         at5 와 at7 은 고른 값을 잰 때, last5 와 last7 은 그 창이 실린 마지막 헤더의 시각이다(한쪽 창만 실린 응답도 있다).
 
@@ -1070,6 +1070,7 @@ class DashDB:
         새 값을 덮어 임계 근처에서 알림이 켜졌다 꺼지기를 되풀이한다. 그래서 헤더를 받은 시각(at - dur_ms) 순으로
         보고, 동시에 떠 있던 요청끼리 값이 조금씩 어긋나는 것은 같은 창의 UTIL_SETTLE_SEC 안 최고값으로 고른다
         (한 창 안에서 사용률은 줄지 않는다).
+        asked: 라벨별로 직접 물어 답을 받은 때. 그보다 먼저 잰 줄은 고르기 전에 뺀다 - 옛 최고값이 그 뒤의 값을 가리지 않게.
         """
         with self._lock:
             rows = self.conn.execute(
@@ -1077,7 +1078,8 @@ class DashDB:
                 " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY 2, at", (since,)).fetchall()
         by_label: dict[str, list[tuple]] = {}
         for row in rows:
-            by_label.setdefault(row[0], []).append(row[1:])
+            if int(row[1]) >= (asked or {}).get(row[0], 0):
+                by_label.setdefault(row[0], []).append(row[1:])
 
         def settle(seen: list[tuple]) -> tuple:
             seen = [x for x in seen if x[1] is not None]
@@ -3557,7 +3559,9 @@ class App:
             self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
             known = {e["label"] for e in (entries or self.snapshot(lazy=True)[2]) if e["has_token"]}
             moved = aged = False
-            for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7) in self.db.proxy_latest(now_i() - LIVE_STALE_SEC).items():
+            asked = {label: self.state.account(label).get("full_at", 0) for label in known}
+            latest = self.db.proxy_latest(now_i() - LIVE_STALE_SEC, asked)
+            for label, (_at, u5, u7, r5, r7, s5, s7, at5, at7, last5, last7) in latest.items():
                 if label not in known:
                     continue
                 windows = {key: {"utilization": u, "reset": r, "at": at, "last": last,
