@@ -3352,7 +3352,7 @@ class App:
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
         self.agy = agy                        # AgyUsage | None (로컬 agy CLI 로 읽는 사용량)
         self._agy_logged: str | None = None   # 마지막으로 로그에 남긴 agy 오류 코드
-        self.boot = os.urandom(6).hex()       # 이 서버의 이름. 다시 뜨면 번호(seq)가 0 부터라 화면이 견주지 않게 한다
+        self.boot = "%016x" % time.time_ns()              # 띄운 때. 화면이 어느 서버가 더 새로 떴는지 견준다
         self.pulse = pb.Pulse()               # 보이는 값이 바뀔 때마다 오른다. 화면은 /api/watch 로 기다린다
         self._active_at = float("-inf")       # 누가 화면을 쓰고 있다고 마지막으로 알린 시각(단조)
         self._prefetch: dict[str, list] = {}  # 칸 -> [마지막 시도(단조), 이어진 실패 수]

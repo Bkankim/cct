@@ -128,7 +128,7 @@ const CASES = {
   async poll_behind(){                   // 먼저 떠난 읽기가 밀어 준 답보다 늦게 온다. 서버가 다시 떴으면 번호가 작아도 받는다
     put(ST, at(4, 'a')); await boot(); hold.add(ST); await poll(); await tell(at(5, 'b')); await free(ST); const after = look();
     await tell(at(0, 'c', null, 'two')); const restarted = look();
-    put(ST, at(9, 'a')); await poll(); return {after, restarted, gone: look()};       // 다시 뜨기 전 서버의 늦은 답
+    put(ST, at(9, 'a', null, 'some')); await poll(); return {after, restarted, gone: look()};       // one 과 two 사이에 떴던 서버의 늦은 답
   },
   async push_lost(){                     // 끊기면 갈수록 뜸하게 다시 걸고, 바뀐 것 없이 바로 온 답에도 쉬지 않고 묻지 않는다
     put(ST, at(1, 'a')); await boot(); await lose(); const w = waits.length; await poll(); const early = waits.length - w;

@@ -261,11 +261,10 @@ function toView(st){
 
 // 받은 상태를 화면의 것으로 삼는다. 같은 서버가 더 늦게 만든 상태를 이미 보이고 있으면 버리고 false -
 // 폴링, 밀어 준 답, 단추의 응답이 서로 앞질러 와도 옛 값이 새 값을 덮지 않는다.
-var GONE = {};                                       // 다시 뜨기 전 서버의 이름. 그 서버의 늦은 답도 옛 답이다
 function accept(st){
   if(RAW && RAW.server && st.server){
-    if(RAW.server.boot === st.server.boot ? RAW.seq > st.seq : GONE[st.server.boot]) return false;
-    if(RAW.server.boot !== st.server.boot) GONE[RAW.server.boot] = true;
+    var a = RAW.server.boot, b = st.server.boot;       // 서버를 띄운 때(자릿수가 같은 16진수). 앞서 떴던 서버의 늦은 답도 옛 답이다
+    if(a === b ? RAW.seq > st.seq : a > b) return false;
   }
   RAW = st; S = toView(st);
   return true;
