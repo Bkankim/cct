@@ -3034,9 +3034,19 @@ class State:
                     new = {k: w for k, w in new.items() if w["at"] >= usage_at}
                 # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
                 whole = acc.get("full_at", 0 if old.get("source") else usage_at)
-                # 같은 초에 잰 둘은 나중에 온 것을 쓴다. 값까지 같으면 바뀐 것이 없다
-                new = {k: w for k, w in new.items() if k not in seen and w["at"] >= whole or k in seen and (seen[k].get("at", 0) < w["at"]
-                       or seen[k].get("at") == w["at"] and seen[k].get("utilization") != w.get("utilization"))}
+
+                def wins(key: str, w: dict) -> bool:
+                    was = seen.get(key)
+                    if was is None:
+                        return w["at"] >= whole
+                    had, more = was.get("at", 0), (w.get("utilization") or 0) - (was.get("utilization") or 0)
+                    if w["at"] == had:
+                        return more != 0             # 같은 초면 나중에 온 것. 값까지 같으면 바뀐 것이 없다
+                    # 함께 떠 있던 요청 가운데 먼저 잰 높은 값이 늦게 적히기도 한다. 같은 창에서 사용률은 줄지 않으므로
+                    # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
+                    return w["at"] > had or (more > 0 and had > whole and had - w["at"] <= UTIL_SETTLE_SEC
+                                             and w.get("reset") == was.get("reset"))
+                new = {k: w for k, w in new.items() if wins(k, w)}
                 if not new:
                     return None
                 merged = {**old, **usage, "windows": {**(old.get("windows") or {}), **seen, **new}}

@@ -84,6 +84,7 @@ def test_older_header_does_not_cover_newer_probe(app):
 
 def test_failed_probe_keeps_value_measured_after_it_left(app):
     now = int(time.time())
+    probed(app, ago=100)
     fail = {"label": "main", "state": "no_response", "windows": None}
     app.state.observe("main", {**ok(**{"5h": window(0.5, now + 100)}), "source": "proxy"}, now - 2, partial=True)
     assert app.state.observe("main", fail, now - 30) is None
@@ -138,6 +139,22 @@ def test_settled_value_keeps_its_own_time():
         db.proxy_add([srv.proxy_row({"ts": at, "label": "main", "rid": "s%d" % n, "status": 200, "u5h": u, "r5h": now + 900})])
     got = db.proxy_latest(now - 600)["main"]
     assert got[1] == 0.8 and got[-2] == now - 4
+
+
+def test_higher_header_logged_late_still_counts(app, proxied):
+    # 먼저 잰 80% 응답이 오래 걸려, 뒤에 잰 75% 보다 늦게 적힌다. 같은 창에서 사용률은 줄지 않는다
+    shown = lambda: app.state.account("main")["usage"]["windows"]["5h"]["utilization"]         # noqa: E731
+    proxied(ago=10, u5=0.75)
+    app._proxy_tick()
+    proxied(ago=1, dur_ms=30_000, u5=0.80)
+    app._proxy_tick()
+    assert shown() == 0.80
+    # 그 사이에 직접 조회한 값은 더 옛 헤더가 덮지 못한다
+    now = int(time.time())
+    reset = app.state.account("main")["usage"]["windows"]["5h"]["reset"]
+    app.state.observe("main", ok(**{"5h": window(0.6, reset)}), now - 5)
+    late = {**ok(**{"5h": window(0.8, reset)}), "source": "proxy"}
+    assert app.state.observe("main", late, now - 20, partial=True) is None and shown() == 0.6
 
 
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):
