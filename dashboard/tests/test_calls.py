@@ -345,9 +345,10 @@ def test_big_file_is_read_in_pieces(w, monkeypatch):
     monkeypatch.setattr(ca, "CHUNK", 2000)
     w.write(*(w.line() for _ in range(40)))
     w.calls.ingest()
-    assert w.view(ca.UNKNOWN)["source"]["state"] == "reading"
+    assert w.calls.state == "reading"
     for _ in range(40):
         w.calls.ingest()
+    w.calls._sessions_quietly()
     v = w.view(ca.UNKNOWN)
     assert v["source"]["state"] == "ok" and v["summary"]["requests"] == 40
 
@@ -507,6 +508,17 @@ def test_answer_written_after_the_scan_is_found(w, monkeypatch):
     w.calls.tick()
     w.calls._thread.join()
     assert requests(w)["openai"] == 1
+
+
+def test_first_seconds_are_reading_not_zero(w):
+    """뜬 직후 세션 기록을 훑기 전에는 "이어진 요청 0건"이 아니라 읽는 중이다."""
+    w.write(w.line(sid="a"))
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.calls.ingest()
+    before = w.calls.version()
+    assert w.view(None)["source"]["state"] == "reading"
+    w.read()
+    assert w.view(None)["source"]["state"] == "ok" and w.calls.version() != before
 
 
 def test_missing_session_folder_is_looked_for_again(w):
@@ -708,12 +720,14 @@ def test_card_line(w, tmp_path):
     empty = w.view(None)
     linked(w, ("a", "openai", W1, None))
     full = w.view(None)
-    part, none, odd = (json.loads(json.dumps(x)) for x in (full, full, empty))
+    part, none, odd, early = (json.loads(json.dumps(x)) for x in (full, full, empty, empty))
+    early["source"].update(state="reading")
     part["totals"]["openai"]["unread"] = 1
     none["totals"]["openai"].update(unread=1, input=0, cache_read=0, output=0, cost=0)
     odd["source"].update(state="ok", bad_lines=3)
     cards = html(tmp_path, cards=[[empty, card], [full, card], [full, dict(card, id="openai-2")], [None, card],
-                                  [part, card], [none, card], [odd, card]])["cards"]
+                                  [part, card], [none, card], [odd, card], [early, card]])["cards"]
+    assert "7일 API 환산 읽는 중" in text(cards.pop())
     assert "$0.01 (못 읽은 것 있음)" in text(cards[4])
     assert all("7일 API 환산 못 읽음" in text(c) for c in cards[5:])
     assert "7일 API 환산 못 읽음" in text(cards[0])

@@ -1531,15 +1531,16 @@ function pcTrouble(src){
   if(src.state === 'missing') return 'opencodex 요청 기록 파일을 찾지 못했습니다.'+last;
   if(src.state === 'unreadable') return 'opencodex 요청 기록을 읽지 못했습니다.'+last;
   if(src.state === 'off') return '요청 기록 읽기가 꺼져 있습니다(--no-tokens).'+last;
-  if(src.state === 'reading') return '기록을 처음부터 읽는 중입니다. 숫자가 아직 다 차지 않았습니다.';
+  if(src.state === 'reading') return '기록을 읽는 중입니다. 숫자가 아직 다 차지 않았습니다.';
   return src.sessions_ok ? '' : 'codex 세션 기록을 읽지 못해 새 요청의 봇과 작업 이름, 계정을 잇지 못했습니다.';
 }
 // 카드의 한 줄: 최근 7일 API 환산
 function pcCardLine(id){
   if(!PC_SUMS) return '';
-  var t = PC_SUMS.totals[id], src = PC_SUMS.source, v;
-  if(!src.since) v = (src.state === 'ok' || src.state === 'reading') && !src.bad_lines ? '기록 없음' : '못 읽음';
-  else if(!t || PC_SUMS.linked.indexOf(id) < 0) v = '이어진 기록 없음';
+  var t = PC_SUMS.totals[id], src = PC_SUMS.source, tied = t && PC_SUMS.linked.indexOf(id) >= 0, v;
+  if(src.state === 'reading' && !tied) v = '읽는 중';
+  else if(!src.since) v = src.state === 'ok' && !src.bad_lines ? '기록 없음' : '못 읽음';
+  else if(!tied) v = '이어진 기록 없음';
   else v = pcBrief(t, src);
   return '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>'+v+'</b></span>';
 }

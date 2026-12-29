@@ -138,7 +138,8 @@ def parse_line(raw: bytes) -> tuple | None:
             used = "est" if rough or d.get("cacheProvenance") in ("synthesized", "unknown") else "ok"
         except ValueError:
             used = "bad"
-    # 요청 번호도 남의 글이라 해시로만 남긴다(메일이 들어 있거나 앞부분만 같을 수 있다)
+    # 요청 번호도 남의 글이라 해시로만 남긴다(메일이 들어 있거나 앞부분만 같을 수 있다).
+    # 해시로 만들 수 없는 글자(짝 없는 서로게이트)의 UnicodeEncodeError 도 ValueError 라 _read 가 그 줄만 못 읽은 줄로 센다
     return ("ocx:" + digest(rid), GPT, ts // 1000, hit[1] or (label if MARK_RE.match(label) else ""),
             text("conversationId"), text("clientName", "client"), text("servedModel", "resolvedModel", "model") or "?",
             text("responseServiceTier"), used, *tok)
@@ -212,6 +213,7 @@ class CallLog:
         self._cards: list[tuple] | None = None
         self._convs: dict[str, tuple] | None = None    # 대화 -> (세션, 폴더)
         self._behind = self.sessions_dir is not None   # 세션 기록을 다시 볼 까닭이 있다
+        self._scanned = self.sessions_dir is None      # 뜬 뒤 세션 기록을 한 번은 훑었다. 그 전의 "계정 모름"은 아직 모르는 것이다
         self._late_until = 0.0                         # 새 요청의 응답 줄은 늦게 적힐 수 있어 이때까지는 계속 본다
         self._read_sessions_at = 0.0
         self._thread: threading.Thread | None = None
@@ -350,6 +352,7 @@ class CallLog:
             if not self._closed:
                 self.sessions_ok = False
                 log.warning("codex 세션 기록을 읽지 못함: %s", type(exc).__name__)
+        self._scanned = True
         self._behind = self._behind or not self.sessions_ok        # 못 연 것은 열릴 때까지 다시 본다
         self._read_sessions_at = time.monotonic()
 
@@ -518,8 +521,11 @@ class CallLog:
         return self._links.get(("mark", mark) if mark else ("win", win), UNKNOWN)
 
     # -- 화면
+    def _shown(self) -> str:
+        return "reading" if self.state == "ok" and not self._scanned else self.state
+
     def version(self) -> tuple:
-        return (self.cells.sync(), self.cells.names_rev, self.links_rev, self.state, self.sessions_ok,
+        return (self.cells.sync(), self.cells.names_rev, self.links_rev, self._shown(), self.sessions_ok,
                 tuple(c[0] for c in self._cards or ()))
 
     def _place(self, projects: Any, conv: str, client: str, at: int, tool: Callable[[str], str]) -> dict:
@@ -533,7 +539,7 @@ class CallLog:
     def _source(self, usage: Any, since: int, until: int) -> dict:
         oldest = self.db.read("SELECT MIN(at) FROM call_log WHERE kind = ?", (GPT,))[0][0]
         lost = sum(a[0] for a in usage("?").span(since, until).values())
-        return {"state": self.state, "read_at": self.read_at, "since": oldest, "bad_lines": lost,
+        return {"state": self._shown(), "read_at": self.read_at, "since": oldest, "bad_lines": lost,
                 "sessions_ok": self.sessions_ok}
 
     def view(self, projects: Any, pid: str | None, days: int, tool: Callable[[str], str], now: int) -> dict:
