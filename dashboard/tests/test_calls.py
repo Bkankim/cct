@@ -161,6 +161,7 @@ def test_other_providers_are_left_out(w):
     {"inputTokens": 100, "cachedInputTokens": 400, "outputTokens": 5},                # 입력에 캐시가 안 들어 있다
     {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 5, "reasoningOutputTokens": 9},
     {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 5, "totalTokens": 400},
+    {"inputTokens": 1 << 63, "cachedInputTokens": 0, "outputTokens": 0},              # DB 에 넣을 수 없는 수
     {"input_tokens": 100}, [], "x"])
 def test_changed_token_fields_are_unread_not_zero(w, usage):
     w.write(w.line(usage=usage))
@@ -268,6 +269,53 @@ def test_rotated_file_keeps_its_unread_tail(w):
     assert w.view(ca.UNKNOWN)["summary"]["requests"] == 4
 
 
+def test_two_rotations_while_closed(w):
+    seg = w.tmp / "usage-segments"
+    seg.mkdir()
+    w.write(w.line())
+    w.calls.ingest()
+    for n in range(2):
+        w.write(w.line(), w.line())
+        os.replace(w.log, seg / ("%d.pending.jsonl" % n))
+        os.utime(seg / ("%d.pending.jsonl" % n), (NOW + n, NOW + n))
+    w.write(w.line())
+    again = w.open()
+    again.ingest()
+    assert w.view(ca.UNKNOWN, calls=again)["summary"]["requests"] == 6
+
+
+def test_same_size_replacement_is_noticed(w):
+    a, b = w.line(), w.line()
+    w.write(a)
+    w.calls.ingest()
+    w.write(b, mode="w")
+    os.utime(w.log, (NOW + 5, NOW + 5))
+    w.calls.ingest()
+    assert w.view(ca.UNKNOWN)["summary"]["requests"] == 2
+
+
+def test_corrected_request_moves_and_loses_its_old_link(w):
+    linked(w, ("a", "openai", W1, None))
+    fixed = w.line(at=NOW - 3 * DAY, sid="b", i=777)
+    fixed["requestId"] = "req-1"
+    w.view()
+    w.write(fixed)
+    w.calls.ingest()
+    assert requests(w) == {"openai": 0, "openai-2": 0, ca.UNKNOWN: 1}
+
+
+def test_reread_touches_only_what_changed(w):
+    old = [w.line(at=NOW - n * HOUR) for n in range(1, 30)]
+    w.write(*old)
+    w.calls.ingest()
+    w.view(ca.UNKNOWN)
+    before = w.calls.cells.loads
+    (w.tmp / "new").write_text("".join(json.dumps(x) + "\n" for x in [*old, w.line()]), encoding="utf-8")
+    os.replace(w.tmp / "new", w.log)
+    w.calls.ingest()
+    assert w.view(ca.UNKNOWN)["summary"]["requests"] == 30 and w.calls.cells.loads == before + 1
+
+
 def test_restart_continues_from_the_saved_place(w):
     w.write(w.line(), w.line())
     w.calls.ingest()
@@ -352,7 +400,7 @@ def test_conflicting_evidence_is_unknown(w):
 
 
 def test_window_with_two_makers_is_not_used(w):
-    linked(w, ("a", "openai", W3, "acct-one"), ("b", "openai", W3, "acct-two"))
+    linked(w, ("a", "openai", W1, "acct-one"), ("b", "openai", W1, "acct-other"))       # 카드가 본 창이어도
     assert requests(w)[ca.UNKNOWN] == 2
 
 
@@ -414,19 +462,50 @@ def test_child_session_counts_for_its_root(w):
     assert w.view(ca.UNKNOWN)["projects"][0]["project"] == "helper bot"
 
 
-def test_fresh_answers_wait_for_their_request(w):
+@pytest.mark.parametrize("late", [5, 300])
+def test_answer_waits_for_its_request(w, late):
     """응답이 세션 기록에 먼저 적히고 요청 기록이 뒤따라와도 잇는다."""
     w.write(w.line(at=NOW - HOUR, sid="other"))
-    w.session("a", "/work/a", [(time.time() + 5, 1000, 400, 50, W1)])
+    w.session("a", "/work/a", [(time.time() - late, 1000, 400, 50, W1)])
     w.read()
-    w.write(w.line(at=NOW, sid="a"))
+    assert w.calls._behind                                 # 다음 번에 다시 본다
+    w.write(w.line(at=NOW - late - 20, sid="a"))
     w.calls.ingest()
-    settle, ca.SETTLE = ca.SETTLE, -60
-    try:
-        w.calls.read_sessions()
-    finally:
-        ca.SETTLE = settle
+    w.calls.read_sessions()
     assert requests(w)["openai"] == 1
+
+
+def test_half_written_answer_waits(w):
+    w.write(w.line(sid="a"))
+    f = w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    whole = f.read_bytes()
+    f.write_bytes(whole[:-30])
+    w.read()
+    assert w.calls._behind and requests(w)["openai"] == 0
+    f.write_bytes(whole)
+    w.calls.read_sessions()
+    assert requests(w)["openai"] == 1
+
+
+def test_twin_requests_are_not_guessed(w):
+    """토큰 수까지 같은 두 요청이면 어느 쪽의 응답인지 모른다."""
+    w.write(w.line(sid="a"), w.line(sid="a", at=NOW - HOUR + 10))
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1), (NOW - HOUR + 40, 1000, 400, 50, W2)])
+    w.read()
+    assert requests(w)[ca.UNKNOWN] == 2
+
+
+def test_links_and_locked_session_files(w):
+    w.write(w.line(sid="a"))
+    secret = w.tmp / "auth.json"
+    secret.write_text(json.dumps({"payload": {"id": "a", "session_id": "a", "cwd": "/work/.orca/bots/helper"}}) + "\n")
+    (w.sessions / "link.jsonl").symlink_to(secret)
+    w.read()
+    assert w.view(ca.UNKNOWN)["projects"][0]["kind"] == "nolog"       # 링크는 열지 않았다
+    if os.name == "posix" and os.geteuid():
+        w.session("b", "/work/a").chmod(0)
+        w.calls._sessions_quietly()
+        assert w.view()["source"]["sessions_ok"] is False
 
 
 def test_odd_session_files_are_skipped(w):
@@ -442,6 +521,7 @@ def test_odd_session_files_are_skipped(w):
 # ---------------------------------------------------------------- 응답과 새는 것
 
 def test_nothing_private_is_stored_or_sent(w):
+    w.write(w.line(sid="x", clientName="someone@example.com", model="someone@example.com"))
     w.write(w.line(sid="sess-private", prompt="PRIVATE words", email="someone@example.com", accountEmail="someone@example.com"))
     f = w.session("sess-private", "/work/orca/workspaces/shop/otter", [(NOW - HOUR + 30, 1000, 400, 50, W1)], "acct-one")
     with open(f, "a", encoding="utf-8") as fh:
@@ -554,7 +634,7 @@ def test_page_says_why_it_has_no_numbers(w, tmp_path, state, words):
     data = w.view()
     data["source"]["state"] = state
     page = text(html(tmp_path, pages=[{"id": "openai", "data": data}])["pages"][0])
-    assert words in page and "$0.00" not in page
+    assert words in page and "$0.00" not in page and "입력 0" not in page
 
 
 @needs_node
@@ -564,7 +644,14 @@ def test_card_line(w, tmp_path):
     empty = w.view(None)
     linked(w, ("a", "openai", W1, None))
     full = w.view(None)
-    cards = html(tmp_path, cards=[[empty, card], [full, card], [full, dict(card, id="openai-2")], [None, card]])["cards"]
+    part, none, odd = (json.loads(json.dumps(x)) for x in (full, full, empty))
+    part["totals"]["openai"]["unread"] = 1
+    none["totals"]["openai"].update(unread=1, input=0, cache_read=0, output=0, cost=0)
+    odd["source"].update(state="ok", bad_lines=3)
+    cards = html(tmp_path, cards=[[empty, card], [full, card], [full, dict(card, id="openai-2")], [None, card],
+                                  [part, card], [none, card], [odd, card]])["cards"]
+    assert "$0.01 (못 읽은 것 있음)" in text(cards[4])
+    assert all("7일 API 환산 못 읽음" in text(c) for c in cards[5:])
     assert "7일 API 환산 못 읽음" in text(cards[0])
     assert "7일 API 환산 $0.01" in text(cards[1]) and 'href="#/provider/openai"' in cards[1]
     assert "이어진 기록 없음" in text(cards[2])

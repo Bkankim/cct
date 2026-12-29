@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from datetime import datetime
@@ -31,10 +32,11 @@ GPT = "openai"
 UNKNOWN = GPT + "-unknown"          # 카드로 잇지 못한 요청이 모이는 자리의 id
 GPT_RE = re.compile(r"^(?:openai|chatgpt|openai-multi)(?:-(?:main|(p[0-9a-f]{6})))?$")
 MARK_RE = re.compile(r"^p[0-9a-f]{6}$")
+NAME_RE = re.compile(r"^[\w.:/+ -]{1,80}$")       # 모델, 도구, 등급 이름. 메일처럼 생긴 글은 남기지 않는다
 CHUNK = 32 << 20                    # 한 번에 이어 읽는 양 - 첫 적재가 다른 일을 오래 막지 않게 나눠 읽는다
 TAIL = 8192                         # 읽은 자리 바로 앞의 이만큼이 그대로여야 이어 읽는다(한 줄보다 길어 요청 번호가 든다)
 SESSIONS_GAP = 30                   # 세션 기록을 다시 훑는 최소 간격(초)
-SETTLE = 30                         # 이보다 새로운 응답은 요청 기록이 아직 안 왔을 수 있어 다음에 읽는다
+LATE = 900                          # 짝이 될 요청이 아직 없는 응답을 기다리는 한도(초)
 MATCH_BACK = 7200                   # 응답 시각에서 요청 시작까지 거슬러 볼 한도(초)
 FIRST_CALL = 600                    # 세션을 만든 계정으로 볼 첫 요청의 한도(세션 시작부터 초)
 WEEK_MIN = 10080
@@ -84,7 +86,7 @@ def digest(text: str) -> str:
 
 
 def _num(v: Any) -> int:
-    if type(v) is not int or v < 0:
+    if type(v) is not int or not 0 <= v < 1 << 40:
         raise ValueError("토큰 수가 아님")
     return v
 
@@ -120,11 +122,12 @@ def parse_line(raw: bytes) -> tuple | None:
     if not hit:
         return None
     rid, ts = d.get("requestId"), d.get("timestamp")
-    if not (isinstance(rid, str) and rid and type(ts) is int and ts > 0):
+    if not (isinstance(rid, str) and rid and type(ts) is int and 0 < ts < 1 << 43):
         raise ValueError("요청 번호나 시각 없음")
 
     def text(*names: str) -> str:
-        return next((d[n][:80] for n in names if isinstance(d.get(n), str) and d[n]), "")
+        got = next((d[n] for n in names if isinstance(d.get(n), str) and d[n]), "")
+        return got if NAME_RE.match(got) else "?" if got else ""
 
     label = text("accountLogLabel")
     usage, used, tok = d.get("usage"), "none", (0, 0, 0, 0)
@@ -198,6 +201,7 @@ class CallLog:
                 conn.execute(sql)
         self.cells = cells.CallCells(db, price)
         self._pos = json.loads(db.meta_get("calls_pos") or "null") or {"ino": 0, "pos": 0, "tail": ""}
+        self._same: tuple | None = None               # 다 읽은 파일의 (번호, 크기, 고친 시각)
         self.state = "ok" if self.path else "off"      # ok | reading | missing | unreadable | off
         self.read_at: int | None = None
         self.sessions_ok = True
@@ -241,6 +245,8 @@ class CallLog:
         """
         assert self.path is not None
         try:
+            if self.path.is_symlink():
+                raise PermissionError("링크는 따라가지 않는다")
             fh = open(self.path, "rb")
         except FileNotFoundError:
             self.state = "missing"
@@ -249,34 +255,40 @@ class CallLog:
             self.state = "unreadable"
             return 0
         with fh:
-            st, at = os.fstat(fh.fileno()), self._pos
-            if at["ino"] == st.st_ino and at["pos"] == st.st_size:
+            st, count = os.fstat(fh.fileno()), 0
+            same = (st.st_ino, st.st_size, st.st_mtime_ns)
+            if same == self._same and self.state != "reading":
                 self.state, self.read_at = "ok", int(time.time())
                 return 0
-            count = 0
-            if at["ino"] != st.st_ino:
-                old = self._rotated(at["ino"])
-                if old is not None:
-                    try:
-                        with open(old, "rb") as rest:
-                            count += self._read(rest, at["ino"])
-                    except OSError as exc:
-                        log.warning("회전한 GPT 요청 기록을 읽지 못함: %s", type(exc).__name__)
-                    if self.state == "reading":
-                        return count               # 옛 파일이 남았다 - 다음 번에 이어 읽는다
-            return count + self._read(fh, st.st_ino)
+            for old in self._rotated() if self._pos["ino"] != st.st_ino else ():
+                try:
+                    with open(old, "rb") as rest:
+                        count += self._read(rest)
+                except OSError as exc:
+                    log.warning("회전한 GPT 요청 기록을 읽지 못함: %s", type(exc).__name__)
+                if self.state == "reading":
+                    return count                   # 옛 파일이 남았다 - 다음 번에 이어 읽는다
+            count += self._read(fh)
+            self._same = same
+            return count
 
-    def _rotated(self, ino: int) -> Path | None:
-        for f in self.path.parent.glob("usage-segments/*.jsonl") if ino else ():       # type: ignore[union-attr]
+    def _rotated(self) -> list[Path]:
+        """이름만 바뀐 옛 파일들, 오래된 것부터. 전에 읽던 파일이 그 안에 있으면 그것부터다(그 앞은 다 읽었다)."""
+        found = []
+        for f in self.path.parent.glob("usage-segments/*.jsonl"):       # type: ignore[union-attr]
             try:
-                if f.stat().st_ino == ino:
-                    return f
+                st = f.lstat()
             except OSError:
                 continue
-        return None
+            if stat.S_ISREG(st.st_mode):
+                found.append((st.st_mtime_ns, st.st_ino, f))
+        found.sort()
+        start = next((n for n, x in enumerate(found) if x[1] == self._pos["ino"]), 0)
+        return [x[2] for x in found[start:]]
 
-    def _read(self, fh: Any, ino: int) -> int:
-        size, start = os.fstat(fh.fileno()).st_size, self._pos["pos"] if self._pos["ino"] == ino else 0
+    def _read(self, fh: Any) -> int:
+        st = os.fstat(fh.fileno())
+        ino, size, start = st.st_ino, st.st_size, self._pos["pos"] if self._pos["ino"] == st.st_ino else 0
 
         def tail(pos: int) -> str:
             fh.seek(max(0, pos - TAIL))
@@ -307,58 +319,68 @@ class CallLog:
         return count
 
     def _save(self, rows: list[tuple], pos: dict) -> None:
+        """새 줄과 달라진 줄만 쓰고, 그 칸만 다시 읽게 한다. 고쳐진 요청은 전에 이은 창도 버린다."""
+        ats: set[int] = set()
         with self.db.write() as conn:
-            before = conn.total_changes
-            conn.executemany(
-                "INSERT INTO call_log (%s) VALUES (%s) ON CONFLICT(uniq) DO UPDATE SET %s WHERE %s" % (
-                    ", ".join(ROW), ", ".join("?" * len(ROW)), ", ".join("%s=excluded.%s" % (c, c) for c in ROW[2:]),
-                    " OR ".join("call_log.%s IS NOT excluded.%s" % (c, c) for c in ROW[2:])), rows)
-            new = conn.total_changes != before
+            for row in rows:
+                old = conn.execute("SELECT %s FROM call_log WHERE uniq = ?" % ", ".join(ROW), row[:1]).fetchone()
+                if old != row:
+                    conn.execute("INSERT OR REPLACE INTO call_log (%s) VALUES (%s)" % (
+                        ", ".join(ROW), ", ".join("?" * len(ROW))), row)
+                    ats.update((row[2], old[2]) if old else (row[2],))
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('calls_pos', ?)", (json.dumps(pos),))
         self._pos = pos
-        if new:
-            self.cells.note(r[2] for r in rows)
+        if ats:
+            self.cells.note(ats)
             self._behind = self.sessions_dir is not None
 
     # -- 세션 기록
     def _sessions_quietly(self) -> None:
         try:
-            self.read_sessions()
-            self.sessions_ok = True
+            self.sessions_ok = self.read_sessions()
         except Exception as exc:                   # 남의 파일이라 무엇이 들어 있을지 모른다
             if not self._closed:
                 self.sessions_ok = False
                 log.warning("codex 세션 기록을 읽지 못함: %s", type(exc).__name__)
         self._read_sessions_at = time.monotonic()
 
-    def read_sessions(self) -> None:
-        """새로 붙은 세션 기록에서 폴더와 주간 창만 읽는다. 대화 내용은 해석하지도 남기지도 않는다."""
+    def read_sessions(self) -> bool:
+        """새로 붙은 세션 기록에서 폴더와 주간 창만 읽는다. 대화 내용은 해석하지도 남기지도 않는다. 못 연 것이 있으면 False."""
         since = self.db.read("SELECT MIN(at) FROM call_log WHERE kind = ?", (GPT,))[0][0]
         if self.sessions_dir is None or since is None:
-            return
+            return True
+        lost = 0
         known = {path: rest for path, *rest in self.db.read("SELECT path, ino, pos, conv FROM call_files")}
-        settled = time.time() - SETTLE
         for f in sorted(self.sessions_dir.rglob("*.jsonl")):
             if self._closed:
-                return
+                return True
             try:
-                st = f.stat()
+                st = f.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue                       # 링크는 따라가지 않는다 - 다른 파일(인증 등)을 가리킬 수 있다
                 ino, pos, conv = known.get(str(f), (0, 0, None))
                 if st.st_mtime < since or (ino == st.st_ino and pos == st.st_size):
                     continue
                 if ino != st.st_ino or pos > st.st_size:
                     pos, conv = 0, None
                 with open(f, "rb") as fh:
-                    self._read_session(f, fh, st.st_ino, pos, conv, settled)
-            except OSError:
+                    self._read_session(f, fh, st, pos, conv)
+            except FileNotFoundError:
                 continue
+            except OSError:
+                lost += 1
         self.relink()
+        if lost and self.sessions_ok:
+            log.warning("codex 세션 기록 %d개를 열지 못함", lost)
+        return not lost
 
-    def _read_session(self, path: Path, fh: Any, ino: int, pos: int, conv: str | None, settled: float) -> None:
+    def _read_session(self, path: Path, fh: Any, st: os.stat_result, pos: int, conv: str | None) -> None:
+        now = time.time()
         session, seen = None, []
         if not pos:
             raw = fh.readline()
             if not raw.endswith(b"\n"):
+                self._behind = self._behind or now - st.st_mtime < LATE      # 쓰는 중이다 - 다음에 다시 본다
                 return
             pos = len(raw)
             try:
@@ -373,14 +395,12 @@ class CallLog:
         fh.seek(pos)
         for raw in fh:
             if not raw.endswith(b"\n"):
+                self._behind = self._behind or now - st.st_mtime < LATE
                 break
-            got = _response(raw) if b'"token_count"' in raw else None
-            if got and got[0] > settled:
-                self._behind = True
-                break
-            pos += len(raw)
+            got = _response(raw) if conv and b'"token_count"' in raw else None
             if got:
-                seen.append(got)
+                seen.append((pos, *got))
+            pos += len(raw)
         ats = []
         with self.db.write() as conn:
             if session:
@@ -388,16 +408,19 @@ class CallLog:
                     "INSERT INTO call_sessions (conv, kind, sid, cwd, started, creator, root) VALUES (?, ?, ?, ?, ?, ?, ?)"
                     " ON CONFLICT(conv) DO UPDATE SET sid=excluded.sid, cwd=excluded.cwd, started=excluded.started,"
                     " creator=excluded.creator, root=excluded.root WHERE excluded.root > call_sessions.root", session)
-            for at, total, cached, out, win in seen if conv else ():
-                row = conn.execute(
+            for start, at, total, cached, out, win in seen:
+                rows = conn.execute(
                     "SELECT rowid, at FROM call_log WHERE conv = ? AND at BETWEEN ? AND ? AND win IS NULL"
-                    " AND input + cache_read + cache_write = ? AND cache_read = ? AND output = ? AND kind = ?"
-                    " ORDER BY at DESC LIMIT 1", (conv, int(at) - MATCH_BACK, int(at) + 5, total, cached, out, GPT)).fetchone()
-                if row:
-                    conn.execute("UPDATE call_log SET win = ? WHERE rowid = ?", (win, row[0]))
-                    ats.append(row[1])
+                    " AND input + cache_read + cache_write = ? AND cache_read = ? AND output = ? AND kind = ? LIMIT 2",
+                    (conv, int(at) - MATCH_BACK, int(at) + 5, total, cached, out, GPT)).fetchall()
+                if len(rows) == 1:                 # 둘이면 어느 요청의 응답인지 모른다
+                    conn.execute("UPDATE call_log SET win = ? WHERE rowid = ?", (win, rows[0][0]))
+                    ats.append(rows[0][1])
+                elif not rows and at > now - LATE:
+                    pos, self._behind = start, True        # 요청 기록이 아직 안 왔다 - 여기부터 다시 읽는다
+                    break
             conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv) VALUES (?, ?, ?, ?)",
-                         (str(path), ino, pos, conv))
+                         (str(path), st.st_ino, pos, conv))
         self.cells.note(ats)
         if session:
             with self.cells.lock:
@@ -422,9 +445,6 @@ class CallLog:
         def tie(a: tuple, b: tuple) -> None:
             up[find(a)] = find(b)
 
-        pairs = self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,))
-        for mark, win in pairs:
-            tie(("win", win), ("mark", mark) if mark else ("win", win))
         makers: dict[int, set[str]] = {}
         for win, creator in self.db.read(
                 "SELECT DISTINCT l.win, s.creator FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
@@ -432,10 +452,13 @@ class CallLog:
                 " AND l.at BETWEEN s.started - 5 AND s.started + ?"
                 " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv)", (GPT, FIRST_CALL)):
             makers.setdefault(win, set()).add(creator)
-        for win, who in makers.items():
-            if len(who) == 1:
-                tie(("win", win), ("maker", *who))
-        wins = {win for _mark, win in pairs}
+        wins: set[int] = set()
+        for mark, win in self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,)):
+            if len(makers.get(win, ())) < 2:       # 두 계정이 만든 세션이 한 창에 있으면 그 창은 근거로 쓰지 않는다
+                wins.add(win)
+                tie(("win", win), ("mark", mark) if mark else ("win", win))
+        for win in makers.keys() & wins:
+            tie(("win", win), ("maker", *makers[win]))
         for acct, win in self.db.read("SELECT acct, win FROM call_windows"):
             for near in {win + d for d in range(-2, 3)} & wins:      # 조회마다 초 단위로 조금 흔들린다
                 tie(("card", acct), ("win", near))

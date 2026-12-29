@@ -631,7 +631,7 @@ function renderProviders(){
   setHtml(host, P.length ? P.map(provCard).join('')
     : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT·Grok·Antigravity 카드가 표시됩니다.</span></div>');
   var rest = P.length && PC_SUMS && PC_SUMS.totals[PC_UNKNOWN];
-  setHtml(el('prov-rest'), rest && rest.requests ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT · 계정 모름</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건 · API 환산 '+pcCost(rest) : '');
+  setHtml(el('prov-rest'), rest && rest.requests ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT · 계정 모름</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건 · API 환산 '+pcBrief(rest, PC_SUMS.source) : '');
 }
 var provPoll = null;
 function startProvPoll(){
@@ -1538,10 +1538,15 @@ function pcTrouble(src){
 function pcCardLine(id){
   if(!PC_SUMS) return '';
   var t = PC_SUMS.totals[id], src = PC_SUMS.source, v;
-  if(!src.since) v = src.state === 'ok' || src.state === 'reading' ? '기록 없음' : '못 읽음';
+  if(!src.since) v = (src.state === 'ok' || src.state === 'reading') && !src.bad_lines ? '기록 없음' : '못 읽음';
   else if(!t || PC_SUMS.linked.indexOf(id) < 0) v = '이어진 기록 없음';
-  else v = pcCost(t)+(pcTrouble(src) ? ' (못 읽은 것 있음)' : '');
+  else v = pcBrief(t, src);
   return '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>'+v+'</b></span>';
+}
+// 카드와 그 아래 한 줄에 적는 금액. 빠진 것이 있으면 온전한 합계처럼 보이지 않게 한다
+function pcBrief(t, src){
+  var lost = t.unread || src.bad_lines || pcTrouble(src);
+  return pcTokens(t) || !lost ? pcCost(t)+(lost ? ' (못 읽은 것 있음)' : '') : '못 읽음';
 }
 // 금액 칸. 단가를 모르는 토큰은 0원으로 보이지 않게 따로 적는다
 function pcCost(r){
@@ -1591,7 +1596,7 @@ function pcHtml(card){
     + '<div class="dt-tiles">' + (w['5h'] ? utilTile('5시간', provWin(w['5h']), false) : '') + (w['7d'] ? utilTile('7일', provWin(w['7d']), true) : '')
     + tile('API 환산', !known ? blank : t.cost || !t.unpriced ? usd(t.cost) : '단가 없음', '', (known && t.unpriced ? '단가를 모르는 토큰 '+fmtTok(t.unpriced)+'은 빠짐 · ' : '')+'실제 청구액이 아님')
     + tile('요청', t.requests || !trouble.length ? t.requests.toLocaleString('en-US') : blank, '', notes || days)
-    + tile('토큰', known ? fmtTok(pcTokens(t)) : blank, '', '입력 '+fmtTok(t.input+t.cache_create)+' · 캐시 읽기 '+fmtTok(t.cache_read)+' · 출력 '+fmtTok(t.output)) + '</div>'
+    + tile('토큰', known ? fmtTok(pcTokens(t)) : blank, '', !known ? days : '입력 '+fmtTok(t.input+t.cache_create)+' · 캐시 읽기 '+fmtTok(t.cache_read)+' · 출력 '+fmtTok(t.output)) + '</div>'
     + (PC_ID === PC_UNKNOWN ? '<p class="hint dt-foot">연결된 카드로 이을 근거가 없는 요청입니다. 카드에 없는 계정을 썼거나, 세션 기록을 남기지 않은 호출이거나, 거절된 요청입니다. 어느 계정인지 추측하지 않습니다.</p>' : '')
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">'+span+'</span></div><div class="p-body">'
     + (pcReach(PC.reach) ? '<p class="hint">'+pcReach(PC.reach)+'</p>' : '')
@@ -2259,7 +2264,7 @@ function renderDetail(){
 el('detail').addEventListener('click', function(e){
   var pm = e.target.closest('[data-pc-more]'), pd = e.target.closest('[data-pc-days]');
   if(pm){ var pk = pm.getAttribute('data-pc-more'); PC_ALL[pk] = !PC_ALL[pk]; renderPc(); return; }
-  if(pd){ PC_DAYS = +pd.getAttribute('data-pc-days'); PC = (NET[pcPath()] || {}).data || PC; loadPc(); renderPc(); return; }
+  if(pd){ PC_DAYS = +pd.getAttribute('data-pc-days'); PC = (NET[pcPath()] || {}).data || null; PC_ERR = ''; loadPc(); renderPc(); return; }
   var mb = e.target.closest('[data-more]');
   if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail();
     if(mk === 'ses' && DET_MORE.ses && DET && DET.sessions.length < DET.sessions_total){ DET_ALL = true; loadDetail(); }   // 나머지 줄은 펼칠 때 받는다
