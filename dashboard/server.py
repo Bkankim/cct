@@ -3211,7 +3211,8 @@ class App:
                  tokens_enabled: bool = True, services_dir: str | Path | None = None,
                  proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
                  device_names: DeviceNames | None = None, agy=None, projects=None,
-                 codex_log: str | Path | None = None, codex_dir: str | Path | None = None):
+                 codex_log: str | Path | None = None, codex_dir: str | Path | None = None,
+                 codex_db: "DashDB | None" = None):
         self.cct = cct
         self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
@@ -3237,7 +3238,7 @@ class App:
         self.cells = cl.Cells(self.db, self._marks_view, label_at, origin_at, proxy_cost, proxy_weight,
                               SVC_ORIGIN_RE.match)
         # GPT 요청 기록(opencodex)과 codex 세션 기록 - 카드 상세의 프로젝트별, 모델별 표
-        self.calls = ca.CallLog(self.db, cl, pj, codex_log, codex_dir,
+        self.calls = ca.CallLog(codex_db or self.db, cl, pj, codex_log, codex_dir,
                                 cards=providers.gpt_accounts if providers is not None else list)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
@@ -5324,17 +5325,9 @@ FAKE_CALLS = [("/work/.orca/bots/bot-1", "openai", "", "orca_desktop", "gpt-6.3-
               (None, "openai", "", "codex_exec", "gpt-6.3-astra", 14)]
 
 
-def seed_fake_calls(db: DashDB, root: Path) -> tuple[Path, Path]:
+def seed_fake_calls(root: Path) -> tuple[Path, Path]:
     """픽스처 모드의 GPT 요청 기록과 codex 세션 기록(결정적 수식만, 실측 아님). 실제 형식으로 써서 같은 길로 읽는다."""
     now, requests = now_i(), []
-    if db.meta_get("calls_pos") and not db.meta_get("calls_fake"):
-        return root / "none.jsonl", root / "none"   # 실제 기록이 든 DB 다. 지우거나 섞지 않는다
-    db.meta_set("calls_fake", "1")
-    with db.write() as conn:                       # 매 기동 다시 만든다
-        for table in ("call_log", "call_sessions", "call_files", "call_windows"):
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
-                conn.execute("DELETE FROM " + table)
-        conn.execute("DELETE FROM meta WHERE key = 'calls_pos'")
     sessions = root / "sessions"
     sessions.mkdir(parents=True, exist_ok=True)
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
@@ -5523,7 +5516,7 @@ def main(argv: list[str] | None = None) -> int:
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
         projects = fake_projects(db, fake_sessions)
-        fake_calls = seed_fake_calls(db, fake_sessions.with_name("cct-codex.fake"))
+        fake_calls = seed_fake_calls(fake_sessions.with_name("cct-codex.fake"))
         providers = agy = None
         if not args.no_providers:
             providers, agy = pv.FakeProviderManager(fixtures), pv.FakeAgyUsage(fixtures)
@@ -5563,6 +5556,7 @@ def main(argv: list[str] | None = None) -> int:
         projects=projects,
         codex_log=None if args.no_tokens else fake_calls[0] if args.fake else args.codex_log,
         codex_dir=None if args.no_tokens else fake_calls[1] if args.fake else args.codex_dir,
+        codex_db=DashDB() if args.fake else None,      # 픽스처의 요청은 메모리에만 둔다. --db-file 에 실제 기록이 있어도 섞이지 않는다
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,

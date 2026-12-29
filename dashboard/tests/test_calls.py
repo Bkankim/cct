@@ -657,12 +657,6 @@ def test_disagreeing_answers_beat_the_label(w):
     assert requests(w) == {"openai": 1, "openai-2": 0, ca.UNKNOWN: 1}
 
 
-def test_fake_mode_leaves_real_records_alone(w, tmp_path):
-    linked(w, ("a", "openai", W1, None))
-    log, sessions = srv.seed_fake_calls(w.db, tmp_path / "codex")
-    assert not log.exists() and not sessions.exists() and requests(w)["openai"] == 1
-
-
 def test_idle_scan_notices_a_replaced_session(w, monkeypatch):
     linked(w, ("a", "openai", W1, None))
     w.calls._behind, w.calls._late_until, w.calls._thread = False, 0.0, None
@@ -779,9 +773,9 @@ def test_api_checks_its_input(client, query, code):
 
 
 def test_fake_mode_fills_both_cards(tmp_path):
-    db = srv.DashDB(tmp_path / "f.sqlite3")
     for _ in range(2):                                      # 다시 켜도 같은 양이다
-        log, sessions = srv.seed_fake_calls(db, tmp_path / "codex")
+        db = srv.DashDB()
+        log, sessions = srv.seed_fake_calls(tmp_path / "codex")
         calls = ca.CallLog(db, srv.cl, srv.pj, log, sessions, cards=srv.pv.FakeProviderManager(FIXTURES).gpt_accounts)
         calls.tick()
         calls._thread.join()
