@@ -456,6 +456,37 @@ test_session_hook(){
     | CCT_LABEL=good CCT_SESSIONS_FILE="$sb/no/such/dir/f.jsonl" bash "$hook" 2>&1)"; rc=$?
   chk "쓰기 실패 rc=0" "0" "$rc"
   chk "쓰기 실패도 출력 없음" "" "$out"
+
+  echo "-- 부모 표시: cct 의 로컬 프록시를 쓰는 세션만 Bash 환경에 붙이고, 그 밖에는 아무것도 안 쓴다"
+  local sid=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab px=http://127.0.0.1:8781 ef="$sb/env.sh" c
+  mkdir -p "$sb/bin"
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'echo "$*" >> "$FAKE_CURL_LOG"' 'printf "%s" "$FAKE_HEALTH"' > "$sb/bin/curl"; chmod +x "$sb/bin/curl"
+  hook_from() {  # $1 = base URL, $2 = 표식, $3 = healthz 본문, $4 = 세션 ID
+    rm -f "$ef"; : > "$sb/curl.log"
+    printf '{"session_id":"%s","source":"startup"}' "$4" | env PATH="$sb/bin:$PATH" FAKE_CURL_LOG="$sb/curl.log" FAKE_HEALTH="$3" \
+      CLAUDE_ENV_FILE="$ef" ANTHROPIC_BASE_URL="$1" CCT_PROXY_URL="$2" ANTHROPIC_CUSTOM_HEADERS="X-Mine: 1" CCT_LABEL=good bash "$hook" 2>&1
+    cat "$ef" 2>/dev/null
+  }
+  local new='{"ok": true, "caps": ["from"]}' want="export ANTHROPIC_BASE_URL=\"$px/_cct/from/$sid\" CCT_PROXY_URL=\"$px/_cct/from/$sid\""
+  chk "프록시 세션은 부모 표시를 붙인다" "$want" "$(hook_from "$px" "$px" "$new" "$sid")"
+  chk "띄운 세션의 표시는 자기 것으로 바꾼다" "$want" "$(hook_from "$px/_cct/from/1$sid" "$px/_cct/from/1$sid" "$new" "$sid")"
+  chk "이 기능을 모르는 프록시면 안 붙인다" "" "$(hook_from "$px" "$px" '{"ok": true, "v": "1"}' "$sid")"
+  chk "프록시가 죽었으면 안 붙인다" "" "$(hook_from "$px" "$px" '' "$sid")"
+  chk "healthz 를 실제로 물었다" "yes" "$(grep -q "$px/_cct/healthz" "$sb/curl.log" && echo yes || echo no)"
+  chk "직결 세션에는 안 붙인다" "" "$(hook_from "" "" "$new" "$sid")"
+  chk "사용자가 넣은 다른 base URL 은 안 건드린다" "" "$(hook_from "https://gw.example" "$px" "$new" "$sid")"
+  for c in "https://evil.example" "http://127.0.0.1:87x" "http://127.0.0.1:" "http://127.0.0.1:1/a"; do
+    chk "로컬 프록시 모양이 아니면 안 붙인다: $c" "" "$(hook_from "$c" "$c" "$new" "$sid")"
+  done
+  # shellcheck disable=SC2016
+  for c in 'x$(id)' "0B1C2D3E-aaaa-4bbb-8ccc-1234567890ab" "0b1c2d3e-aaaa-4bbb-8ccc-1234567890a"; do
+    chk "세션 ID 모양이 아니면 안 붙인다: $c" "" "$(hook_from "$px" "$px" "$new" "$c")"
+  done
+  out="$(printf '{"session_id":"%s","source":"startup"}' "$sid" | env -u CLAUDE_ENV_FILE PATH="$sb/bin:$PATH" FAKE_CURL_LOG="$sb/curl.log" \
+    FAKE_HEALTH="$new" ANTHROPIC_BASE_URL="$px" CCT_PROXY_URL="$px" CCT_LABEL=good bash "$hook" 2>&1)"; rc=$?
+  chk "CLAUDE_ENV_FILE 이 없으면 출력 없이 rc=0" "0:" "$rc:$out"
+  unset -f hook_from
   unset CCT_SESSIONS_FILE
   rm -rf "$sb"
 }
@@ -4591,6 +4622,14 @@ test_proxy(){
   chk "비상구는 남은 우리 URL 을 뺌" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
   out="$(pxc 'export ANTHROPIC_BASE_URL=http://user.example CCT_PROXY_URL=http://127.0.0.1:18781; _cct_px_healthz(){ return 1; }; CCT_STICKY=0 cct alpha')"
   chk "사용자가 넣은 다른 URL 은 그대로" "BASE=http://user.example" "$(sed -n 1p "$sb/claude.log.env")"
+  # claude 세션의 Bash 안: 세션 훅이 붙인 부모 표시를 지키고, 직결로 갈 때는 함께 뺀다
+  local from=http://127.0.0.1:18781/_cct/from/0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab
+  out="$(pxc "export ANTHROPIC_BASE_URL=$from CCT_PROXY_URL=$from; _cct_px_healthz(){ return 0; }; CCT_STICKY=0 cct alpha")"
+  chk "프록시 분기는 부모 표시를 지킴" "BASE=$from MARK=$from" "$(sed -n 1,2p "$sb/claude.log.env" | paste -sd' ' -)"
+  out="$(pxc "export ANTHROPIC_BASE_URL=$from CCT_PROXY_URL=$from; _cct_px_healthz(){ return 1; }; CCT_STICKY=0 cct alpha")"
+  chk "직결이면 부모 표시도 빠짐" "BASE=<unset> MARK=<unset>" "$(sed -n 1,2p "$sb/claude.log.env" | paste -sd' ' -)"
+  out="$(pxc "export ANTHROPIC_BASE_URL=http://127.0.0.1:19999/_cct/from/x CCT_PROXY_URL=http://127.0.0.1:19999/_cct/from/x; _cct_px_healthz(){ return 0; }; CCT_STICKY=0 cct alpha")"
+  chk "다른 포트의 옛 표시는 지금 프록시로" "BASE=http://127.0.0.1:18781" "$(sed -n 1p "$sb/claude.log.env")"
 
   echo "-- 7: 셸 export/unset 표식 규칙"
   for sh in bash zsh; do
@@ -4601,6 +4640,8 @@ test_proxy(){
     chk_has "[$sh] cct off 는 사용자 URL 보존" "C=http://mine" "$out"
     out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; export ANTHROPIC_BASE_URL=http://mine; _cct_px_healthz(){ _cct_px_read; _cct_px_hepoch=\$_cct_px_epoch _cct_px_hver=\$_cct_px_ver; }; cct use alpha >/dev/null; echo \"D=\$ANTHROPIC_BASE_URL M=\${CCT_PROXY_URL-unset}\"" 2>&1)"
     chk_has "[$sh] 사용자 URL 이 있으면 덮지 않음" "D=http://mine M=unset" "$out"
+    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; export ANTHROPIC_BASE_URL=$from CCT_PROXY_URL=$from; _cct_px_healthz(){ return 0; }; cct use alpha >/dev/null; echo \"E=\$ANTHROPIC_BASE_URL\"" 2>&1)"
+    chk_has "[$sh] 셸 env 도 부모 표시를 지킴" "E=$from" "$out"
   done
   CCT_PROXY_CONFIG="$sb/none.json"
   out="$(px_env "$sb" env CCT_PROXY_CONFIG="$sb/none.json" bash --norc -c ". '$REPO/cct.sh'; _cct_px_ready && echo READY || echo NOTREADY")"

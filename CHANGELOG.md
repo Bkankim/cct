@@ -19,6 +19,21 @@
     whose client disconnected before the first event.
   - The request log records the 1-hour part of cache writes (`cw1h`), and the dashboard prices it at the 1-hour
     rate. Log lines written before this keep their previous (5-minute) price, so past totals do not change.
+- **Dashboard: project names you can recognise.** The per-project table in the account detail used the last folder
+  name only, so subfolders split into separate rows and different repos with the same folder name were merged.
+  It now groups by full path: a workspace shows as `repo / workspace` with its task name and the bot that started
+  it, a bot folder shows the bot's current name, and names stay after a bot or workspace is deleted. Sessions keep
+  counting for the bot or workspace they started in. Rows that used to be `-` (proxied requests with no transcript)
+  now say so and name the tool. The table can be expanded past the top 8. Names come from `~/.orca` when it exists
+  (read only, `--orca-dir`); without it, from paths. On the next start all transcripts are read once more to fill in
+  the full path; costs do not change. New file `dashboard/projects.py` (keep it next to `server.py`).
+- **Calls without a transcript are traced to the session that made them.** The proxy log now records the session id
+  Claude Code sends (`sid`) and the parent session (`parent`). The session hook adds the parent to the base URL in a
+  session's Bash environment (`/_cct/from/<session id>`); the proxy strips it, so it is never sent to Anthropic.
+  Direct calls carry no mark and `ANTHROPIC_CUSTOM_HEADERS` is left alone. In the account detail, helper calls count
+  for their session's project and a `claude -p` that kept no transcript shows under the calling bot or workspace.
+  Older requests can be listed by source with an evidence grade from a source table (`--sources-dir`). Update the
+  proxy before the hook (`install.sh` copies both; restart the proxy). Older proxies on other machines keep working.
 - **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
   Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
   tile and strip, the server address and version, and the footer. The server still evaluates alerts and

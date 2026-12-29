@@ -73,7 +73,11 @@ RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FP_RE = re.compile(r"^[0-9a-f]{12}$")
 LOG_KEYS = {"ts": int, "label": str, "fp": str, "device": str, "path": str, "rid": str, "model": str, "status": int,
             "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "cw1h": int, "u5h": float, "u7d": float,
-            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str}
+            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str, "sid": str, "parent": str}
+SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# base URL 에 붙는 부모 세션 표시: /_cct/from/<세션ID>/v1/... - 여기서 떼고 upstream 에는 보내지 않는다
+FROM_PREFIX = "/_cct/from/"
+CAPS = ["from"]                          # healthz 로 알리는 기능(훅은 이 값을 보고 부모 표시를 붙인다)
 CLIENT_RE = re.compile(r"^[a-z0-9:._-]{1,32}$")
 CC_UA_RE = re.compile(r"^claude-cli/[^ ]+ \(external, ([a-z0-9-]{1,20})[,)]")
 
@@ -154,7 +158,8 @@ class RequestLog:
             out[k] = v
         if "ts" not in out or "label" not in out or not LABEL_RE.match(out["label"]):
             return None
-        for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE), ("client", CLIENT_RE)):
+        for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE), ("client", CLIENT_RE),
+                      ("sid", SID_RE), ("parent", SID_RE)):
             if k in out and not rx.match(out[k]):
                 del out[k]
         return out
@@ -657,7 +662,8 @@ class Remote:
 
 # ── 응답 분석(usage·사용률) ───────────────────────────────────────────
 def client_kind(headers: Any) -> str | None:
-    """요청 헤더 -> 클라이언트 종류(대시보드 "어디서"의 도구 구분). UA 원문·버전·세션 ID 값은 남기지 않는다.
+    """요청 헤더 -> 클라이언트 종류(대시보드 "어디서"의 도구 구분). UA 원문·버전은 남기지 않는다.
+    세션 ID 는 따로 남긴다(session_id - 대화 기록이 없는 호출을 부른 세션까지 잇기 위해, 2026-12-29 결정).
 
     2026-12-08 실측: Claude Code 는 `claude-cli/<ver> (external, <entrypoint>[, ...])` 와 x-claude-code-session-id 를
     보낸다(entrypoint: cli, sdk-cli = `claude -p`, orca, sdk-py ...). gjc 는 같은 UA 를 흉내 내되 세션 헤더가 없다 -
@@ -673,6 +679,20 @@ def client_kind(headers: Any) -> str | None:
         return "cc:" + m.group(1) if (m and has_sid) else "cc-compat"
     name = re.sub(r"[^a-z0-9._-]", "", ua.split()[0].split("/")[0].lower())[:24]
     return name or None
+
+
+def session_id(headers: Any) -> str | None:
+    """Claude Code 가 보낸 세션 ID(UUID 모양일 때만)."""
+    sid = (headers.get("x-claude-code-session-id") or headers.get("X-Claude-Code-Session-Id") or "").strip().lower()
+    return sid if SID_RE.match(sid) else None
+
+
+def split_parent(path: str) -> tuple[str, str | None]:
+    """/_cct/from/<세션ID>/<나머지> -> (/<나머지>, 세션ID). 모양이 어긋나면 그대로 돌려준다(404 가 된다)."""
+    if not path.startswith(FROM_PREFIX):
+        return path, None
+    sid, sep, rest = path[len(FROM_PREFIX):].partition("/")
+    return ("/" + rest, sid) if sep and SID_RE.match(sid) else (path, None)
 
 
 def ratelimit_fields(headers: http.client.HTTPMessage) -> dict:
@@ -862,7 +882,8 @@ class Proxy:
         return {"ok": self.state.ok(), "label": pub["label"], "master_label": pub["master_label"],
                 "epoch": pub["epoch"], "version": pub["version"], "pending": pending, "device": self.cfg["device"],
                 "master": "local" if self.master is not None else self.state.master_status,
-                "since": self.state.since, "reason": pub["reason"], "pid": os.getpid(), "v": VERSION}
+                "since": self.state.since, "reason": pub["reason"], "pid": os.getpid(), "v": VERSION,
+                "caps": CAPS}
 
 
 def make_handler(px: Proxy):
@@ -975,7 +996,7 @@ def make_handler(px: Proxy):
             self._any()
 
         def _any(self) -> None:
-            path = self.path
+            path, self.parent = split_parent(self.path)
             if path.startswith("/_cct/") and not path.startswith("/_cct/pass/"):
                 return self._internal(path)
             self.connection.settimeout(BODY_TIMEOUT)
@@ -1210,6 +1231,11 @@ def make_handler(px: Proxy):
             client = client_kind(self.headers)
             if client and CLIENT_RE.match(client):
                 line["client"] = client
+            sid = session_id(self.headers)
+            if sid:
+                line["sid"] = sid
+            if self.parent and self.parent != sid:
+                line["parent"] = self.parent
             px.record(line)
 
     return H

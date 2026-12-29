@@ -129,7 +129,7 @@
 ### 2.7 로컬 프록시 동작
 
 - 엔드포인트:
-  - `GET /_cct/healthz` → 200 `{"ok","label","master_label","epoch","version","device","pending","master":"local|connected|offline|unauthorized","since","pid"}`(토큰 없음). `ok`는 쓸 토큰이 있을 때만 true. `pending`은 45초 안에 연결된 기기 중 이 version을 아직 적용하지 않은 수이고, 전환 명령이 이 값과 version을 보고 답한다.
+  - `GET /_cct/healthz` → 200 `{"ok","label","master_label","epoch","version","device","pending","master":"local|connected|offline|unauthorized","since","pid","v","caps"}`(토큰 없음). `caps`는 이 프록시가 아는 기능(`from` = 부모 세션 경로)이고, 세션 훅이 이것을 보고 표시를 붙인다. `ok`는 쓸 토큰이 있을 때만 true. `pending`은 45초 안에 연결된 기기 중 이 version을 아직 적용하지 않은 수이고, 전환 명령이 이 값과 version을 보고 답한다.
   - `GET /_cct/status`(루프백 요청만) → healthz + 로컬 막힘 + 마스터면 `order`·`blocked`·기기별 `{last_seen, acked}`.
   - `/_cct/pass/<원래 경로>` → pass 모드(접두사 `/_cct/pass`를 떼고 넘김).
   - 그 밖 모든 경로 → upstream으로 전달.
@@ -137,7 +137,7 @@
 - 응답: upstream 상태를 받은 뒤 429 판단을 먼저 하고(아래), 아니면 상태·헤더를 보낸다. upstream에 `Content-Length`가 있으면 그 길이 그대로 바이트를 넘기고, 없으면 chunked로 다시 싼다. HEAD·204·304는 본문 없음. 본문은 `read1(65536)`로 받은 만큼 바로 쓰고 flush한다(무버퍼). 클라이언트가 끊으면 upstream 연결도 닫는다.
 - 계정 결정: override(로컬 429 재시도로 바꾼 라벨, 그때의 (epoch, version)에 묶임)가 있고 마스터 (epoch, version)이 그대로면 override, 아니면 마스터 라벨.
 - 401(upstream이 우리 토큰을 거부): 자동 전환하지 않는다. 로그에 남기고 그대로 돌려준다.
-- 요청 로그 `~/.claude/cct-proxy-log.jsonl`(mode `600`, 5MB 넘으면 `.1` 한 세대): `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","cw1h","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode"}`.
+- 요청 로그 `~/.claude/cct-proxy-log.jsonl`(mode `600`, 5MB 넘으면 `.1` 한 세대): `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","cw1h","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode","client","sid","parent"}`. `sid`는 `x-claude-code-session-id`, `parent`는 base URL에 붙은 부모 세션(`/_cct/from/<세션 ID>/…`)이고 둘 다 UUID 모양일 때만 적는다. 프록시는 이 앞부분을 떼고 나머지 경로로 처리하므로 upstream에는 나가지 않는다(2026-12-29).
   - `path`는 쿼리를 뺀 경로만. `rid`는 upstream `request-id` 헤더(형식 `[A-Za-z0-9_-]{1,80}`) - Claude Code 대화 기록의 `requestId`와 같은 값이라 대시보드가 메시지 단위로 계정을 맞춘다(3절). `fp`는 보낸 토큰 지문(sha256 앞 12자, 막힘 기록과 같은 규칙).
   - usage: gzip을 `zlib.decompressobj`로 흘려 풀며 읽는다(본문은 그대로 클라이언트로 감). SSE는 줄 버퍼로 이벤트를 모아 `message_start`의 `message.usage`(입력·캐시)와 `message_delta`의 `usage`(출력, 누적값이라 마지막 값으로 덮어씀)를 쓴다. 비스트림 JSON은 끝에서 `usage`.
   - 사용률은 응답 헤더 `anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}`.

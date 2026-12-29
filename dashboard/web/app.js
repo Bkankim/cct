@@ -1855,18 +1855,44 @@ function detSessions(){
         + '<td><span class="org-dot" style="background:'+originColor(s.origin||ORIGIN_UNKNOWN)+'"></span>'+esc(s.origin||ORIGIN_UNKNOWN)
         + (s.via ? ' <span class="dim" title="세션 훅이 본 SSH_CONNECTION. SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수도 있다">SSH 표시 '+esc(s.via)+'</span>' : '')+'</td>'
         + '<td class="dt-task">'+(s.title ? '<b>'+esc(s.title)+'</b>' : '')
-        + '<span class="tm dim">'+esc(s.project)+(s.branch ? ' · '+esc(s.branch) : '')+'</span></td>'
+        + '<span class="tm dim">'+esc(s.project)+(s.task ? ' · '+esc(s.task) : '')+(s.branch ? ' · '+esc(s.branch) : '')
+        + (s.bot ? ' · 띄운 봇 '+esc(s.bot) : '')+'</span></td>'
         + '<td>'+durTxt(s.end-s.start)+(live?' <span class="badge acc">진행 중</span>':'')+'</td><td>'+mixBar(s.models)+'</td>'
         + '<td>'+s.requests+'</td><td>'+fmtTok(s.input+s.cache_create)+'</td><td>'+fmtTok(s.output)+'</td><td>'+fmtTok(s.cache_read)+'</td>'
         + '<td class="tc">'+usd(s.cost)+'</td><td class="'+(s.limit_errors?'bad':'dim')+'">'+(s.limit_errors||'-')+'</td></tr>'
         + (open ? '<tr class="dt-sub"><td colspan="11"><div class="dt-req">'+reqTable(s.session)+'</div></td></tr>' : '');
     }).join('') + moreRow(DET.sessions.length, 'ses', 11) + '</tbody></table></div>';
 }
-function hbars(rows, key, colorOf){
+// 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇. 대화 기록에 없는 요청은 출처의 근거 등급과 부른 봇(봇의 등급은 따로 적는다)
+var GRADES = ['실측', '추정', '모름'];
+function gradeTxt(g){ return GRADES.filter(function(k){ return g[k] !== undefined; }).map(function(k){ return k+' '+usd(g[k]); }).join(' · '); }
+function callerTxt(list){
+  var by = Object.create(null), names = [];
+  list.forEach(function(c){ if(!by[c.bot]){ by[c.bot] = {}; names.push(c.bot); } by[c.bot][c.grade] = 1; });
+  var txt = names.slice(0, 3).map(function(n){
+    var g = by[n]; return n + (g['실측'] ? (g['추정'] || g['모름'] ? '(일부 추정)' : '') : g['추정'] ? '(추정)' : '(모름)'); });
+  return txt.length ? '부른 봇 '+txt.join(', ')+(names.length > 3 ? ' 외 '+(names.length-3) : '') : '';
+}
+function projSub(r){
+  if(Object.keys(r.grades || {}).length) return [gradeTxt(r.grades), callerTxt(r.callers || [])].filter(Boolean).join(' · ');
+  return [r.task].concat((r.bots || []).length ? ['띄운 봇 '+r.bots.join(', ')] : []).filter(Boolean).join(' · ');
+}
+function detProjects(){
+  var all = DET.projects, rest = all.length - HB_SHOW, sum = {}, cost = 0;
+  all.forEach(function(r){ Object.keys(r.grades || {}).forEach(function(g){ sum[g] = (sum[g] || 0) + r.grades[g]; cost += r.grades[g]; }); });
+  return (cost ? '<p class="hint">대화 기록에 없는 요청 '+usd(cost)+'의 출처: '+gradeTxt(sum)+'</p>' : '')
+    + hbars(all, function(r){ return r.project; }, function(){ return 'var(--bar)'; }, projSub, DET_MORE.proj ? all.length : HB_SHOW)
+    + (rest > 0 ? '<button class="btn sm ghost" type="button" data-more="proj">'
+        + (DET_MORE.proj ? '접기' : '나머지 '+rest+'개 펼치기 ('+usd(all.slice(HB_SHOW).reduce(function(t, r){ return t+r.cost; }, 0))+')')+'</button>' : '');
+}
+var HB_SHOW = 8;
+function hbars(rows, key, colorOf, sub, show){
   if(!rows.length) return '<p class="hint">데이터 없음</p>';
   var max = Math.max.apply(null, rows.map(function(r){ return r.cost; })) || 1;
-  return rows.slice(0, 8).map(function(r){
-    return '<div class="dt-hb"><span class="lbl">'+esc(key(r))+estTag(r)+'</span><div class="dt-bar big"><i style="width:'+(r.cost/max*100)+'%;background:'+colorOf(r)+'"></i></div><span class="val">'+usd(r.cost)+'</span></div>';
+  return rows.slice(0, show || HB_SHOW).map(function(r){
+    var note = sub ? sub(r) : '';
+    return '<div class="dt-hb"><span class="lbl"'+(sub ? ' title="'+esc(key(r)+(note ? ' · '+note : ''))+'"' : '')+'>'+esc(key(r))+estTag(r)
+      + (note ? '<small class="dim">'+esc(note)+'</small>' : '')+'</span><div class="dt-bar big"><i style="width:'+(r.cost/max*100)+'%;background:'+colorOf(r)+'"></i></div><span class="val">'+usd(r.cost)+'</span></div>';
   }).join('');
 }
 function detInsights(){
@@ -1898,7 +1924,7 @@ function renderDetail(){
     + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
     + hbars(DET.models, function(r){ return modelName(r.model); }, function(r){ return modelColor(r.model); }) + '</div></section>'
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">최근 '+DET_DAYS+'일 · API 환산</span></div><div class="p-body">'
-    + hbars(DET.projects, function(r){ return r.project; }, function(){ return 'var(--bar)'; }) + '</div></section></div>'
+    + detProjects() + '</div></section></div>'
     + '<section class="panel"><div class="p-head"><h3>분석</h3><span class="hint">최근 '+DET_DAYS+'일 · 추정치</span></div><div class="p-body dt-cards">'+detInsights()+'</div></section>'
     + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+' · ' : '세션 기록 없음 (훅 미설치) · ')
     + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기·도구 포함)이 계정별로 나뉩니다. 웹·앱 등 프록시 밖 사용은 사용률 선과 외부 추정으로만 보입니다.</p>';
@@ -2030,7 +2056,7 @@ if(window.__cctTest){
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst;
   window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
-  window.__cctTest.extBuckets = extBuckets; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
+  window.__cctTest.extBuckets = extBuckets; window.__cctTest.projectsHtml = function(det, more){ DET = det; DET_MORE = {proj: more}; return detProjects(); }; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;
 }
 
 // ── 기동 ──────────────────────────────────────────────────────────

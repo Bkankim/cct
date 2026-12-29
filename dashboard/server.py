@@ -125,17 +125,16 @@ LIVE_KEYS = ("rate_limits", "model", "context_window", "cost", "version")
 log = logging.getLogger("cct-dash")
 
 
-def _load_providers_module():
-    """providers.py 를 파일 경로로 로드한다.
+def _load_sibling(name: str, filename: str):
+    """옆 파일(providers.py, projects.py)을 파일 경로로 로드한다.
 
     server.py 자체가 importlib 로 로드되는 테스트 환경에서도 sys.path 에
     의존하지 않도록 같은 방식으로 옆 파일을 읽는다. 이미 로드돼 있으면 재사용.
     """
     import importlib.util
-    name = "cct_dash_providers"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parent / "providers.py"
+    path = Path(__file__).resolve().parent / filename
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -144,7 +143,8 @@ def _load_providers_module():
     return mod
 
 
-pv = _load_providers_module()
+pv = _load_sibling("cct_dash_providers", "providers.py")
+pj = _load_sibling("cct_dash_projects", "projects.py")
 
 
 def mask(text: str) -> str:
@@ -397,7 +397,8 @@ def month_start(now: int) -> int:
     return int(time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1)))
 
 
-TOKENS_SCHEMA = 4              # 3: 세션 제목·브랜치, 4: 중복 키는 완성본(출력이 큰 쪽) - 올리면 비용 재계산과 로그 재스캔
+# 3: 세션 제목·브랜치, 4: 중복 키는 완성본(출력이 큰 쪽), 5: 폴더 전체 경로(cwd) - 올리면 비용 재계산과 로그 재스캔
+TOKENS_SCHEMA = 5
 ACCOUNT_BUCKET_SEC = 900       # 계정 상세 타임라인 막대 1칸(15분)
 WINDOW_5H_SEC = 5 * 3600
 
@@ -440,6 +441,13 @@ def mark_estimate(row: dict) -> dict:
     return row
 
 
+def proxy_tokens(i: Any, o: Any, cr: Any, cw: Any, cw1h: Any) -> dict[str, int]:
+    """프록시 요청 한 줄의 토큰. 1시간 몫을 남기지 않은 옛 줄(NULL)은 예전처럼 전부 5분 단가다 - 지난 금액이 그대로다."""
+    c1h = min(int(cw1h or 0), int(cw or 0))
+    return {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0) - c1h, "cache_1h": c1h,
+            "cache_read": int(cr or 0)}
+
+
 def entry_cost(model: str, tokens: dict[str, int], cost_usd: Any) -> float | None:
     """엔트리 1건의 비용(USD). 로그의 costUSD 를 우선하고, 없으면 단가표로 계산한다."""
     if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool):
@@ -471,6 +479,7 @@ class DashDB:
 
     def __init__(self, path: str | Path = ":memory:"):
         self.is_file = str(path) != ":memory:"
+        self.links_changed = False       # 부모 세션이 새로 이어졌다 - 이름 캐시를 다시 만들 때 지운다
         self.path = str(Path(path).expanduser()) if self.is_file else ":memory:"
         self._lock = threading.RLock()
         if self.is_file:
@@ -516,7 +525,7 @@ class DashDB:
                 " input INTEGER, output INTEGER, cache_5m INTEGER, cache_1h INTEGER,"
                 " cache_read INTEGER, cost REAL)")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
-            for col, typ in (("at", "INTEGER"), ("session", "TEXT"), ("project", "TEXT")):
+            for col, typ in (("at", "INTEGER"), ("session", "TEXT"), ("project", "TEXT"), ("cwd", "TEXT")):
                 if col not in cols:     # 0.3 이하 DB - 새 칸은 로그를 다시 읽을 때 채운다(add_entries)
                     self.conn.execute("ALTER TABLE tokens_entries ADD COLUMN %s %s" % (col, typ))
             self.conn.execute(
@@ -538,11 +547,13 @@ class DashDB:
                 " cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER, r7 INTEGER,"
                 " s5 TEXT, s7 TEXT)")
             pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxy_requests)")}
-            if not {"dur_ms", "client", "cache_write_1h"} <= pcols:
-                # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms), 클라이언트 종류, 캐시 쓰기 가운데 1시간 몫.
-                # 옛 행은 로그를 처음부터 다시 읽어 채운다(proxy_add 의 upsert). 로그에 값이 없는 줄과
+            added = (("dur_ms", "INTEGER"), ("client", "TEXT"), ("sid", "TEXT"), ("parent", "TEXT"),
+                     ("cache_write_1h", "INTEGER"))
+            if any(col not in pcols for col, _typ in added):
+                # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms), 클라이언트 종류, 부른 세션과 그 부모 세션, 캐시 쓰기
+                # 가운데 1시간 몫. 옛 행은 로그를 처음부터 다시 읽어 채운다(proxy_add 의 upsert). 로그에 값이 없는 줄과
                 # 회전으로 사라진 줄의 행은 NULL 로 남는다.
-                for col, typ in (("dur_ms", "INTEGER"), ("client", "TEXT"), ("cache_write_1h", "INTEGER")):
+                for col, typ in added:
                     if col not in pcols:
                         self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
                 self.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
@@ -561,6 +572,24 @@ class DashDB:
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS session_meta ("
                 " session TEXT PRIMARY KEY, title TEXT, branch TEXT)")
+            # 프로젝트 이름(projects.py). 봇·작업공간이 지워져도 이름을 알 수 있게 본 것을 남긴다.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS project_bots ("
+                " id TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, seen INTEGER)")
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS project_places ("
+                " path TEXT PRIMARY KEY, repo TEXT, name TEXT)")
+            # 세션 -> 띄운 세션. src: orca(파견 기록) | proxy(프록시가 본 부모 표시)
+            # | prompt(지시문의 코디네이터 id, 부모는 "orca:<id>")
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS session_links ("
+                " session TEXT PRIMARY KEY, parent TEXT NOT NULL, src TEXT NOT NULL)")
+            # 대화 기록에 없는 프록시 요청의 출처표(projects.py 가 바깥 파일에서 읽는다). uniq 는 proxy_requests 와 같다.
+            # grade 는 출처의 근거 등급, bot_grade 는 부른 봇의 근거 등급이다 - 둘은 다를 수 있다.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS request_sources ("
+                " uniq TEXT PRIMARY KEY, file TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,"
+                " grade TEXT NOT NULL, bot TEXT, bot_grade TEXT)")
         if self.is_file:
             for suffix in ("", "-wal", "-shm"):
                 try:
@@ -658,20 +687,21 @@ class DashDB:
 
     def add_entries(self, rows: list[tuple]) -> None:
         """(uniq, date, model, input, output, cache_5m, cache_1h, cache_read, cost
-        [, at, session, project]) 벌크 삽입. 뒤 3칸이 없는 행은 NULL 로 채운다.
+        [, at, session, project, cwd]) 벌크 삽입. 뒤 4칸이 없는 행은 NULL 로 채운다.
 
         uniq PRIMARY KEY 라 재파싱·중복 라인은 새 행을 만들지 않는다. 이미 있는 행은 비어 있던
-        at·session·project 칸만 채운다(옛 스키마 DB 를 지우지 않고 이행하는 길).
+        at·session·project·cwd 칸만 채운다(옛 스키마 DB 를 지우지 않고 이행하는 길). cwd 는 같은 세션의
+        기록일 때만 채운다 - 이어 연 세션의 파일에 복사된 줄은 폴더가 다를 수 있다.
         """
         if not rows:
             return
-        rows = [tuple(r) + (None,) * (12 - len(r)) for r in rows]
+        rows = [tuple(r) + (None,) * (13 - len(r)) for r in rows]
         with self._lock, self.conn:
             self.conn.executemany(
                 "INSERT INTO tokens_entries"
                 " (uniq, date, model, input, output, cache_5m, cache_1h,"
-                "  cache_read, cost, at, session, project, rid)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                "  cache_read, cost, at, session, project, cwd, rid)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
                 "  CASE WHEN ?1 NOT LIKE 'f:%' AND instr(?1, ':') > 0"
                 "       THEN substr(?1, instr(?1, ':') + 1) END)"
                 " ON CONFLICT(uniq) DO UPDATE SET"
@@ -683,6 +713,8 @@ class DashDB:
                 "  cache_read=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cache_read ELSE tokens_entries.cache_read END,"
                 "  cost=CASE WHEN excluded.output > tokens_entries.output THEN excluded.cost ELSE tokens_entries.cost END,"
                 "  output=MAX(excluded.output, tokens_entries.output),"
+                "  cwd=CASE WHEN tokens_entries.cwd IS NULL AND COALESCE(tokens_entries.session, excluded.session)"
+                "    = excluded.session THEN excluded.cwd ELSE tokens_entries.cwd END,"
                 "  at=COALESCE(tokens_entries.at, excluded.at),"
                 "  session=COALESCE(tokens_entries.session, excluded.session),"
                 "  project=COALESCE(tokens_entries.project, excluded.project)", rows)
@@ -717,6 +749,8 @@ class DashDB:
     def add_session_meta(self, meta: dict[str, dict]) -> None:
         """{세션: {title, branch}} - 빈 값은 기존 값을 지우지 않는다."""
         rows = [(sid, m.get("title"), m.get("branch")) for sid, m in meta.items() if sid]
+        self.session_links_put([(sid, "orca:" + m["coordinator"], "prompt")
+                                for sid, m in meta.items() if sid and m.get("coordinator")])
         if not rows:
             return
         with self._lock, self.conn:
@@ -773,40 +807,100 @@ class DashDB:
                 (*sessions, since)).fetchall()
 
     def session_entries_rid(self, sessions: list[str], since: int) -> list[tuple]:
-        """session_entries 와 같되 끝에 rid(requestId) 칸을 붙인다."""
+        """session_entries 와 같되 끝에 rid(requestId)와 cwd(폴더 전체 경로) 칸을 붙인다."""
         if not sessions:
             return []
         marks = ",".join("?" * len(sessions))
         with self._lock:
             return self.conn.execute(
                 "SELECT at, session, project, model, input, output, cache_5m, cache_1h,"
-                " cache_read, cost, rid FROM tokens_entries"
+                " cache_read, cost, rid, cwd FROM tokens_entries"
                 " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
                 (*sessions, since)).fetchall()
 
+    # -- 프로젝트 이름(projects.py)
+    def project_bots(self) -> list[tuple]:
+        with self._lock:
+            return self.conn.execute("SELECT id, folder, name, seen FROM project_bots").fetchall()
+
+    def project_bots_put(self, rows: list[tuple]) -> None:
+        """(id, 폴더, 이름, 본 시각). 이름이 바뀌면 덮는다."""
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "INSERT INTO project_bots (id, folder, name, seen) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET folder=excluded.folder, name=excluded.name, seen=excluded.seen", rows)
+
+    def project_places(self) -> list[tuple]:
+        with self._lock:
+            return self.conn.execute("SELECT path, repo, name FROM project_places").fetchall()
+
+    def project_places_put(self, rows: list[tuple]) -> None:
+        """(경로, 리포 이름, 작업 이름). 빈 값은 기존 값을 지우지 않는다."""
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "INSERT INTO project_places (path, repo, name) VALUES (?, ?, ?)"
+                " ON CONFLICT(path) DO UPDATE SET"
+                " repo=COALESCE(excluded.repo, repo), name=COALESCE(excluded.name, name)", rows)
+
+    def session_parents(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.conn.execute("SELECT session, parent FROM session_links"))
+
+    def session_links_put(self, rows: list[tuple]) -> None:
+        """(세션, 띄운 세션, 근거). 지시문에서 찾은 값(prompt)은 이미 있는 값을, 프록시가 본 값은 파견 기록을 덮지 않는다."""
+        rows = [r for r in rows if r[0] and r[1] and r[0] != r[1]]
+        with self._lock, self.conn:
+            before = self.conn.total_changes
+            self.conn.executemany(
+                "INSERT INTO session_links (session, parent, src) VALUES (?, ?, ?)"
+                " ON CONFLICT(session) DO UPDATE SET parent=excluded.parent, src=excluded.src"
+                " WHERE (excluded.parent != session_links.parent OR excluded.src != session_links.src)"
+                " AND (excluded.src = 'orca' OR (excluded.src = 'proxy' AND session_links.src != 'orca'))", rows)
+            if self.conn.total_changes != before:
+                self.links_changed = True
+
+    def session_first_cwds(self, sessions: list[str]) -> dict[str, str]:
+        """세션 -> 가장 이른 메시지의 폴더(훅 기록이 없는 세션의 시작 폴더)."""
+        out: dict[str, str] = {}
+        with self._lock:
+            for i in range(0, len(sessions), 500):
+                part = sessions[i:i + 500]
+                for sid, cwd, _at in self.conn.execute(
+                        "SELECT session, cwd, MIN(at) FROM tokens_entries WHERE cwd IS NOT NULL AND session IN (%s)"
+                        " GROUP BY session" % ",".join("?" * len(part)), part):
+                    out[sid] = cwd
+        return out
+
+    def request_sources_put(self, file: str, rows: list[tuple], mark: tuple[str, str]) -> None:
+        """출처표 파일 하나를 통째로 바꾼다. rows: (uniq, source, name, grade, bot, bot_grade), mark: 읽은 표시(meta)."""
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM request_sources WHERE file = ?", (file,))
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO request_sources (file, uniq, source, name, grade, bot, bot_grade)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)", ((file, *r) for r in rows))
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", mark)
+
     # -- 로컬 프록시 요청 로그
     PROXY_COLS = ("uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,"
-                  " u5, u7, r5, r7, s5, s7, dur_ms, client, cache_write_1h")
+                  " u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, cache_write_1h")
+    # 나중에 생긴 칸 - 다시 읽을 때 빈 칸만 채운다
+    PROXY_FILL = ("dur_ms", "client", "sid", "parent", "cache_write_1h")
 
     def proxy_add(self, rows: list[tuple]) -> int:
         """(uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,
-        u5, u7, r5, r7, s5, s7, dur_ms, client, cache_write_1h) 벌크 삽입. 같은 uniq 는 비어 있던
-        dur_ms·client·cache_write_1h 만 채운다(옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
+        u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, cache_write_1h) 벌크 삽입.
+        같은 uniq 는 비어 있던 PROXY_FILL 칸만 채운다(옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
         if not rows:
             return 0
         with self._lock, self.conn:
             before = self.conn.total_changes
             self.conn.executemany(
                 "INSERT INTO proxy_requests (%s) VALUES"
-                " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT(uniq) DO UPDATE SET"
-                " dur_ms = COALESCE(proxy_requests.dur_ms, excluded.dur_ms),"
-                " client = COALESCE(proxy_requests.client, excluded.client),"
-                " cache_write_1h = COALESCE(proxy_requests.cache_write_1h, excluded.cache_write_1h)"
-                " WHERE (proxy_requests.dur_ms IS NULL AND excluded.dur_ms IS NOT NULL)"
-                " OR (proxy_requests.client IS NULL AND excluded.client IS NOT NULL)"
-                " OR (proxy_requests.cache_write_1h IS NULL AND excluded.cache_write_1h IS NOT NULL)"
-                % self.PROXY_COLS, rows)
+                " (%s) ON CONFLICT(uniq) DO UPDATE SET %s WHERE %s" % (
+                    self.PROXY_COLS, ", ".join("?" * len(self.PROXY_COLS.split(","))),
+                    ", ".join("%s = COALESCE(proxy_requests.%s, excluded.%s)" % (c, c, c) for c in self.PROXY_FILL),
+                    " OR ".join("(proxy_requests.%s IS NULL AND excluded.%s IS NOT NULL)" % (c, c)
+                                for c in self.PROXY_FILL)), [r + (None,) * (23 - len(r)) for r in rows])
             return self.conn.total_changes - before
 
     def proxy_prune(self, before: int) -> None:
@@ -833,15 +927,19 @@ class DashDB:
                 "SELECT DISTINCT t.session FROM proxy_requests p JOIN tokens_entries t ON t.rid = p.rid"
                 " WHERE p.label = ? AND p.at >= ? AND t.session IS NOT NULL", (label, since))]
 
-    def proxy_unmatched(self, label: str, since: int) -> list[tuple]:
-        """이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청). pass 모드는 서비스 기록이 센다."""
+    def proxy_unmatched(self, label: str, since: int, session: str | None = None) -> list[tuple]:
+        """이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청). pass 모드는 서비스 기록이 센다.
+        끝 칸들: 부른 세션, 부모 세션, 출처표의 (출처, 이름, 등급, 봇, 봇 등급). session 을 주면 그 세션이 부른 것만."""
         with self._lock:
             return self.conn.execute(
-                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write, p.client, p.cache_write_1h"
+                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write, p.client,"
+                " p.sid, p.parent, a.source, a.name, a.grade, a.bot, a.bot_grade, p.cache_write_1h"
                 " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
+                " LEFT JOIN request_sources a ON a.uniq = p.uniq"
                 " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
                 " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
-                "      + COALESCE(p.cache_write, 0)) > 0 ORDER BY p.at", (label, since)).fetchall()
+                "      + COALESCE(p.cache_write, 0)) > 0 AND (?3 IS NULL OR p.sid = ?3) ORDER BY p.at",
+                (label, since, session)).fetchall()
 
     def proxy_usage_rows(self, label: str, since: int) -> list[tuple]:
         """사용률 배분(proxy_window_attr)용 이 라벨의 프록시 행 전부(swap·pass) 시각순:
@@ -919,6 +1017,8 @@ def limit_event(obj: dict, path: Path, lineno: int) -> tuple | None:
 
 
 TITLE_MAX = 120
+COORD_LINES = 40               # 코디네이터 id 를 찾는 앞줄 수(첫 지시문은 파일 맨 앞에 있다)
+SESSION_FIELD_RE = re.compile(r'"sessionId"\s*:\s*"([A-Za-z0-9-]{1,80})"')
 
 
 def parse_claude_jsonl(path: Path, events: list | None = None,
@@ -936,6 +1036,12 @@ def parse_claude_jsonl(path: Path, events: list | None = None,
         return rows
     with fh:
         for lineno, line in enumerate(fh):
+            if meta is not None and lineno < COORD_LINES and "orca_session_id:" in line:
+                # Orca 워커의 첫 지시문에서 띄운 세션의 id 만 꺼낸다(본문은 읽는 즉시 버린다)
+                found = pj.COORDINATOR_RE.search(line)
+                sid_m = SESSION_FIELD_RE.search(line)
+                if found and sid_m:
+                    meta.setdefault(sid_m.group(1), {}).setdefault("coordinator", found.group(1))
             # json.loads 전에 싼 문자열 검사로 사용량 없는 줄(user 등)을 걸러낸다.
             if ('"usage"' not in line and '"costUSD"' not in line
                     and (events is None or '"rate_limit"' not in line)
@@ -1011,7 +1117,8 @@ def parse_claude_jsonl(path: Path, events: list | None = None,
                          tokens["cache_5m"], tokens["cache_1h"],
                          tokens["cache_read"], cost, iso_epoch(obj.get("timestamp")),
                          sid if isinstance(sid, str) and sid else None,
-                         Path(cwd).name if isinstance(cwd, str) and cwd else None))
+                         Path(cwd).name if isinstance(cwd, str) and cwd else None,
+                         cwd if isinstance(cwd, str) and cwd else None))
     return rows
 
 
@@ -1238,6 +1345,7 @@ def proxy_row(obj: Any) -> tuple | None:
             _proxy_int(obj.get("in")), _proxy_int(obj.get("out")), _proxy_int(obj.get("cr")),
             _proxy_int(obj.get("cw")), _proxy_float(obj.get("u5h")), _proxy_float(obj.get("u7d")),
             _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7, _proxy_int(obj.get("dur_ms")), client,
+            *(obj[k] if isinstance(obj.get(k), str) and pj.UUID_RE.match(obj[k]) else None for k in ("sid", "parent")),
             _proxy_int(obj.get("cw1h")))
 
 
@@ -1275,6 +1383,7 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
                         rows.append(row)
         except OSError:
             return 0, start
+        db.session_links_put([(r[20], r[21], "proxy") for r in rows if r[20] and r[21]])
         return db.proxy_add(rows), pos
 
     if ino != st.st_ino:                    # 첫 적재(ino 0)도 .1 을 먼저 읽는다(대시보드보다 먼저 회전한 경우)
@@ -1773,8 +1882,9 @@ class TokenScanner:
     """
 
     def __init__(self, db: DashDB, root: str | Path, enabled: bool = True,
-                 services_dir: str | Path | None = None):
+                 services_dir: str | Path | None = None, projects: Any = None):
         self.db = db
+        self.projects = projects           # Projects | None - 스캔이 끝날 때 봇·작업공간 이름을 다시 읽는다
         self.root = Path(root).expanduser()
         self.services_dir = services_dir   # 외부 서비스 기록 폴더(<이름>/projects 도 함께 읽는다)
         self.enabled = enabled
@@ -1834,6 +1944,8 @@ class TokenScanner:
                     self.db.add_session_meta(smeta)
                     self.db.set_file_meta(str(path), *meta)
                 self.progress["done"] += 1
+            if self.projects is not None:
+                self.projects.refresh()
             self.scanned_at = now_i()
             self.db.meta_set("tokens_scanned_at", str(self.scanned_at))
         except Exception as exc:                          # 스캐너는 죽지 않는다
@@ -2787,7 +2899,7 @@ class App:
                  peers: PeerNames | None = None, token_log: str | Path | None = None,
                  tokens_enabled: bool = True, services_dir: str | Path | None = None,
                  proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
-                 device_names: DeviceNames | None = None, agy=None):
+                 device_names: DeviceNames | None = None, agy=None, projects=None):
         self.cct = cct
         self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
@@ -2807,6 +2919,7 @@ class App:
         if agy is not None:
             agy.on_done = self._agy_done
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
+        self.projects = projects or pj.Projects(self.db, sessions_file=sessions_file)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
         self.web_dir = Path(web_dir).expanduser()
@@ -2963,6 +3076,9 @@ class App:
         added = proxy_ingest(self.db, self.proxy_log)
         if not added:
             return
+        if self.db.links_changed:
+            self.db.links_changed = False
+            self.projects.reload()
         self.db.proxy_prune(now_i() - TOKENS_DAYS_MAX * 86400)
         known = {e["label"] for e in self.snapshot()[2] if e["has_token"]}
         changed = False
@@ -3656,7 +3772,7 @@ class App:
         prox = self.db.proxy_rid_labels([r[10] for r in rows])
         reqs = []
         for (at, _sid, _project, model, i, o, c5m, c1h, cr,
-             cost, rid) in rows:
+             cost, rid, _cwd) in rows:
             # 프록시가 실제로 보낸 계정이 있으면 그것, 없으면 세션 훅 기록(시작 라벨)
             got = prox[rid][0] if rid in prox else (label_at(marks[session], at) if session in marks else None)
             if got != label:
@@ -3665,6 +3781,15 @@ class App:
                 "at": at, "model": model, "input": int(i or 0),
                 "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
                 "cache_read": int(cr or 0), "cost": float(cost or 0.0)}))
+        # 대화 기록에 없는 이 세션의 보조 호출(제목 짓기, 압축 등) - 세션 표의 합과 맞게 함께 보인다
+        for (at, _dev, model, i, o, cr, cw, *_rest, cw1h) in self.db.proxy_unmatched(
+                label, now_i() - days * 86400, session):
+            tokens = proxy_tokens(i, o, cr, cw, cw1h)
+            reqs.append(mark_estimate({
+                "at": at, "model": model or "?", "input": tokens["input"], "output": tokens["output"],
+                "cache_create": tokens["cache_5m"] + tokens["cache_1h"], "cache_read": tokens["cache_read"],
+                "cost": entry_cost(model or "", tokens, None) or 0.0}))
+        reqs.sort(key=lambda r: r["at"])
         return {"ok": True, "label": label, "session": session, "requests": reqs}
 
     def _account_payload(self, label: str, days: int) -> dict:
@@ -3690,6 +3815,7 @@ class App:
         rows = self.db.session_entries_rid(mine, min(win_floor, month0))
         prox = self.db.proxy_rid_labels([r[10] for r in rows])
         rid_sid = {r[10]: r[1] for r in rows if r[10]}
+        first_cwd = self.db.session_first_cwds(sorted({r[1] for r in rows if r[1]}))
         mac = self.mac_name()
 
         def svc_name(sid: str | None, at: int) -> str | None:
@@ -3707,11 +3833,17 @@ class App:
                 return svc or self.proxy_origin(dev, client, mode)
             return svc or mac
 
+        def place_of(sid: str | None, at: int, cwd: str | None, folder: str | None) -> dict:
+            """메시지의 프로젝트. 서비스가 임시 폴더에서 부른 것은 서비스 이름으로 적는다."""
+            place = self.projects.resolve(sid, cwd, at, folder=folder, start=first_cwd.get(sid or ""))
+            svc = svc_name(sid, at) if place["kind"] in ("temp", "none") else None
+            return {"kind": "service", "key": "svc:" + svc, "label": svc} if svc else place
+
         msgs, win_msgs = [], []
         month_models: set[str] = set()
         month_cost = 0.0
         for (at, sid, project, model, i, o, c5m, c1h, cr,
-             cost, rid) in rows:
+             cost, rid, cwd) in rows:
             # 메시지 계정: 프록시 로그(실제로 보낸 계정)가 있으면 그것, 없으면 세션 훅 기록
             got = prox[rid][0] if rid in prox else (label_at(marks[sid], at) if sid in marks else None)
             if got != label:
@@ -3721,7 +3853,8 @@ class App:
                 month_models.add(model or "")
             if at < win_floor:
                 continue
-            m = {"at": at, "session": sid, "project": project or "-",
+            m = {"at": at, "session": sid,
+                 "place": place_of(sid, at, cwd, project),
                  # 기록 시작 전의 서비스 사용 후보: 창마다 기록 전 몫에 든 부분만 account_windows 가 뺀다
                  "pre_tracking": (sid not in host_ids and tracking_since is not None
                                   and at < tracking_since),
@@ -3736,11 +3869,12 @@ class App:
             if at >= since:
                 msgs.append(m)
         # 이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청)은 "<기기>[ · <도구>]" 몫으로
-        for (at, device, model, i, o, cr, cw, client, cw1h) in self.db.proxy_unmatched(label, min(win_floor, month0)):
-            # 1시간 몫을 남기지 않은 옛 줄(NULL)은 예전처럼 전부 5분 단가다 - 지난 집계 금액이 바뀌지 않는다.
-            c1h = min(int(cw1h or 0), int(cw or 0))
-            tokens = {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0) - c1h,
-                      "cache_1h": c1h, "cache_read": int(cr or 0)}
+        # 부른 세션을 알면 그 세션의 프로젝트로, 모르면 출처표의 출처로, 그것도 없으면 "대화 기록 없음"으로 센다.
+        unmatched = self.db.proxy_unmatched(label, min(win_floor, month0))
+        first_cwd.update(self.db.session_first_cwds(sorted({r[8] for r in unmatched if r[8]} - set(first_cwd))))
+        for (at, device, model, i, o, cr, cw, client, sid, parent,
+             source, source_name, grade, bot, bot_grade, cw1h) in unmatched:
+            tokens = proxy_tokens(i, o, cr, cw, cw1h)
             cost = entry_cost(model or "", tokens, None) or 0.0
             if at >= month0:
                 month_cost += cost
@@ -3748,11 +3882,24 @@ class App:
             if at < win_floor:
                 continue
             dev = device or "?"
-            # 세션 표 행은 기기·도구마다 하나(도구가 다른 요청을 한 행에 섞지 않는다). 키는 SESSION_RE 안
-            # 문자만 쓴다 - 행을 눌러 요청 목록을 열 때 400 이 나지 않게(목록은 비어 있다).
+            place = self.projects.resolve(sid, None, at, start=first_cwd.get(sid), parent=parent) if sid or parent else None
+            if place is None or place["kind"] == "none":
+                if source:
+                    place = {"kind": "source", "key": "source:" + source, "label": source_name}
+                else:
+                    grade, bot = pj.GRADE_UNKNOWN, None
+                    place = {"kind": "nolog", "key": "nolog:" + (client or ""),
+                             "label": pj.NO_LOG + " · " + (client_name(client) or "도구 모름")}
+            else:
+                grade = bot = None
+            # 세션 표 행: 기록이 있는 세션은 그 세션, 나머지는 기기·도구·프로젝트마다 하나(짧은 호출이 수천 줄이 되지
+            # 않게). 키는 SESSION_RE 안 문자만 쓴다 - 행을 눌러 요청 목록을 열 때 400 이 나지 않게(목록은 비어 있다).
             key = "proxy-" + dev + ("-" + client if client else "")
-            m = {"at": at, "session": re.sub(r"[^A-Za-z0-9-]", "-", key),
-                 "project": "-",
+            if place["kind"] != "nolog":
+                key += "-" + hashlib.sha1(place["key"].encode("utf-8")).hexdigest()[:8]
+            m = {"at": at, "session": sid if sid and (sid in first_cwd or sid in marks) and not grade
+                 else re.sub(r"[^A-Za-z0-9-]", "-", key),
+                 "place": place, "grade": grade, "caller": (bot, bot_grade) if bot else None,
                  "pre_tracking": False,
                  "origin": self.proxy_origin(dev, client, "swap"), "via": None, "proxied": True,
                  "model": model or "?", "input": tokens["input"],
@@ -3782,14 +3929,33 @@ class App:
             bump(summary, m)
             bump(by_origin.setdefault(m["origin"], blank(origin=m["origin"])), m)
             s = sessions.setdefault(m["session"], blank(
-                session=m["session"], project=m["project"], origin=m["origin"], via=m["via"],
+                session=m["session"], project=m["place"]["label"], key=m["place"]["key"],
+                task=m["place"].get("task"), bot=m["place"].get("via"),
+                origin=m["origin"], via=m["via"],
                 start=m["at"], end=m["at"], models={}, limit_errors=0))
             s["end"] = m["at"]
             s["models"][m["model"]] = s["models"].get(m["model"], 0) + 1
             bump(s, m)
             bump(models.setdefault(m["model"], blank(model=m["model"])), m)
-            bump(projects.setdefault(m["project"], blank(project=m["project"])), m)
+            p = projects.setdefault(m["place"]["key"], blank(
+                project=m["place"]["label"], key=m["place"]["key"], kind=m["place"]["kind"],
+                hint=m["place"].get("hint"), task=m["place"].get("task"), bots={}, grades={}, callers={}))
+            bump(p, m)
+            for field, value in (("grades", m.get("grade")), ("callers", m.get("caller"))):
+                if value:
+                    p[field][value] = p[field].get(value, 0.0) + m["cost"]
+            if m["place"].get("via"):
+                p["bots"][m["place"]["via"]] = p["bots"].get(m["place"]["via"], 0.0) + m["cost"]
         summary["sessions"] = len(sessions)
+        for p in projects.values():
+            p["bots"] = sorted(p["bots"], key=lambda b: -p["bots"][b])
+            p["callers"] = [{"bot": b, "grade": g, "cost": c}
+                            for (b, g), c in sorted(p["callers"].items(), key=lambda kv: -kv[1])]
+        pj.distinct_labels(list(projects.values()))
+        for s in sessions.values():        # 세션 표도 같은 이름을 쓴다
+            s["project"] = projects[s.pop("key")]["project"]
+        for p in projects.values():        # 묶음 키와 덧붙임은 전체 경로라 응답에 싣지 않는다
+            del p["key"], p["hint"]
         limits, win_limits = [], []
         for at, sid, kind, resets in self.db.session_limit_events(mine, win_floor):
             if sid not in marks or label_at(marks[sid], at) != label:
@@ -4404,11 +4570,43 @@ def make_server(bind: str, port: int, app: App) -> DashServer:
 
 FAKE_PEERS = {"100.64.0.2": "laptop", "100.64.0.3": "desktop"}   # 픽스처 기기 이름(중립)
 FAKE_DEVICE_NAMES = {"desktop": "desk-pc", "pc-one": "pc-1"}    # 픽스처 별칭(중립)
-FAKE_TASKS = [("cct", "main", "Add card reorder to dashboard"),
-              ("blog", "draft/nov", "Polish November retrospective"),
-              ("api-server", "fix/login", "Fix session timeout on login"),
-              ("notes", "main", "Summarize meeting notes"),
-              ("cct", "feat/usage", "Split usage by origin")]
+FAKE_HOME = "/work"
+FAKE_BOTS = [("00000000-0000-4000-8000-000000000001", "bot-1", "helper bot"),
+             ("00000000-0000-4000-8000-000000000002", "bot-2", "writer bot")]
+FAKE_PLACES = [("/work/orca/workspaces/api-server/otter", None, "Fix login timeout"),
+               ("/work/cct", "cct", None)]
+FAKE_TASKS = [("/work/.orca/bots/bot-1", "main", "Add card reorder to dashboard"),
+              ("/work/blog", "draft/nov", "Polish November retrospective"),
+              ("/work/orca/workspaces/api-server/otter", "fix/login", "Fix session timeout on login"),
+              ("/work/.orca/bots/bot-2", "main", "Summarize meeting notes"),
+              ("/work/cct/dashboard", "feat/usage", "Split usage by origin")]
+
+
+# (도구, 부모 세션을 아는가, 출처표 줄: 출처, 이름, 등급, 봇, 봇 등급)
+FAKE_REQUESTS = [("cc:sdk-cli", True, None), ("cc:sdk-cli", False, ("eval", "answer check", "실측", "helper bot", "실측")),
+                 ("cc:sdk-cli", False, ("eval", "answer check", "추정", "helper bot", "추정")),
+                 ("cc:orca", False, ("compact", "context summary", "실측", "writer bot", "추정")),
+                 ("cc-compat", False, None)]
+
+
+def fake_projects(db: DashDB, sessions_file: Path | None) -> Any:
+    """픽스처 모드의 봇·작업공간 이름(중립). 실제 Orca 폴더는 읽지 않는다."""
+    db.project_bots_put([(*b, now_i()) for b in FAKE_BOTS])
+    db.project_places_put(FAKE_PLACES)
+    # 작업공간 세션은 첫 봇의 세션이 띄운 것으로 잇는다
+    sids = {r[0]: r[1] for r in db.conn.execute(
+        "SELECT session, cwd FROM tokens_entries WHERE cwd IS NOT NULL ORDER BY at, session")}
+    parent = next((s for s, c in sids.items() if c == FAKE_TASKS[0][0]), None)
+    db.session_links_put([(s, parent, "orca") for s, c in sids.items() if parent and c == FAKE_PLACES[0][0]])
+    # 대화 기록에 없는 요청: 부모를 아는 것, 출처표에 있는 것(실측·추정), 아무것도 모르는 것
+    reqs, now = [], now_i()
+    for n, (client, par, src) in enumerate(FAKE_REQUESTS * 3):
+        reqs.append(("r:fake-%d" % n, "fake-%d" % n, now - 3600 * (n + 1), "main", "mac", "claude-sonnet-5-5", "swap", 200,
+                     4_000, 9_000, 200_000, 60_000, *(None,) * 6, 9000, client, None, parent if par else None))
+    db.proxy_add(reqs)
+    db.request_sources_put("fake", [(r[0], *src) for r, (_c, _p, src) in zip(reqs, FAKE_REQUESTS * 3) if src],
+                           ("request_sources:fake", "0"))
+    return pj.Projects(db, home=FAKE_HOME, sessions_file=sessions_file)
 
 
 def seed_fake_sessions(db: DashDB, cct: "FakeCct", path: Path, ledger_path: Path) -> None:
@@ -4437,13 +4635,13 @@ def seed_fake_sessions(db: DashDB, cct: "FakeCct", path: Path, ledger_path: Path
             for j in range(n_ses):
                 sid = "f%07d-%04d-4000-8000-%012d" % (li, k, j)
                 origin = origins[(k + j + li) % len(origins)]
-                proj, branch, title = FAKE_TASKS[(k * 2 + j + li) % len(FAKE_TASKS)]
+                cwd, branch, title = FAKE_TASKS[(k * 2 + j + li) % len(FAKE_TASKS)]
                 t0 = start + 600 + j * 3000
                 if t0 > now:
                     continue
                 first_ts = t0 if first_ts is None else min(first_ts, t0)
                 hook_lines.append({"ts": t0, "session_id": sid, "label": label,
-                                   "source": "startup", "cwd": "/work/" + proj, "origin": origin})
+                                   "source": "startup", "cwd": cwd, "origin": origin})
                 meta[sid] = {"title": title, "branch": branch}
                 for q in range(6):
                     at = t0 + q * 400
@@ -4457,7 +4655,7 @@ def seed_fake_sessions(db: DashDB, cct: "FakeCct", path: Path, ledger_path: Path
                     rows.append(("fake-ses:%s:%d" % (sid, q),
                                  time.strftime("%Y-%m-%d", time.localtime(at)), model,
                                  tok["input"], tok["output"], tok["cache_5m"], tok["cache_1h"],
-                                 tok["cache_read"], entry_cost(model, tok, None), at, sid, proj))
+                                 tok["cache_read"], entry_cost(model, tok, None), at, sid, Path(cwd).name, cwd))
             ext = [0, 6, 14, 3, 22][(k + li) % 5] * (0.2 if ultra else 1.0)
             if ext:
                 at = start + 5400
@@ -4580,6 +4778,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="로컬 프록시 설정 (기본 ~/.claude/cct-proxy.json, 요청 로그 경로·지갑을 여기서 읽음)")
     p.add_argument("--device-names", default="~/.claude/cct-device-names.json",
                    help="기기 이름 별칭 표 (기본 ~/.claude/cct-device-names.json, 예시 dashboard/device-names.example.json)")
+    p.add_argument("--orca-dir", default="~/.orca",
+                   help="Orca 데이터 폴더 - 봇·작업 이름을 읽기만 한다 (기본 ~/.orca, 없으면 건너뜀)")
+    p.add_argument("--sources-dir", default="~/.local/share/cct-attribution",
+                   help="대화 기록에 없는 요청의 출처표 폴더(<이름>/attribution.jsonl) - 읽기만 한다 (없으면 건너뜀)")
     p.add_argument("--no-tokens", action="store_true",
                    help="JSONL 토큰 스캔 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
@@ -4641,12 +4843,15 @@ def main(argv: list[str] | None = None) -> int:
         seed_fake_sessions(db, cct, fake_sessions, fake_ledger)   # type: ignore[arg-type]
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
+        projects = fake_projects(db, fake_sessions)
         providers = agy = None
         if not args.no_providers:
             providers, agy = pv.FakeProviderManager(fixtures), pv.FakeAgyUsage(fixtures)
     else:
+        projects = pj.Projects(db, orca_dir=args.orca_dir, sessions_file=args.sessions_file,
+                               sources_dir=args.sources_dir)
         scanner = None if args.no_tokens else TokenScanner(db, args.projects_dir,
-                                                           services_dir=args.services_dir)
+                                                           services_dir=args.services_dir, projects=projects)
         notifier = notify_macos
         providers = agy = None
         if not args.no_providers:
@@ -4675,6 +4880,7 @@ def main(argv: list[str] | None = None) -> int:
                                           or "~/.claude/cct-proxy-log.jsonl"),
         proxy_config_path=None if args.fake else args.proxy_config,
         device_names=DeviceNames(fixed=FAKE_DEVICE_NAMES) if args.fake else DeviceNames(args.device_names),
+        projects=projects,
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,
