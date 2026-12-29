@@ -33,6 +33,7 @@ h1,h2,h3{margin:0;font-weight:600}
 
 /* ── 컨트롤 ───────────────────────────────────────────────────────── */
 .btn{font:500 12px/1 var(--font);color:var(--fg-2);background:var(--surface-3);border:1px solid var(--line);border-radius:var(--r-ctl);height:28px;padding:0 12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:var(--t);transition-property:background-color,border-color,color}
+a.btn{text-decoration:none}
 .btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong);color:var(--fg)}
 .btn:disabled{opacity:.42;cursor:not-allowed}
 .ac-act .btn[data-needs-write]:disabled{opacity:.65}   /* 옆에 이유를 적으므로 글자는 읽히게 둔다 */
@@ -400,6 +401,9 @@ body.write .acct.add{display:flex}
 .dt-table td.ok{color:var(--ok)} .dt-table td.warn{color:var(--warn)} .dt-table td.bad{color:var(--bad)} .dt-table .dim{color:var(--fg-dim)}
 .pc-table td.tm{white-space:normal;overflow-wrap:anywhere;min-width:18ch}
 .pc-table td.tm small{display:block;font-size:11px;line-height:1.5}
+.wk-table .wk-bot,.wk-table th:nth-child(2){text-align:left}
+.wk-table .wk-bot{white-space:normal;min-width:12ch;font-family:var(--font)}
+.wk-table td[data-k] small{display:block;font-size:11px;line-height:1.5}
 .pc-warn{margin:0;padding:10px 14px;border-radius:var(--r-ctl);background:var(--warn-tint);color:var(--warn);font-size:12.5px;line-height:1.6}
 .pc-warn a{color:inherit}
 #prov-rest a,.dt-foot a{color:var(--accent)}
@@ -473,6 +477,9 @@ tr.dt-sub td{background:var(--bg);padding:0}
   .dt-table>tbody>tr>:is(.tm,.dt-org,.dt-task,.dt-wsplit,[colspan]){grid-column:1/-1}
   .dt-table>tbody>tr>td.tm{max-width:none}   /* 위 32vw 를 푼다 - 구간 끝 시각과 세션 ID 가 잘린다 */
   .dt-table>tbody>tr>.dt-wsplit{order:1}
+  /* 작업, (띄운 봇, 합계), (클로드, GPT, Antigravity) 세 줄로 쌓는다 */
+  .wk-table>tbody>tr>.wk-bot{grid-column:span 2}
+  .wk-table>tbody>tr>td[data-k]:not(.wk-bot,.wk-sum){order:1}
   .dt-table>tbody>tr>td .dt-mix{width:100%;max-width:110px}
   .dt-table>tbody>tr.dt-more>td{text-align:center}
   .dt-req{padding-left:8px}

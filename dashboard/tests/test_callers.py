@@ -915,13 +915,13 @@ def test_agy_page(w, tmp_path):
     page = text(out["pages"][0])
     assert "Fix login · 띄운 봇 helper bot(추정)" in page and "단가 없음" in page and "Google 공개 단가 (2026-12-29 확인)" in page
     assert "agy 대화 기록에 있는 것만" in page and "opencodex" not in page and "계정 모름" not in page and "토큰이 이어진 곳" not in page
-    assert "부른 곳: 실측 0건, 추정 3건, 모름 0건" in page
+    assert "누가 불렀나: 실측 0건, 추정 3건, 모름 0건" in page
     mixed = json.loads(json.dumps(w.agy()))
     mixed["projects"] = [dict(mixed["projects"][0], callers=[{"bot": "A", "grade": "실측"}], requests=11, guessed=10)]
     many = json.loads(json.dumps(mixed))
     many["projects"][0]["callers"] = [{"bot": b, "grade": "추정" if b == "D" else "실측"} for b in "ABCD"]
-    assert "외 1 · 부른 곳 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": many}])["pages"][0])
-    assert "띄운 봇 A · 부른 곳 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": mixed}])["pages"][0])
+    assert "외 1 · 누가 불렀는지 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": many}])["pages"][0])
+    assert "띄운 봇 A · 누가 불렀는지 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": mixed}])["pages"][0])
     assert "7일 API 환산 $0.01 + 단가 없음" in text(out["cards"][0]) and 'href="#/provider/agy"' in out["cards"][0]
 
 

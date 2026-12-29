@@ -472,6 +472,8 @@ class CallLog:
     cards: () -> [(카드 id, 계정 해시, 주간 창 초기화 시각 | None)] - 연결된 GPT 카드
     """
 
+    KINDS = (GPT, AGY)
+
     def __init__(self, db: Any, cells: Any, names: Any, log_path: str | Path | None,
                  sessions_dir: str | Path | None = None, cards: Callable[[], list[tuple]] = list,
                  agy_dir: str | Path | None = None, callers: Any = None):
@@ -852,17 +854,21 @@ class CallLog:
         return (self.cells.sync(), self.cells.names_rev, self.links_rev, self._shown(), self.sessions_ok,
                 tuple(c[0] for c in self._cards or ()), agy and (agy.state, agy.folders_ok, agy.rev), who and (who.rev, who.ok))
 
-    def _place(self, projects: Any, conv: str, client: str, at: int, tool: Callable[[str], str]) -> tuple[dict, str, str | None]:
-        """대화 -> (프로젝트, 부른 곳을 어떻게 알았나(실측 | 추정 | 모름), 부른 봇)."""
+    def where(self, conv: str) -> tuple[str | None, str | None, tuple[str, str] | None]:
+        """대화 -> (세션, 폴더, (부른 세션, 등급) | None). self.cells.lock 을 잡고 부른다."""
         marks = (self.cells.names_rev, self.agy and self.agy.rev)
         if self._convs is None or self._convs[0] != marks:
             self._convs = marks, {c: rest for c, *rest in self.db.read("SELECT conv, sid, cwd FROM call_sessions")}
         sid, cwd = self._convs[1].get(conv) or (None, None)
+        return sid, cwd, self.callers.of(conv) if self.callers is not None else None
+
+    def _place(self, projects: Any, conv: str, client: str, at: int, tool: Callable[[str], str]) -> tuple[dict, str, str | None]:
+        """대화 -> (프로젝트, 부른 곳을 어떻게 알았나(실측 | 추정 | 모름), 부른 봇)."""
+        sid, cwd, who = self.where(conv)
         nolog = {"kind": "nolog", "key": "nolog:" + client, "label": self.names.NO_LOG + " · " + tool(client)}
         own = projects.resolve(sid, cwd, at, start=cwd) if sid else nolog
         if own["kind"] == "bot" or sid and projects.parent_of(sid, cwd):
             return own, self.names.GRADES[0], own.get("via")       # 폴더나 Orca 의 기록이 말해 준다
-        who = self.callers.of(conv) if self.callers is not None else None
         if who is None:
             return own, self.names.GRADES[2], None
         p = projects.resolve(sid, cwd, at, start=cwd, parent=who[0])
@@ -872,7 +878,7 @@ class CallLog:
             return p, who[1], None                 # 줄 이름이 이미 그 봇이다
         return p, who[1], p.get("via")
 
-    def _source(self, usage: Any, kind: str, since: int, until: int) -> dict:
+    def source(self, usage: Any, kind: str, since: int, until: int) -> dict:
         oldest = self.db.read("SELECT MIN(at) FROM call_log WHERE kind = ?", (kind,))[0][0]
         lost = sum(a[0] for a in usage("?" + (AGY if kind == AGY else "")).span(since, until).values())
         if kind == AGY:
@@ -917,7 +923,7 @@ class CallLog:
                             row["guessed"] += a[0]
                         if bot:
                             row["callers"][bot, grade] = row["callers"].get((bot, grade), 0) + a[0]
-            sources = {kind: self._source(usage, kind, since, until) for kind in kinds}
+            sources = {kind: self.source(usage, kind, since, until) for kind in kinds}
             linked = sorted({*self._links.values(), *([AGY] if sources.get(AGY, {}).get("since") else [])})
         out = {"ok": True, "days": days, "linked": linked}
         if pid is None:

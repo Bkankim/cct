@@ -93,7 +93,7 @@
 
   <section class="block">
     <div class="block-head">
-      <div class="bh-left"><h2>비용</h2><span class="hint">API 환산</span></div>
+      <div class="bh-left"><h2>비용</h2><span class="hint">API 환산</span><a class="btn sm" href="#/work">작업별 비용</a></div>
       <div class="tok-ctl">
         <span class="hint" id="tok-scanned"></span>
         <label class="selwrap" for="sel-tok-days">기간
@@ -126,7 +126,7 @@
     <ul class="loglist" id="log"></ul>
   </details>
 </div>
-<!-- 계정 상세 (#/account/<라벨>)와 GPT 상세 (#/provider/<카드>) - 카드를 누르면 열린다. /api/account 와 /api/calls 만 읽는다(프로브 0회). -->
+<!-- 계정 상세 (#/account/<라벨>)와 GPT 상세 (#/provider/<카드>)는 카드를, 작업별 비용 (#/work)은 비용 제목 옆 단추를 누르면 열린다. /api/account, /api/calls, /api/work 만 읽는다(프로브 0회). -->
 <div class="app" id="detail" hidden></div>
 <div class="tip" id="dt-tip" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

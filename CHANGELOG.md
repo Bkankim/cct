@@ -2,6 +2,18 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: cost per task across Claude, GPT and Antigravity.** The new "작업별 비용" button next to the cost heading opens
+  a table with one line per Orca workspace: task name, the bot that started it, Claude, GPT, Antigravity and the total
+  (API-equivalent), for 24 hours, 7 days and 30 days, largest first. What a session in a workspace started (headless
+  runs, codex, agy) counts for that workspace.
+  - What a bot spent outside any workspace is one "작업 없음" line per bot. Requests with neither a folder nor a caller
+    stay on one "모름" line at the bottom and are not spread over the others.
+  - Amounts tied to a caller by estimate are in the total and also shown as "그중 추정 $n". Models without a price show tokens only.
+  - Nothing is counted again: each column adds up to the detail pages it comes from. The Claude column is the sum of the
+    account pages, so it differs from the cost on the first screen, which counts only this machine's transcripts.
+  - The GPT and Antigravity pages used "추정" for two things. An estimated token count now reads "토큰 수 어림", and an
+    estimated caller reads "누가 불렀는지 추정".
+  - New file `dashboard/work.py` (keep it next to `server.py`) and new endpoint `GET /api/work`.
 - **Dashboard: the same detail page for Antigravity, and who called codex and agy.** The Antigravity card now opens tables
   by project and by model for 24 hours, 7 days and 30 days, read from the agy conversation files on this machine. An
   answer that is written to several files is counted once. Costs are API-equivalent at Google's published Standard

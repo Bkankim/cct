@@ -72,6 +72,11 @@ if(process.argv[4] === 'calls'){
                                         cards: (state.cards || []).map(c => T.callsCard(c[0], c[1], c[2])) }));
   process.exit(0);
 }
+// 작업별 비용: state = {pages: [{data, err, all}, ...]}  ->  [HTML, ...]
+if(process.argv[4] === 'work'){
+  process.stdout.write(JSON.stringify((state.pages || []).map(p => T.workHtml(p))));
+  process.exit(0);
+}
 // 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다
 if(process.argv[4] === 'syncwrite'){
   const mk = (busy) => ({ disabled: true, getAttribute: (k) => (k === 'aria-busy' && busy) ? 'true' : null,

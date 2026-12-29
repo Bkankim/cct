@@ -113,6 +113,22 @@ const lose = async () => { waits[waits.length-1].rej(new Error('끊김')); await
 const backoffs = () => later.filter(t => t.ms >= 2e3 && t.ms <= 60e3 && t.ms % 1e3 === 0 && ![3200, 5e3, 40e3].includes(t.ms));
 
 const CASES = {
+  async work_rest(){                     // 작업별 비용을 펼쳤다 접고, 값이 바뀐 뒤 다시 펼친다
+    const cell = (cost, more) => Object.assign({cost, tokens: 10, guessed: 0, unpriced: 0, unread: 0}, more), none = cell(0, {tokens: 0});
+    const src = {state: 'ok', since: 1, bad_lines: 0, sessions_ok: true}, few = '/api/work?days=7&top=15', all = '/api/work?days=7';
+    const page = (cost, n) => ({ok: true, days: 7, claude_ready: true, sources: {openai: src, agy: src}, unknown: null, rows_total: 20,
+      total: Object.assign(cell(cost), {claude: cell(cost), openai: none, agy: none}),
+      rows: Array.from({length: n}, (_, k) => Object.assign(cell(1), {kind: 'work', task: 't' + k, place: 'p', bots: [], claude: cell(1), openai: none, agy: none}))});
+    const html = () => String(element('detail').innerHTML), look = () => [(/class="v">([^<]*)/.exec(html()) || [])[1], html().includes('t19')];
+    const toggle = async () => { on['detail:click']({target: {closest: s => s === '[data-wk-more]' ? {} : null}}); await flush(); };
+    ctx.location.hash = '#/work'; put(few, page(10, 15)); put(all, page(20, 20)); await boot(); await toggle(); const opened = look();
+    put(few, page(30, 15)); await toggle(); const folded = look();
+    hold.add(all); dead.add(all); await toggle(); const waiting = [look()[0], html().includes('접기')]; await free(all); const failed = look(), said = html().includes('새 값을 받지 못했습니다');
+    dead.delete(all); put(all, page(40, 20)); clock += 1e3; await toggle(); const again = look();
+    dead.add(few); hold.add(few); clock += 60e3; ctx.location.hash = ''; on['win:hashchange'](); ctx.location.hash = '#/work'; on['win:hashchange'](); await flush();       // 돌아와도 본 것보다 옛 값은 없다
+    const back = look(), asking = /1분 전<\/b> 값 · 확인 중/.test(html());
+    await free(few); return {opened, folded, waiting, failed, said, again, back, dated: [asking, /dt-meta bad">[^<]* 값</.test(html())]};
+  },
   async pushed(){                        // 누른 갱신의 결과는 서버가 밀어 준 답으로 바로 보인다 - 다시 묻지 않는다
     put(ST, at(1, 'a')); await boot(); const n = count('GET', ST);
     put('/api/refresh', {ok: true, started: true, targets: ['a'], state: at(2, 'a', {refreshing: true, refreshing_labels: ['a']})}); await press('usage', 'a');
