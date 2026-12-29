@@ -967,7 +967,7 @@ test_extra(){
   chk "bash set -u: bare cct -> 0" "0" "$rc"
   chk_has "bash set -u: bare cct injects default-label token" "tok=[sk-uenv]" "$out"
   out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/empty.env" bash -uc ". '$REPO/cct.sh'; cct check" 2>&1)"; rc=$?
-  chk "bash set -u: cct check -> 0" "0" "$rc"
+  chk "bash set -u: cct check, 점검한 계정 0개 -> 2" "2" "$rc"
   chk_has "bash set -u: cct check reports empty" "등록된 계정 없음" "$out"
 
   echo "-- bash set -e + pipefail smoke: expected misses still print diagnostics"
@@ -1335,6 +1335,7 @@ SHIM
   chk_not_has "토큰이 출력에 없다" "$tok_secret" "$out"
   chk_not_has "토큰이 curl argv에 없다" "$tok_secret" "$(cat "$sb/curl.argv" 2>/dev/null)"
   chk "토큰은 curl stdin으로만" "Authorization: Bearer $tok_secret" "$(cat "$sb/curl.stdin" 2>/dev/null)"
+  chk_has "프로브는 출력 1토큰만 요청한다" '"max_tokens":1,' "$(cat "$sb/curl.argv" 2>/dev/null)"
 
   echo "-- 쉼표-소수 로케일에서도 사용률이 0%로 뭉개지지 않는다 (레드팀 로케일 회귀)"
   if locale -a 2>/dev/null | grep -qi '^de_DE.UTF-8$'; then
@@ -1578,6 +1579,27 @@ SHIM
     '{"label":"alpha","state":"no_response","org":null,"now":1000000000,"probe":{"premium_model":"claude-fable-5","premium_http":null,"denied":"no_response","fallback":true},"windows":null}' \
     "$(usage_json alpha)"
   chk "--json 응답실패 rc=0" "0" "$(usage_json alpha >/dev/null 2>&1; echo $?)"
+
+  # 사용률 창이 하나도 없는 응답은 org 헤더가 있어도 ok 가 아니다. 401 은 다른 모델로 다시 부르지 않는다.
+  usage_http(){ # $1 상태 코드
+    rm -f "$sb/calls"
+    printf '#!/bin/sh\ncat > /dev/null\necho x >> "%s"\nprintf "%%s\\n" "HTTP/1.1 %s X" "anthropic-organization-id: org123456789"\n' "$sb/calls" "$1" > "$sb/bin/curl"
+    chmod 700 "$sb/bin/curl"
+  }
+  usage_http 529
+  chk "--json: 창 없는 529 는 no_response" \
+    '{"label":"alpha","state":"no_response","org":"org12345","now":1000000000,"probe":{"premium_model":"claude-fable-5","premium_http":529,"denied":"529","fallback":true},"windows":null}' \
+    "$(usage_json alpha)"
+  chk "529 는 폴백 모델까지 2회" "2" "$(grep -c x "$sb/calls")"
+  chk_has "사람용 출력도 실패로" "응답실패" \
+    "$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha" 2>&1)"
+  usage_http 403; usage_json alpha >/dev/null
+  chk "403 은 모델별 권한일 수 있어 2회" "2" "$(grep -c x "$sb/calls")"
+  usage_http 401
+  chk_has "401 은 폴백 안 함으로 표시" '"denied":"401","fallback":false' "$(usage_json alpha)"
+  chk "401 은 1회만" "1" "$(grep -c x "$sb/calls")"
+  chk_has "401 은 사람용 출력에도 토큰 거부로" "토큰 거부 (401)" \
+    "$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha" 2>&1)"
 
   chk "--json 라벨 2개 rc=2" "2" "$(usage_json a b >/dev/null 2>&1; echo $?)"
   chk "--json 중복 rc=2" "2" "$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; cct usage --json --json alpha" >/dev/null 2>&1; echo $?)"
@@ -4068,7 +4090,13 @@ case "${FB_CURL_MODE:-rejected}" in
   pastreset)
     printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
       'anthropic-ratelimit-unified-5h-utilization: 1.0' 'anthropic-ratelimit-unified-5h-reset: 999990000' 'anthropic-ratelimit-unified-5h-status: rejected' ;;
-  premium)
+  overloaded)   # 과부하 응답에도 org 헤더는 온다 - 사용률 창은 없다
+    printf '%s\n' 'HTTP/1.1 529 ' 'anthropic-organization-id: org123456789' ;;
+  only5h)
+    printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
+      'anthropic-ratelimit-unified-5h-utilization: 0.2' 'anthropic-ratelimit-unified-5h-reset: 1000005000' 'anthropic-ratelimit-unified-5h-status: allowed' ;;
+  premium|premium529)
+    if [ "$premium" = 1 ] && [ "$FB_CURL_MODE" = premium529 ]; then printf '%s\n' 'HTTP/1.1 529 '; exit 0; fi
     if [ "$premium" = 1 ]; then printf '%s\n' 'HTTP/1.1 429 ' 'x-should-retry: true'; exit 0; fi
     printf '%s\n' 'HTTP/1.1 200 OK' 'anthropic-organization-id: org123456789' \
       'anthropic-ratelimit-unified-5h-utilization: 0.2' 'anthropic-ratelimit-unified-5h-reset: 1000005000' 'anthropic-ratelimit-unified-5h-status: allowed' \
@@ -4144,15 +4172,21 @@ fb_stopfail_tests(){
   fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked"
   printf '%s' "$rl" | fbs FB_CURL_MODE=fail >/dev/null 2>&1
   chk "프로브 실패면 기본 만료 유지" "1000001800" "$(cut -f2 "$sb/tokens.env.fallback/blocked")"
+  for i in overloaded only5h premium529; do
+    fb_set "$rf" label alpha; fb_set "$rf" issued alpha; rm -f "$sb/tokens.env.fallback/blocked" "$sb/curl.log"
+    printf '%s' "$rl" | fbs FB_CURL_MODE="$i" >/dev/null 2>&1
+    chk "못 잰 창이 있으면($i) 막힘 유지" "1000001800" "$(cut -f2 "$sb/tokens.env.fallback/blocked" 2>/dev/null)"
+    chk "($i) 프로브가 실제로 돌았음" "yes" "$([ -s "$sb/curl.log" ] && echo yes || echo no)"
+  done
 
   echo "-- 4: 늦게 온 프로브는 다른 지문·더 새 기록을 건드리지 않는다"
   printf 'alpha\t1000001800\trate_limit\t1000000000\tnot-this-fp\n' > "$sb/tokens.env.fallback/blocked"
   env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
-    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":null,\"7d_oi\":null}}'"
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":{\"utilization\":0.5,\"reset\":1000135000,\"status\":\"allowed\"},\"7d_oi\":null}}'"
   chk "지문이 다르면 해제 안 함" "not-this-fp" "$(cut -f5 "$sb/tokens.env.fallback/blocked")"
   printf 'alpha\t1000001800\trate_limit\t1000000500\t%s\n' "$(printf '%s' fb-tok-alpha | shasum -a 256 | cut -c1-12)" > "$sb/tokens.env.fallback/blocked"
   env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
-    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":null,\"7d_oi\":null}}'"
+    ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" 1000000000 '{\"label\":\"alpha\",\"state\":\"ok\",\"org\":null,\"now\":1,\"probe\":{\"premium_model\":\"m\",\"premium_http\":200,\"denied\":null,\"fallback\":false},\"windows\":{\"5h\":null,\"7d\":{\"utilization\":0.5,\"reset\":1000135000,\"status\":\"allowed\"},\"7d_oi\":null}}'"
   chk "더 새 기록이면 해제 안 함" "1000000500" "$(cut -f4 "$sb/tokens.env.fallback/blocked")"
 
   echo "-- 4: 같은 초에 두 런이 같은 계정으로 429 - 먼저 시작한 프로브의 늦은 '거부 없음'이 뒤 막힘을 지우지 않는다"
@@ -4164,7 +4198,7 @@ fb_stopfail_tests(){
   printf '%s' "$rl" | fbs FB_CURL_MODE=fail >/dev/null 2>&1          # 같은 초 런 2 의 429 가 막힘을 다시 적음
   second_id="$(cut -f6 "$sb/tokens.env.fallback/blocked")"
   chk "같은 초 두 막힘의 기록 ID 가 다름" "yes" "$([ -n "$second_id" ] && [ "$first_id" != "$second_id" ] && echo yes || echo no)"
-  allowed='{"label":"alpha","state":"ok","org":null,"now":1,"probe":{"premium_model":"m","premium_http":200,"denied":null,"fallback":false},"windows":{"5h":null,"7d":null,"7d_oi":null}}'
+  allowed='{"label":"alpha","state":"ok","org":null,"now":1,"probe":{"premium_model":"m","premium_http":200,"denied":null,"fallback":false},"windows":{"5h":null,"7d":{"utilization":0.5,"reset":1000135000,"status":"allowed"},"7d_oi":null}}'
   env -i HOME="$sb" PATH=/usr/bin:/bin CCT_ENV_FILE="$sb/tokens.env" CCT_STICKY=0 CCT_FALLBACK_NOW=1000000000 bash --norc -c \
     ". '$REPO/cct.sh'; _cct_fb_probe_apply alpha \"\$(_cct_fb_fp alpha)\" '${first_id:-1000000000}' '$allowed'"
   chk "런 1 프로브의 늦은 거부 없음은 런 2 막힘을 안 지움" "alpha" "$(cut -f1 "$sb/tokens.env.fallback/blocked")"
@@ -4443,7 +4477,7 @@ px_field(){ px_state "$1" | awk -F '\t' -v n="$2" '{ print $n }'; }
 test_proxy(){
   echo "== 로컬 프록시 =="
   set +u
-  local sb out rc v v2 ep tok n sh d
+  local sb out rc v v2 ep tok n sh d t0
   sb="$(mktemp -d)"; fb_setup "$sb"; rm -rf "$sb/tokens.env.fallback"; d="$sb/tokens.env.fallback"
   px_mk_claude "$sb/bin"; fb_mk_curl "$sb/bin"
   pxc(){ px_env "$sb" bash --norc -c ". '$REPO/cct.sh'; $1" 2>&1; }
@@ -4558,11 +4592,11 @@ test_proxy(){
   echo "-- 7: 셸 export/unset 표식 규칙"
   for sh in bash zsh; do
     command -v "$sh" >/dev/null 2>&1 || continue
-    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; _cct_px_healthz(){ return 0; }; cct use alpha >/dev/null; echo \"A=\$ANTHROPIC_BASE_URL\"; _cct_px_healthz(){ return 1; }; cct refresh >/dev/null; echo \"B=\${ANTHROPIC_BASE_URL-unset}\"; export ANTHROPIC_BASE_URL=http://mine; cct off >/dev/null; echo \"C=\$ANTHROPIC_BASE_URL\"" 2>&1)"
+    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; _cct_px_healthz(){ _cct_px_read; _cct_px_hepoch=\$_cct_px_epoch _cct_px_hver=\$_cct_px_ver; }; cct use alpha >/dev/null; echo \"A=\$ANTHROPIC_BASE_URL\"; _cct_px_healthz(){ return 1; }; cct refresh >/dev/null; echo \"B=\${ANTHROPIC_BASE_URL-unset}\"; export ANTHROPIC_BASE_URL=http://mine; cct off >/dev/null; echo \"C=\$ANTHROPIC_BASE_URL\"" 2>&1)"
     chk_has "[$sh] 살아 있으면 export" "A=http://127.0.0.1:18781" "$out"
     chk_has "[$sh] 죽으면 unset" "B=unset" "$out"
     chk_has "[$sh] cct off 는 사용자 URL 보존" "C=http://mine" "$out"
-    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; export ANTHROPIC_BASE_URL=http://mine; _cct_px_healthz(){ return 0; }; cct use alpha >/dev/null; echo \"D=\$ANTHROPIC_BASE_URL M=\${CCT_PROXY_URL-unset}\"" 2>&1)"
+    out="$(px_env "$sb" "$sh" -c ". '$REPO/cct.sh'; export ANTHROPIC_BASE_URL=http://mine; _cct_px_healthz(){ _cct_px_read; _cct_px_hepoch=\$_cct_px_epoch _cct_px_hver=\$_cct_px_ver; }; cct use alpha >/dev/null; echo \"D=\$ANTHROPIC_BASE_URL M=\${CCT_PROXY_URL-unset}\"" 2>&1)"
     chk_has "[$sh] 사용자 URL 이 있으면 덮지 않음" "D=http://mine M=unset" "$out"
   done
   CCT_PROXY_CONFIG="$sb/none.json"
@@ -4587,6 +4621,27 @@ test_proxy(){
   chk "use → 헬퍼 런도 delta 로 강제 전환 표시" "delta" "$(fb_get "$d/runs/$lrid" force)"
   chk_has "use 출력에 전역 계정" "전역 계정 → delta" "$out"
   chk_has "프록시가 꺼져 있으면 알림" "프록시가 응답하지 않음" "$out"
+  # 전환 답은 프록시가 새 version 을 적용한 뒤에 나온다. 끝까지 안 되면 끝이 있는 기다림 뒤에 그 사실을 알린다.
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  local hz='_cct_px_healthz(){ echo x >> "$HOME/hz"; _cct_px_read; _cct_px_hepoch=$_cct_px_epoch; _cct_px_hlabel=$_cct_px_label; _cct_px_hver=$_cct_px_ver; _cct_px_hpend=0;'
+  rm -f "$sb/hz"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  out="$(pxc "$hz"' [ "$(grep -c x "$HOME/hz")" -ge 4 ] || _cct_px_hver=$((_cct_px_ver - 1)); }; cct use alpha')"; rc=$?
+  chk "적용 기다림 rc=0" "0" "$rc"
+  chk "적용될 때까지 4번 봄" "4" "$(grep -c x "$sb/hz")"
+  chk_not_has "적용되면 경고 없음" "⚠️" "$out"
+  t0="$(date +%s)"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  out="$(pxc "$hz"' _cct_px_hver=$((_cct_px_ver - 1)); }; cct use delta')"; rc=$?
+  chk "끝까지 적용 안 됨 rc=0(상태는 썼음)" "0" "$rc"
+  chk_has "적용 안 됨을 알림" "아직 적용하지 않음" "$out"
+  chk "기다림에 끝이 있음(10초 안)" "yes" "$([ $(( $(date +%s) - t0 )) -le 10 ] && echo yes || echo no)"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  out="$(pxc "$hz"' _cct_px_hpend=2; }; cct use alpha')"
+  chk_has "연결된 다른 기기가 남으면 알림" "다른 기기 2대" "$out"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  out="$(pxc "$hz"' _cct_px_hver=$((_cct_px_ver + 1)); _cct_px_hlabel=gamma; }; cct use delta')"
+  chk_has "그 사이 다른 전환이 이기면 알림" "지금 전역 계정은 'gamma'" "$out"
   v="$(px_field "$sb" 2)"
   printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
   out="$(pxc 'cct use gamma')"; rc=$?
