@@ -544,6 +544,17 @@ def test_same_header_value_does_not_wake_screens_every_time(app, proxied):
     assert app.pulse.seq == seq + 1 and app.db.history_count() == rows + 1
 
 
+def test_same_value_after_a_failure_wakes_the_screen(app, proxied):
+    # 실패한 카드가 되살아난 것은 사용률이 그대로여도 바뀐 것이다
+    proxied(ago=4)
+    app._proxy_tick()
+    app.state.observe("main", {"label": "main", "state": "http_error", "windows": {}}, int(time.time()) - 3)
+    proxied(ago=2)
+    seq = app.pulse.seq
+    app._proxy_tick()
+    assert app.state.account("main")["usage"]["state"] == "ok" and app.pulse.seq == seq + 1
+
+
 def test_concurrent_ticks_load_each_line_once(app, proxied):
     for n in range(40):
         proxied(ago=40 - n)
@@ -637,6 +648,17 @@ def test_prefetch_stops_at_daily_limit(app, shelf, monkeypatch):
     app.state.data["budget"]["day"] = "2000-01-01"
     app.state.bump_spared(1000)
     assert shelf.tick(srv.PREFETCH_SEC + 1) == 5
+
+
+def test_prefetch_count_is_written_before_asking(app, shelf, monkeypatch):
+    # 묻자마자 꺼져도 다시 떴을 때 쓴 횟수를 안다
+    kept, ask = [], app.providers.start_refresh_usage
+    def asking(*a, **k):
+        kept.append(json.loads(app.state.path.read_text())["budget"]["prefetches"])
+        return ask(*a, **k)
+    monkeypatch.setattr(app.providers, "start_refresh_usage", asking, raising=False)
+    shelf.tick()
+    assert kept == [1, 2]
 
 
 def test_prefetch_never_exceeds_probes_spared_today(app, shelf):

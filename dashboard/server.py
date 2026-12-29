@@ -3574,6 +3574,7 @@ class App:
                                  "status": st or ("rejected" if u >= 1 else "allowed")}
                            for key, u, r, st, at, last in (("5h", u5, r5, s5, at5, last5), ("7d", u7, r7, s7, at7, last7))
                            if u is not None and r is not None}
+                healed = (self.state.account(label).get("usage") or {}).get("state") != "ok"
                 usage = self.state.observe(label, {"label": label, "state": "ok", "windows": windows, "source": "proxy"},
                                            _at, partial=True)
                 if usage is None:
@@ -3581,9 +3582,9 @@ class App:
                 at, aged = max(w["at"] for w in windows.values()), True
                 value = [(w["utilization"], w["reset"], w["status"]) for w in windows.values()]
                 was = self._hist_seen.get(label, (0, None))
-                if was[1] == value and at - was[0] < AGE_PUSH_SEC:
+                if not healed and was[1] == value and at - was[0] < AGE_PUSH_SEC:
                     continue                              # 값이 그대로면 히스토리는 예전 간격으로만 적는다
-                moved = moved or was[1] != value
+                moved = moved or healed or was[1] != value
                 self._hist_seen[label] = (at, value)
                 self.db.record_usage(label, usage, at=at, src="proxy")
                 self._update_alerts(label, usage)
@@ -3613,6 +3614,7 @@ class App:
                 continue
             if not self.state.take_prefetch():
                 return
+            self.state.save()                             # 묻기 전에 적는다 - 바로 꺼져도 쓴 횟수가 남는다
             self._prefetch[v["id"]][0] = time.monotonic()
             if v["id"] == pv.AGY_ID:
                 self.agy.refresh(quiet=True)              # 실패 수는 _agy_done 이 센다
