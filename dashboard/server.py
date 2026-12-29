@@ -3040,8 +3040,8 @@ class State:
                     if was is None:
                         return w["at"] >= whole
                     had, more = was.get("at", 0), (w.get("utilization") or 0) - (was.get("utilization") or 0)
-                    if w["at"] == had:
-                        return more != 0             # 같은 초면 나중에 온 것. 값까지 같으면 바뀐 것이 없다
+                    if w["at"] == had:               # 같은 초면 새 창, 같은 창이면 높은 쪽. 같으면 바뀐 것이 없다
+                        return (w.get("reset") or 0) > (was.get("reset") or 0) or more > 0 and w.get("reset") == was.get("reset")
                     # 함께 떠 있던 요청 가운데 먼저 잰 높은 값이 늦게 적히기도 한다. 같은 창에서 사용률은 줄지 않으므로
                     # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
                     return w["at"] > had or (more > 0 and w["at"] >= whole and had - w["at"] <= UTIL_SETTLE_SEC
@@ -3644,15 +3644,18 @@ class App:
         """쓰기 명령 뒤에 부른다. 이 앞에 시작한 읽기는 결과를 남기지 못한다."""
         for w in (self._snap, *self._shell.values()):
             w.invalidate()
+        self.pulse.bump()            # 목록을 버린 뒤에 올린다 - 옛 목록으로 만든 상태에는 이보다 작은 번호가 붙는다
 
     def labels(self) -> list[str]:
         return [e["label"] for e in self.snapshot()[2]]
 
     # -- 상태 조립(PLAN 4.3)
-    def build_state(self, snap: tuple | None = None) -> dict:
+    def build_state(self, snap: tuple | None = None, seq: int | None = None) -> dict:
+        """snap 을 넘길 때는 그것을 읽기 전의 번호(seq)도 넘긴다."""
         # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다.
         # 번호도 먼저다 - 값을 읽는 사이 바뀐 것은 더 큰 번호로 다시 알려진다
-        seq, refreshing, running = self.pulse.seq, self.refreshing, self.refreshing_labels
+        seq = self.pulse.seq if seq is None else seq
+        refreshing, running = self.refreshing, self.refreshing_labels
         status, doctor, entries = snap or self.snapshot()
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
@@ -3715,8 +3718,9 @@ class App:
         }
 
     # -- 공통 헬퍼
-    def _ok(self, extra: dict | None = None, snap: tuple | None = None) -> tuple[int, dict]:
-        payload = {"ok": True, "state": self.build_state(snap)}
+    def _ok(self, extra: dict | None = None, lazy: bool = False) -> tuple[int, dict]:
+        seq = self.pulse.seq
+        payload = {"ok": True, "state": self.build_state(self.snapshot(lazy), seq)}
         if extra:
             payload.update(extra)
         return 200, payload
@@ -3941,8 +3945,9 @@ class App:
 
     # -- API
     def api_state(self) -> Any:
+        seq = self.pulse.seq
         snap, at, stale = self._snap.get()
-        return pb.Body(self.build_state(snap), at, stale)
+        return pb.Body(self.build_state(snap, seq), at, stale)
 
     def api_watch(self, query: dict) -> Any:
         """상태가 화면이 본 것(boot, since)과 달라질 때까지 기다렸다가 준다. 시간이 다 되면 번호만 준다."""
@@ -3958,8 +3963,9 @@ class App:
                 return self._err(503, "too_many", "기다리는 화면이 너무 많습니다")
             if not changed:
                 return 200, {"same": True, "seq": since}
+        seq = self.pulse.seq
         snap, at, stale = self._snap.get(ttl=float("inf"))
-        return pb.Body(self.build_state(snap), at, stale)
+        return pb.Body(self.build_state(snap, seq), at, stale)
 
     def api_live(self) -> tuple[int, dict]:
         status = self.snapshot()[0]
@@ -3968,8 +3974,7 @@ class App:
 
     def api_refresh(self, body: dict) -> tuple[int, dict]:
         """이미 아는 새 값(프록시 헤더)은 바로 돌려주고, 물어야 하는 계정만 뒤에서 묻는다."""
-        snap = self.snapshot(lazy=True)
-        entries = snap[2]
+        entries = self.snapshot(lazy=True)[2]
         known = {e["label"]: e for e in entries}
         if body.get("all"):
             targets = [l for l, e in known.items() if e["has_token"]]
@@ -3991,7 +3996,7 @@ class App:
                              "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(cool)))
         # done: 물을 것이 없어 이 응답의 값이 곧 결과다. started 가 거짓이고 done 도 아니면 이미 도는 갱신과 겹친 것이다
         return self._ok({"started": bool(jobs), "done": not ask, "refreshing": self.refreshing,
-                         "targets": ask, "skipped": cool, "live": live, "held": held}, snap)
+                         "targets": ask, "skipped": cool, "live": live, "held": held}, lazy=True)
 
     def api_check(self, body: dict) -> tuple[int, dict]:
         label, err = self._require_label(body)

@@ -149,6 +149,12 @@ def test_higher_header_logged_late_still_counts(app, proxied):
     proxied(ago=1, dur_ms=30_000, u5=0.80)
     app._proxy_tick()
     assert shown() == 0.80
+    # 같은 초에 직접 조회한 더 높은 값을, 다시 읽은 옛 줄이 끌어내리지 않는다
+    seen = app.state.account("main")["usage"]["windows"]["5h"]
+    app.state.observe("main", ok(**{"5h": window(0.9, seen["reset"])}), seen["at"])
+    proxied(label="alt4")
+    app._proxy_tick()
+    assert shown() == 0.9
     # 그 사이에 직접 조회한 값은 더 옛 헤더가 덮지 못한다
     now = int(time.time())
     reset = app.state.account("main")["usage"]["windows"]["5h"]["reset"]
@@ -343,6 +349,35 @@ def test_switch_during_refresh_keeps_both(client, app):
     st = wait_state(client, lambda s: not s["refreshing"])
     by = {a["label"]: a for a in st["accounts"]}
     assert st["status"]["active"] == "alt4" and by["alt4"]["active"] and by["main"]["usage"]["state"] == "ok"
+
+
+def test_refresh_answer_carries_switch_made_meanwhile(client, app):
+    # 갱신이 계정 목록을 읽은 뒤 전환이 끝났다. 답에는 전환 뒤의 활성 계정이 있어야 한다
+    client.get("/api/state")
+    real = app._refresh
+
+    def refresh(labels, direct=False):
+        assert app.api_use({"label": "alt4"})[0] == 200
+        return real(labels, direct)
+    app._refresh = refresh
+    _, out = client.post("/api/refresh", {"label": "main"})
+    assert out["state"]["status"]["active"] == "alt4"
+
+
+def test_state_from_old_wallet_list_has_older_number(app):
+    # 옛 목록을 들고 있는 사이 전환이 끝나면, 그 목록으로 만든 상태의 번호가 전환 뒤 번호보다 작아야 버려진다
+    app.snapshot()
+    real = app._snap.get
+
+    def get(*a, **kw):
+        got = real(*a, **kw)
+        app._snap.get = real
+        app.api_use({"label": "alt4"})
+        return got
+    app._snap.get = get
+    old, new = json.loads(app.api_state().raw), app.build_state()
+    assert old["status"]["active"] == "main" and new["status"]["active"] == "alt4"
+    assert old["seq"] < new["seq"]
 
 
 def test_overlapping_saves_leave_readable_state(app):
