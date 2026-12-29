@@ -833,6 +833,33 @@ def test_screen_order(case, want):
     assert net(case) == want
 
 
+@pytest.mark.parametrize("case, want", [
+    ("pushed", {"asking": True, "shown": True, "done": "a 갱신 완료", "reads": 0, "since": [1, 2, 3]}),
+    ("pushed_late", {"after": B, "again": 3, "next": C}),
+    ("poll_behind", {"after": B, "restarted": C, "gone": C}),
+    ("push_lost", {"early": 0, "gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
+    ("push_hidden", {"used": True, "cut": True, "back": 1, "idle": False, "woke": True}),
+    ("known", {"shown": True, "button": False,
+               "said": "전체 갱신: 새로 물을 계정 없음 · 방금 지나간 요청의 값 1개, 60초 안에 조회함 1개, 토큰 무효 1개"}),
+    ("age_only", {"quiet": 0, "text": "2초 전", "moved": True, "swaps": 1}),
+])
+def test_pushed_state(case, want):
+    assert net(case) == want
+
+
+def test_card_names_windows_older_than_the_card(tmp_path):
+    now = int(time.time())
+    w = {"utilization": 0.5, "reset": now + 900, "status": "allowed"}
+
+    def card(**premium):
+        a = account("a", {"5h": {**w, "at": now}, "7d": {**w, "at": now}, "7d_oi": {**w, **premium}})
+        a["usage"]["source"], a["usage_at"] = "proxy", now
+        return render_cards(tmp_path, [a])["a"]
+    assert "7f 값 <b data-ago" in card(at=now - 3 * 3600) and "3시간 전" in card(at=now - 3 * 3600)
+    assert "7f 값 <b>시각 모름</b>" in card()
+    assert "7f 값" in card(at=now - 30) and "7f 값" not in card(at=now)
+
+
 def test_screen_survives_one_dead_source():
     out = net("one_dead")
     assert out["quiet"] == "" and out["healed"] == "" and out["drawn"] == C
