@@ -3574,9 +3574,10 @@ class App:
                                  "status": st or ("rejected" if u >= 1 else "allowed")}
                            for key, u, r, st, at, last in (("5h", u5, r5, s5, at5, last5), ("7d", u7, r7, s7, at7, last7))
                            if u is not None and r is not None}
-                healed = (self.state.account(label).get("usage") or {}).get("state") != "ok"
-                usage = self.state.observe(label, {"label": label, "state": "ok", "windows": windows, "source": "proxy"},
-                                           _at, partial=True)
+                with self.state._lock:                    # 읽고 넣는 사이에 실패가 끼어들지 않게
+                    healed = (self.state.account(label).get("usage") or {}).get("state") != "ok"
+                    usage = self.state.observe(label, {"label": label, "state": "ok", "windows": windows, "source": "proxy"},
+                                               _at, partial=True)
                 if usage is None:
                     continue
                 at, aged = max(w["at"] for w in windows.values()), True

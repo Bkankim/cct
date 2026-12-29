@@ -555,6 +555,26 @@ def test_same_value_after_a_failure_wakes_the_screen(app, proxied):
     assert app.state.account("main")["usage"]["state"] == "ok" and app.pulse.seq == seq + 1
 
 
+def test_failure_cannot_land_between_reading_and_storing(app, proxied, monkeypatch):
+    proxied(ago=4)
+    app._proxy_tick()
+    proxied(ago=1)
+    account, reads, landed = app.state.account, [], []
+    fail = threading.Thread(target=lambda: landed.append(app.state.observe(
+        "main", {"label": "main", "state": "http_error", "windows": {}}, int(time.time()) - 2)))
+    def reading(label):
+        got = account(label)
+        reads.append(label)
+        if reads.count("main") == 2:                  # 카드가 실패였는지 읽은 직후
+            fail.start()
+            fail.join(0.2)
+        return got
+    monkeypatch.setattr(app.state, "account", reading)
+    app._proxy_tick()
+    fail.join(3)
+    assert landed == [None] and account("main")["usage"]["state"] == "ok"      # 더 새 헤더 뒤라 실패는 보이지 않는다
+
+
 def test_concurrent_ticks_load_each_line_once(app, proxied):
     for n in range(40):
         proxied(ago=40 - n)
