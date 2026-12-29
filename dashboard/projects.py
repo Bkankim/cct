@@ -58,7 +58,7 @@ class Projects:
                  sessions_file: str | Path | None = None):
         self.db = db
         self.home = str(Path(home).expanduser() if home else Path.home()).rstrip("/")
-        self.orca = Path(orca_dir).expanduser().absolute() if orca_dir else None
+        self.orca = Path(os.path.abspath(Path(orca_dir).expanduser())) if orca_dir else None
         self.bots_root = str(self.orca / "bots") if self.orca else self.home + "/.orca/bots"
         self.sessions_file = Path(sessions_file).expanduser() if sessions_file else None
         self._lock = threading.RLock()
@@ -325,7 +325,8 @@ class Projects:
         if own["kind"] not in ("bot", "workspace"):
             own = self.place(cwd or start, at)
         # 경로를 모르는 옛 행은 시작 폴더가 아니라 그때 적힌 폴더 이름을 따른다
-        if folder and not cwd and own["kind"] not in ("bot", "workspace") and os.path.basename(start or "") != folder:
+        if folder and not cwd and own["kind"] not in ("bot", "workspace") \
+                and (start == self.home or os.path.basename(start or "") != folder):
             own = Place(kind="dir", key="name:" + folder, label=folder)
         out = Place(own, via=None)
         if own["kind"] == "bot":

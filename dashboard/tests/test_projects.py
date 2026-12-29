@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -313,15 +314,18 @@ def test_old_row_without_path_keeps_its_folder_name(home):
     p = make(home)
     h = p.home
     assert p.resolve("s", None, 1, folder="blog", start=h)["label"] == "blog"
+    assert p.resolve("s", None, 1, folder=os.path.basename(h), start=h)["label"] == os.path.basename(h) != "~"
     assert p.resolve("s", None, 1, folder="blog", start=h + "/w/blog")["key"] == "dir:" + h + "/w/blog"
     assert p.resolve("s", None, 1, folder="blog", start=str(d))["label"] == "helper"          # 봇에서 시작했으면 봇 몫
     assert p.resolve("s", h + "/w/x", 1, folder="blog", start=h)["label"] == "w/x"            # 경로를 알면 경로
 
 
-def test_relative_orca_dir(home, monkeypatch):
+@pytest.mark.parametrize("given", [".orca", "sub/../.orca", "../home/.orca"])
+def test_relative_orca_dir(home, monkeypatch, given):
+    (home / "sub").mkdir()
     d = add_bot(home, "bot-1", BOT_A, "helper")
     orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
     monkeypatch.chdir(home)
-    p = pj.Projects(srv.DashDB(), home=home, orca_dir=".orca")
+    p = pj.Projects(srv.DashDB(), home=home, orca_dir=given)
     p.refresh()
     assert p.place(str(d))["label"] == "helper" and p.db.session_parents() == {S_WORK: S_BOT}
