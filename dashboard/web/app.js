@@ -1604,6 +1604,7 @@ function pcHtml(card){
     + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">'+span+'</span></div><div class="p-body">'
     + pcTable(PC.models, 'model', '모델', function(r){ return r.model; }) + '</div></section>'
     + '<div class="hint dt-foot"><p>이 맥의 opencodex 요청 기록에 있는 것만 셉니다'+(src.since ? '('+mdhm(src.since*1000)+'부터)' : '')+'. 다른 기기, 웹, 앱에서 쓴 것은 여기에 없습니다. 클로드 총액에도 더하지 않습니다.</p>'
+    + '<p>계정은 응답이 알려 준 주간 한도의 초기화 시각이 카드가 조회한 것과 같은지로 가립니다. 인증 파일은 열지 않습니다.</p>'
     + '<p>API 환산은 <a href="'+esc(PC.prices.url)+'" target="_blank" rel="noopener">OpenAI 공개 단가</a>('+esc(PC.prices.date)+' 확인)로 계산합니다. 입력에는 캐시 읽기가, 출력에는 추론 토큰이 겹치지 않게 한 번만 들어갑니다. 캐시 쓰기는 기록에 수가 있을 때만 더합니다.</p>'
     + (t.rough ? '<p>추정: 기록이 캐시 읽기 수를 재지 못했거나 토큰 수를 어림한 요청입니다. 캐시 할인 없이 계산하므로 실제는 이보다 작을 수 있습니다.</p>' : '')+'</div>';
 }

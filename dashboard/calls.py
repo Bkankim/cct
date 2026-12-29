@@ -201,6 +201,7 @@ class CallLog:
                 conn.execute(sql)
         self.cells = cells.CallCells(db, price)
         self._pos = json.loads(db.meta_get("calls_pos") or "null") or {"ino": 0, "pos": 0, "tail": ""}
+        self._done: set[tuple] = set()                # 끝까지 읽은 옛 파일
         self._same: tuple | None = None               # 다 읽은 파일의 (번호, 크기, 고친 시각)
         self.state = "ok" if self.path else "off"      # ok | reading | missing | unreadable | off
         self.read_at: int | None = None
@@ -260,31 +261,34 @@ class CallLog:
             if same == self._same and self.state != "reading":
                 self.state, self.read_at = "ok", int(time.time())
                 return 0
-            for old in self._rotated() if self._pos["ino"] != st.st_ino else ():
+            for old, key in self._rotated() if self._pos["ino"] != st.st_ino else ():
                 try:
                     with open(old, "rb") as rest:
                         count += self._read(rest)
-                except OSError as exc:
-                    log.warning("회전한 GPT 요청 기록을 읽지 못함: %s", type(exc).__name__)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    self.state = "unreadable"      # 건너뛰면 다시 읽을 길이 없다 - 열릴 때까지 여기서 기다린다
+                    return count
                 if self.state == "reading":
                     return count                   # 옛 파일이 남았다 - 다음 번에 이어 읽는다
+                self._done.add(key)
             count += self._read(fh)
             self._same = same
             return count
 
-    def _rotated(self) -> list[Path]:
-        """이름만 바뀐 옛 파일들, 오래된 것부터. 전에 읽던 파일이 그 안에 있으면 그것부터다(그 앞은 다 읽었다)."""
+    def _rotated(self) -> list[tuple[Path, tuple]]:
+        """이름만 바뀐 옛 파일 중 아직 다 읽지 않은 것. 전에 읽던 파일이 먼저다. 이미 읽은 요청은 다시 읽어도 하나로 남는다."""
         found = []
         for f in self.path.parent.glob("usage-segments/*.jsonl"):       # type: ignore[union-attr]
             try:
                 st = f.lstat()
             except OSError:
                 continue
-            if stat.S_ISREG(st.st_mode):
-                found.append((st.st_mtime_ns, st.st_ino, f))
-        found.sort()
-        start = next((n for n, x in enumerate(found) if x[1] == self._pos["ino"]), 0)
-        return [x[2] for x in found[start:]]
+            key = (st.st_ino, st.st_size)
+            if stat.S_ISREG(st.st_mode) and key not in self._done:
+                found.append((st.st_ino != self._pos["ino"], st.st_mtime_ns, f, key))
+        return [(f, key) for _first, _at, f, key in sorted(found)]
 
     def _read(self, fh: Any) -> int:
         st = os.fstat(fh.fileno())
@@ -349,9 +353,16 @@ class CallLog:
         since = self.db.read("SELECT MIN(at) FROM call_log WHERE kind = ?", (GPT,))[0][0]
         if self.sessions_dir is None or since is None:
             return True
-        lost = 0
+        lost, files = 0, []
+
+        def blocked(exc: OSError) -> None:
+            nonlocal lost
+            lost += not isinstance(exc, FileNotFoundError) or exc.filename == str(self.sessions_dir)
+
+        for folder, _dirs, names in os.walk(self.sessions_dir, onerror=blocked):
+            files += [Path(folder, n) for n in names if n.endswith(".jsonl")]
         known = {path: rest for path, *rest in self.db.read("SELECT path, ino, pos, conv FROM call_files")}
-        for f in sorted(self.sessions_dir.rglob("*.jsonl")):
+        for f in sorted(files):
             if self._closed:
                 return True
             try:
@@ -371,7 +382,7 @@ class CallLog:
                 lost += 1
         self.relink()
         if lost and self.sessions_ok:
-            log.warning("codex 세션 기록 %d개를 열지 못함", lost)
+            log.warning("codex 세션 기록의 파일이나 폴더 %d개를 열지 못함", lost)
         return not lost
 
     def _read_session(self, path: Path, fh: Any, st: os.stat_result, pos: int, conv: str | None) -> None:

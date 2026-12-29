@@ -277,9 +277,14 @@ def test_two_rotations_while_closed(w):
     for n in range(2):
         w.write(w.line(), w.line())
         os.replace(w.log, seg / ("%d.pending.jsonl" % n))
-        os.utime(seg / ("%d.pending.jsonl" % n), (NOW + n, NOW + n))
+        os.utime(seg / ("%d.pending.jsonl" % n), (NOW - n, NOW - n))       # 고친 시각의 차례는 믿지 않는다
     w.write(w.line())
     again = w.open()
+    if os.name == "posix" and os.geteuid():
+        (seg / "1.pending.jsonl").chmod(0)
+        again.ingest()
+        assert again.state == "unreadable"                 # 못 연 조각을 건너뛰고 정상이라 하지 않는다
+        (seg / "1.pending.jsonl").chmod(0o600)
     again.ingest()
     assert w.view(ca.UNKNOWN, calls=again)["summary"]["requests"] == 6
 
@@ -503,9 +508,13 @@ def test_links_and_locked_session_files(w):
     w.read()
     assert w.view(ca.UNKNOWN)["projects"][0]["kind"] == "nolog"       # 링크는 열지 않았다
     if os.name == "posix" and os.geteuid():
-        w.session("b", "/work/a").chmod(0)
-        w.calls._sessions_quietly()
-        assert w.view()["source"]["sessions_ok"] is False
+        for blocked in (w.session("b", "/work/a"), w.sessions):
+            blocked.chmod(0)
+            w.calls._sessions_quietly()
+            assert w.view()["source"]["sessions_ok"] is False
+            blocked.chmod(0o700)
+            w.calls._sessions_quietly()
+            assert w.view()["source"]["sessions_ok"] is True
 
 
 def test_odd_session_files_are_skipped(w):
