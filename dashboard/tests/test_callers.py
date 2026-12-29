@@ -620,6 +620,32 @@ def test_one_of_the_two_files_is_locked(w, locked):
     assert (w.agy()["summary"]["requests"], w.calls.agy.state) == (2, "ok")
 
 
+def test_long_file_beside_a_locked_one_is_read_to_the_end(w, monkeypatch):
+    monkeypatch.setattr(ca, "CHUNK", 600)
+    folder = w.talk(1, *[{}] * 12)
+    f = folder / "transcript.jsonl"
+    lines = f.read_text().splitlines(keepends=True)
+    f.write_text("".join([lines[0], "{broken\n", *lines[2:]]))
+    (folder / "transcript_full.jsonl").chmod(0)
+    try:
+        for _ in range(20):
+            w.calls.tick()
+        assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (11, 1)
+    finally:
+        (folder / "transcript_full.jsonl").chmod(0o600)
+    for _ in range(20):
+        w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (12, 0)
+
+
+def test_larger_main_file_that_misses_the_last_line(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    lines = f.read_text().splitlines(keepends=True)
+    f.write_text(json.dumps({**json.loads(lines[0]), "content": "x" * 5000}) + "\n" + lines[1])
+    w.calls.tick()
+    assert w.agy()["summary"]["requests"] == 2
+
+
 def test_links_are_not_followed(w):
     """이름 표와 폴더 목록이 다른 파일을 가리키는 링크면 열지 않는다."""
     w.talk(1, {}, cwd="/work/.orca/bots/helper")

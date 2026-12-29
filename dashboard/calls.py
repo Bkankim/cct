@@ -256,7 +256,7 @@ class AgyLog:
         self.folders_ok = True
         self.rev = 0                               # 폴더를 새로 알게 될 때마다 오른다
         self._seen: dict[str, tuple] = {}          # 파일 -> 끝까지 읽은 때의 (번호, 크기, 고친 시각)
-        self._met: set[str] = set()                # 이번에 뜬 뒤로 한 번은 본 대화
+        self._met: dict[str, int] = {}             # 이번에 뜬 뒤로 본 대화 -> 그때 열린 파일 수
         known = db.read("SELECT conv, cwd, started FROM call_sessions WHERE kind = ?", (AGY,))
         self._homes: dict[str, bool] = {c: cwd is not None for c, cwd, _at in known}
         self._undated = {c for c, _cwd, at in known if at is None}      # 첫 줄을 아직 못 읽은 대화
@@ -288,19 +288,17 @@ class AgyLog:
                 can = sorted((x for x in both if os.access(x[0], os.R_OK)), key=lambda x: not x[1])     # 빈 파일은 뒤로
                 if len(can) < len(both):           # 읽히는 쪽만 읽고, 못 읽은 것이 있다고 알린다. 열리면 다시 본다
                     lost += 1
-                    self._met.discard(name)
                 if not can:
                     continue
                 f, other = can[0][0], can[1][0] if len(can) > 1 else None
-                # 다 읽은 뒤에(또는 서버가 꺼진 사이에) 어느 쪽이든 바뀌었는데 못 읽은 것이 남아 있으면, 처음부터 다시 읽는다
-                again = (self._seen.pop(name, None) is not None or name not in self._met) and bool(
+                # 다 읽은 뒤에(또는 서버가 꺼진 사이에) 어느 쪽이든 바뀌었거나 새로 열렸는데 못 읽은 것이 남아 있으면, 처음부터 다시 읽는다
+                again = (self._seen.pop(name, None) is not None or self._met.get(name) != len(can)) and bool(
                     self.db.read("SELECT 1 FROM call_log WHERE conv = ? AND used = 'bad' LIMIT 1", (conv,)))
                 lines, size, start, whole = self._read(f, conv, other, again)
                 count, left = count + lines, left - size
-                if len(can) == len(both):
-                    self._met.add(name)
-                    if left > 0 and whole:         # 다 못 읽었으면 다음 번에 이어 읽는다
-                        self._seen[name] = sig
+                self._met[name] = len(can)
+                if left > 0 and whole and len(can) == len(both):      # 다 못 읽었으면 다음 번에 이어 읽는다
+                    self._seen[name] = sig
                 if conv not in self._homes or start is not None and conv in self._undated:
                     born[name] = start
             except OSError:
@@ -335,6 +333,19 @@ class AgyLog:
         with open(path, "rb") as fh:
             try:
                 return _stamp(json.loads(fh.readline())["created_at"])
+            except (ValueError, KeyError, TypeError, RecursionError):
+                return None
+
+    @staticmethod
+    def _last(path: Path) -> tuple | None:
+        """마지막 온전한 줄의 (순서, 시각). 줄이 너무 길거나 읽히지 않으면 None."""
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - 65536))
+            head, _, line = fh.read().rpartition(b"\n")[0].rpartition(b"\n")
+            try:
+                d = json.loads(line) if head or size <= 65536 else {}
+                return d["step_index"], d["created_at"]
             except (ValueError, KeyError, TypeError, RecursionError):
                 return None
 
@@ -385,7 +396,8 @@ class AgyLog:
             if row:
                 rows.append(row)
                 last = row[2]
-        if other and whole and other.stat().st_size > st.st_size:      # 이 파일이 짧게 잘렸다 - 나머지 줄은 다른 쪽에 있다
+        # 끝이 다르면 이 파일이 짧게 잘렸을 수 있다 - 나머지 줄은 다른 쪽에 있다
+        if other and whole and (self._last(path) or 0) != self._last(other):
             fh.seek(0)
             done = sum(1 for raw in fh)
             with open(other, "rb") as more:
