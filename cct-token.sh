@@ -68,6 +68,9 @@ _cct_ledger() {
   caller="${caller##*/}"
   caller="$(printf '%s' "$caller" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)"
   # 5MB 를 넘으면 한 세대만 남기고 돌린다(요청마다 불리면 하루 수천 줄이 될 수 있다).
+  # 데몬과 Orca 세션은 켤 때의 SSH_CONNECTION 을 계속 물려받는다 - 지금 SSH 로 부른 것이 아니다
+  case "$caller" in *Daemon*|*daemon*|launchd) from=local ;; esac
+  [ -z "${ORCA_AGENT_SESSION_ID:-}" ] || from=local
   if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 5242880 ]; then mv -f "$log" "$log.1"; fi
   # 이미 있는 장부는 umask 가 권한을 바꾸지 않는다 - 600 으로 맞추지 못하면 기록하지 않는다(토큰 출력은 그대로)
   if [ -e "$log" ]; then chmod 600 "$log" || return 0; fi

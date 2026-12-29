@@ -127,7 +127,7 @@ function toView(st){
     settings: st.settings || {},
     providers: st.providers || [],
     doctor: (st.doctor && st.doctor.items) || [],
-    log: (st.log||[]).map(function(x){ return {at:ms(x.at), cmd:x.cmd, rc:x.rc, ms:x.ms}; }),
+    log: (st.log||[]).map(function(x){ return {at:ms(x.at), cmd:x.cmd, rc:x.rc, ms:x.ms, note:x.note, n:x.n, first:x.first && ms(x.first)}; }),
     accounts: (st.accounts||[]).map(function(a){
       var u = a.usage || null, w = (u && u.windows) || {};
       var hid = ((st.settings && st.settings.hidden) || []).indexOf(a.label) >= 0;
@@ -275,12 +275,12 @@ function checkWord(a){
   if(!a.check) return ['', '미확인'];
   return a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
 }
-// 토큰이 거부된 응답(401)만 무효다. 403 은 모델별 권한일 수 있고, 과부하나 연결 실패는 토큰 탓이 아니다.
-function tokenRefused(a){ return a.denied==='401'; }
+// 토큰이 거부된 응답(401, token_invalid)만 무효다. 403 은 모델별 권한일 수 있고, 과부하나 연결 실패는 토큰 탓이 아니다.
 // 조회 실패·토큰 무효 이름. 카드 배지와 숨긴 계정 줄이 같이 쓴다. 없으면 ''.
 function failWord(a){
   if(!a.token) return '';
-  if(a.state==='no_response') return tokenRefused(a) ? '무효' : '조회 실패';
+  if(a.state==='token_invalid') return '토큰 무효';
+  if(a.state==='no_response') return '조회 실패';
   if(a.state==='parse_error') return '해석 실패';
   // 점검에서 무효였어도 그 뒤 조회가 성공했으면 지난 일이다
   if(a.check && a.check.res==='invalid' && !(a.ok && a.probeAt > a.check.at)) return '토큰 무효';
@@ -315,12 +315,12 @@ function accountCard(a, dups, noActive){
   var rej = [['5h',a.w5],['7d',a.w7],['7f',a.wf]].filter(function(p){ return p[1] && p[1].s==='rejected'; })
                                                  .map(function(p){ return p[0]; });
   if(!a.token) badges += '<span class="badge">미등록</span>';
-  else if(a.state==='no_response' || a.state==='parse_error') badges += '<span class="badge bad">'+fail+'</span>';
+  else if(a.state==='token_invalid' || a.state==='no_response' || a.state==='parse_error') badges += '<span class="badge bad">'+fail+'</span>';
   else if(!a.probeAt || !hasWin(a)) badges += '<span class="badge">미확인</span>';
   else if(rej.length) badges += '<span class="badge bad">'+rej.join('/')+' 차단</span>';
   else if(top>=CRIT_AT/100) badges += '<span class="badge bad">'+pct(top)+' 소진</span>';
   else if(top>=WARN_AT/100) badges += '<span class="badge warn">'+pct(top)+' 사용</span>';
-  if(fail==='토큰 무효') badges += '<span class="badge bad">토큰 무효</span>';   // 차단·소진 배지를 가리지 않게 따로 붙인다
+  if(fail==='토큰 무효' && a.state!=='token_invalid') badges += '<span class="badge bad">토큰 무효</span>';   // 차단·소진 배지를 가리지 않게 따로 붙인다
   var k = fpKey(a);
   if(k && dups[k].length>1){
     var others = dups[k].filter(function(l){ return l!==a.label; });
@@ -333,9 +333,10 @@ function accountCard(a, dups, noActive){
     note = '<div class="ac-note">지갑에 토큰이 없습니다. 편집 모드에서 등록하거나 터미널에서 <code>cct add '+esc(a.label)+'</code></div>';
   } else if(a.state==='no_response'){
     body = naMetric('5h','응답 실패') + naMetric('7d','응답 실패') + naMetric('7f','응답 실패');
-    note = tokenRefused(a)
-      ? '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>'
-      : '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 재지 못했습니다. 잠시 뒤 다시 갱신하고, 계속되면 토큰을 점검하세요.</div>';
+    note = '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 재지 못했습니다. 잠시 뒤 다시 갱신하고, 계속되면 토큰을 점검하세요.</div>';
+  } else if(a.state==='token_invalid'){
+    body = naMetric('5h','토큰 무효') + naMetric('7d','토큰 무효') + naMetric('7f','토큰 무효');
+    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>';
   } else if(a.state==='parse_error'){
     body = naMetric('5h','해석 실패') + naMetric('7d','해석 실패') + naMetric('7f','해석 실패');
     note = '<div class="ac-note bad">usage 출력 해석 실패 - 서버 로그를 확인하세요.</div>';
@@ -677,7 +678,8 @@ function renderLog(){
   el('log').innerHTML = L.length ? L.slice(0,12).map(function(x){
     var d=new Date(x.at);
     return '<li><span class="t">'+clock(x.at,false)+':'+pad(d.getSeconds())+'</span>'
-      + '<span class="c">'+esc(x.cmd)+'</span>'
+      + '<span class="c"'+(x.n>1 && x.first ? ' title="'+esc(clock(x.first,false)+'부터 같은 결과 '+x.n+'번')+'"' : '')+'>'
+      + esc(x.cmd)+(x.note ? ' · '+esc(x.note) : '')+(x.n>1 ? ' ×'+x.n : '')+'</span>'
       + '<span class="rc'+(x.rc===0?'':' bad')+'">rc '+x.rc+'</span>'
       + '<span class="ms">'+x.ms+'ms</span></li>';
   }).join('') : '<li><span class="c">기록 없음</span></li>';
@@ -1544,11 +1546,18 @@ function proxyHtml(px, accs, write, now){
     + '전역 · '+esc(px.label || '-')+(down ? ' (프록시 응답 없음)' : '')+dots+'</summary><div class="pop">'
     + (items || '<p class="note">고를 계정이 없습니다.</p>')
     + (dev ? '<div class="sep"></div>'+dev : '')
+    + proxyErrorsHtml(px.errors)
     + '<p class="note">고르면 카드의 "이 계정으로 전환"과 같습니다: 이 기기의 활성 계정과, 프록시를 거치는 모든 기기의 런타임이 다음 요청부터 그 계정을 씁니다. 서비스 지정 계정은 바뀌지 않습니다.'+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
     + switchNotesHtml(LAST_SWITCH)
     + '</div></details>';
 }
 
+// 최근 24시간에 실패한 요청(종류별). 부른 쪽이 스스로 끊은 것은 서버가 뺀다.
+function proxyErrorsHtml(errs){
+  if(!errs || !errs.length) return '';
+  return '<div class="sep"></div><p class="note">최근 24시간 실패: '
+    + errs.slice(0,4).map(function(e){ return esc(e.err)+' '+e.n+'건'; }).join(' · ')+(errs.length>4 ? ' 외 '+(errs.length-4)+'종류' : '')+'</p>';
+}
 function switchNotesHtml(ls){
   if(!ls) return '';
   var rows = ls.notes || [];

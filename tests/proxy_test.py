@@ -58,6 +58,7 @@ class Upstream:
     def __init__(self):
         self.requests: list[dict] = []
         self.limited: set[str] = set()
+        self.cut429 = False                              # 한도 429 의 헤더만 보내고 본문 도중 끊는다
         self.bare429: set[str] = set()                   # 쿼타 헤더 없는 429(OAuth 클라이언트 신원 거부 등)
         self.gate = threading.Event()
         self.lock = threading.Lock()
@@ -102,9 +103,21 @@ class Upstream:
                     self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 3600))
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
+                    if up.cut429:
+                        self.wfile.write(data[:5])
+                        self.close_connection = True
+                        return
                     self.wfile.write(data)
                     return
                 p = self.path.split("?")[0]
+                if p == "/json-cut":                                  # 길이를 알려 놓고 덜 보낸 채 정상 종료(FIN)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b'{"usage":1')
+                    self.close_connection = True
+                    return
                 if p == "/sse-gated":
                     self.send_response(200)
                     for k, v in common:
@@ -123,6 +136,29 @@ class Upstream:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
                         self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
+                    return
+                if p in ("/overloaded", "/sse-error", "/sse-cut"):
+                    bad = b'{"type":"error","error":{"type":"overloaded_error","message":"secret words"}}'
+                    self.send_response(529 if p == "/overloaded" else 200)
+                    for k, v in common:
+                        self.send_header(k, v)
+                    self.send_header("Content-Type", "application/json" if p == "/overloaded" else "text/event-stream")
+                    if p == "/overloaded":
+                        self.send_header("Content-Length", str(len(bad)))
+                        self.end_headers()
+                        self.wfile.write(bad)
+                        return
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    ev = b'data: {"type":"message_start","message":{"usage":{"input_tokens":7}}}\n\n'
+                    if p == "/sse-error":
+                        ev += b"event: error\ndata: " + bad + b"\n\n"
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(ev), ev))
+                    self.wfile.flush()
+                    if p == "/sse-error":
+                        self.wfile.write(b"0\r\n\r\n")
+                    else:
+                        self.close_connection = True                  # 끝 표시 없이 끊는다
                     return
                 if p == "/gzip-json":
                     data = gzip.compress(b'{"id":"m","usage":{"input_tokens":4,"output_tokens":9}}')
@@ -217,7 +253,7 @@ class Env:
         return p
 
     def start(self, cfg_path: Path) -> subprocess.Popen:
-        logf = open(str(cfg_path) + ".stderr", "w")
+        logf = open(str(cfg_path) + ".stderr", "a")
         p = subprocess.Popen([sys.executable, str(PROXY), "serve", "--config", str(cfg_path)],
                              env=self.env(), stdout=logf, stderr=subprocess.STDOUT)
         self.procs.append(p)
@@ -898,6 +934,7 @@ def test_client_reset_before_headers_is_still_logged(env, up, path, used):
     gate.set()
     log = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))
     assert len(log) == 1 and {k: log[0][k] for k in ("in", "out", "cr") if k in log[0]} == used
+    assert log[0]["err"] == "client_closed" and health(m["port"])["inflight"] == 0
 
 
 def chunked_post(port: int, body: bytes) -> socket.socket:
@@ -1100,3 +1137,220 @@ def test_remote_ships_session_and_parent(env, up):
     assert (got[0]["sid"], got[0]["parent"]) == (SID, PARENT)
     clean = cp.RequestLog.clean({"ts": 1, "label": "a", "sid": "x", "parent": "../../etc"})
     assert clean == {"ts": 1, "label": "a"}
+
+
+# ── 로그: 무엇이 왜 실패했는가 ───────────────────────────────────────
+def test_failures_are_logged_with_kind_only(env, up):
+    m = env.master(up)
+    for path in ("/overloaded", "/sse-error", "/v1/messages"):
+        call(m["port"], path=path)
+    with pytest.raises((http.client.HTTPException, OSError)):
+        call(m["port"], path="/sse-cut")
+    log = wait_until(lambda: (lambda x: x if len(x) == 4 else None)(read_log(env.tmp / "mac-log.jsonl")))
+    assert [(x["path"], x["status"], x.get("err"), x.get("in")) for x in log] == [
+        ("/overloaded", 529, "overloaded_error", None), ("/sse-error", 200, "overloaded_error", 7),
+        ("/v1/messages", 200, None, log[2].get("in")), ("/sse-cut", 200, "upstream_closed:IncompleteRead", 7)]
+    assert "secret words" not in (env.tmp / "mac-log.jsonl").read_text()
+
+
+def test_short_body_is_an_upstream_failure_and_closes_the_client(env, up):
+    m = env.master(up)
+    t0 = time.monotonic()
+    with pytest.raises(http.client.IncompleteRead):                           # 나머지를 하염없이 기다리지 않는다
+        call(m["port"], path="/json-cut")
+    assert time.monotonic() - t0 < 5
+    line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[0]
+    assert (line["status"], line["err"]) == (200, "upstream_closed:IncompleteRead")
+
+
+def test_quota_429_cut_in_the_body_still_switches_and_is_logged(env, up):
+    m = env.master(up)
+    up.limited, up.cut429 = {TOK["a"]}, True
+    r, _ = call(m["port"], path="/v1/messages")
+    assert r.status == 200                                                    # 한도 판단은 헤더로 끝났다 - 다음 계정으로
+    up.limited = set(TOK.values())
+    r, data = call(m["port"], path="/v1/messages")
+    assert r.status == 429 and json.loads(data)["error"]["type"] == "rate_limit_error"
+    log = wait_until(lambda: (lambda x: x if len(x) == 2 else None)(read_log(env.tmp / "mac-log.jsonl")))
+    assert log[0]["retry_from"] == "a" and "err" not in log[0]
+    assert (log[1]["status"], log[1]["err"]) == (429, "upstream_closed:IncompleteRead")
+
+
+def test_upstream_connect_failure_is_in_request_log(env, up):
+    m = env.master(up, upstream=f"http://127.0.0.1:{free_port()}")
+    r, _ = call(m["port"], path="/v1/messages")
+    assert r.status == 502
+    line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[0]
+    assert (line["status"], line["err"], line["label"], line["model"]) == (
+        502, "connect:ConnectionRefusedError", "a", "claude-haiku-5-5")
+    err = Path(str(m["cfg"]) + ".stderr").read_text()
+    assert "upstream 연결 실패: ConnectionRefusedError label=a model=claude-haiku-5-5" in err and TOK["a"] not in err
+
+
+def test_client_disconnect_is_one_log_field_not_a_traceback(env, up):
+    m = env.master(up)
+    s = socket.create_connection(("127.0.0.1", m["port"]))                    # 요청 도중에 끊는다
+    s.sendall(f"GET /sse-gated HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOK['a']}\r\n\r\n".encode())
+    s.recv(4096)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\0\0\0\0\0\0\0")
+    s.close()
+    up.gate.set()
+    line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[0]
+    assert (line["path"], line["err"], line["in"]) == ("/sse-gated", "client_closed", 7)
+    for _ in range(3):                                                        # 다음 요청을 기다리던 연결을 끊는다
+        s = socket.create_connection(("127.0.0.1", m["port"]))
+        s.sendall(b"GET /_cct/healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.recv(4096)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\0\0\0\0\0\0\0")
+        s.close()
+    assert health(m["port"])["inflight"] == 0
+    err = Path(str(m["cfg"]) + ".stderr").read_text()
+    assert "시작 pid=" in err and "Traceback" not in err and "Reset" not in err
+
+
+def test_real_handler_bug_still_leaves_a_traceback(capsys):
+    try:
+        raise KeyError("x")
+    except KeyError:
+        cp.Server.handle_error(None, None, None)
+    err = capsys.readouterr().err
+    assert "핸들러 예외: KeyError" in err and "Traceback" in err
+    try:
+        raise ConnectionResetError
+    except ConnectionResetError:
+        cp.Server.handle_error(None, None, None)
+    assert capsys.readouterr().err == ""
+
+
+# ── 교대: 진행 중인 요청을 끊지 않는다 ───────────────────────────────
+def test_restart_keeps_streams_and_accepts_new_requests(env, up):
+    m = env.master(up)
+    old = health(m["port"])
+    revived: list = []
+
+    def keepalive():                                                          # launchd 처럼 끝나면 다시 띄운다
+        m["proc"].wait()
+        revived.append(env.start(m["cfg"]))
+    threading.Thread(target=keepalive, daemon=True).start()
+
+    got: dict = {}
+
+    def stream():
+        got["r"], got["data"] = call(m["port"], path="/sse-gated")
+    t = threading.Thread(target=stream)
+    t.start()
+    wait_until(lambda: health(m["port"])["inflight"] == 1)
+    rs = subprocess.Popen([sys.executable, str(PROXY), "restart", "--config", str(m["cfg"])], env=env.env(),
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    errf = Path(str(m["cfg"]) + ".stderr")
+    n = 0
+    seen = set()
+    end = time.monotonic() + 40
+    while up.gate.is_set() is False:                                          # 옛 프로세스가 스트림을 붙든 동안
+        if rs.poll() is not None or time.monotonic() > end:                   # 교대가 실패했으면 기다리지 말고 알린다
+            rs.kill()
+            pytest.fail("교대가 진행되지 않음: " + rs.stdout.read() + errf.read_text())
+        r, _ = call(m["port"])
+        assert r.status == 200
+        seen.add(health(m["port"])["pid"])
+        n += 1
+        if len(seen - {old["pid"]}) and n > 20 and "종료 요청 pid=%d" % old["pid"] in errf.read_text():
+            assert m["proc"].poll() is None and t.is_alive()                  # 아직 내려가지 않았다
+            up.gate.set()
+        time.sleep(0.02)                                                      # 쉬지 않고 부르면 기기의 임시 포트가 바닥난다
+    t.join(10)
+    assert got["r"].status == 200 and b"message_delta" in got["data"]         # 끊기지 않고 끝까지 받았다
+    while rs.poll() is None:
+        assert call(m["port"])[0].status == 200
+        n += 1
+        time.sleep(0.02)
+    out = rs.stdout.read()
+    assert rs.returncode == 0 and "교대 끝" in out, out
+    wait_until(lambda: revived and health(m["port"])["pid"] == revived[0].pid)
+    assert n > 20 and revived[0].pid != old["pid"]
+    side = Path(f"{m['cfg']}.standby.log")                                    # 맥의 서비스 로그가 없는 기기
+    assert "(교대용 임시)" in side.read_text() and side.stat().st_mode & 0o777 == 0o600
+    wait_until(lambda: not Path(f"{m['cfg']}.standby").exists())
+    err = errf.read_text()
+    assert "진행 중 1건을 기다림" in err and "끊긴 요청 0건" in err
+
+
+def test_restart_killed_midway_or_run_twice_cuts_nothing(env, up):
+    m = env.master(up)
+    old = health(m["port"])["pid"]
+    errf = Path(str(m["cfg"]) + ".stderr")
+    revived: list = []
+
+    def keepalive():
+        m["proc"].wait()
+        revived.append(env.start(m["cfg"]))
+    threading.Thread(target=keepalive, daemon=True).start()
+    got: dict = {}
+    t = threading.Thread(target=lambda: got.update(zip(("r", "data"), call(m["port"], path="/sse-gated"))))
+    t.start()
+    wait_until(lambda: health(m["port"])["inflight"] == 1)
+    cmd = [sys.executable, str(PROXY), "restart", "--config", str(m["cfg"])]
+    temp_log = Path(env.env()["HOME"], "Library/Logs/cct-proxy.log")            # 임시 프로세스의 기록은 서비스 로그로 간다
+    temp_log.parent.mkdir(parents=True, exist_ok=True)
+    temp_log.touch()
+    rs = subprocess.Popen(cmd, env=env.env(), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    wait_until(lambda: f"종료 요청 pid={old}" in errf.read_text())
+    r = subprocess.run(cmd, env=env.env(), capture_output=True, text=True, timeout=10)       # 겹쳐 부르면 두 번째 신호를 보내지 않는다
+    assert r.returncode == 1 and "이미 교대 중" in r.stderr
+    rs.kill()                                                                 # 기다리던 쪽이 죽었다
+    rs.wait()
+    r = subprocess.run(cmd, env=env.env(), capture_output=True, text=True, timeout=10)
+    assert r.returncode == 1 and "서비스의 것이 아님" in r.stderr
+    assert m["proc"].poll() is None and t.is_alive()
+    up.gate.set()
+    t.join(10)
+    assert got["r"].status == 200 and b"message_delta" in got["data"]
+    assert "(교대용 임시)" in temp_log.read_text()
+    # 새 서비스가 뜨면 임시는 부른 쪽 없이도 내려간다
+    assert not Path(f"{m['cfg']}.standby.log").exists()                       # 서비스 로그가 있으면 거기에 적는다
+    wait_until(lambda: " 종료 pid=" in temp_log.read_text() and revived and health(m["port"])["pid"] == revived[0].pid,
+               timeout=20)
+
+
+def test_standby_without_an_account_never_opens_the_port(env):
+    port = free_port()                                                        # 마스터에 닿지 못하는 원격 기기
+    cfg = env.write_cfg("lost.json", {"port": port, "master": f"http://127.0.0.1:{free_port()}", "device": "win-a",
+                                      "client_key": "k" * 43})
+    p = subprocess.Popen([sys.executable, str(PROXY), "serve", "--standby", "--config", str(cfg)], env=env.env(),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        time.sleep(1.5)
+        assert p.poll() is None, p.stdout.read()
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1)
+    finally:
+        p.terminate()
+        assert p.wait(5) == 1
+
+
+def test_service_waits_for_an_account_while_a_standby_holds_the_port(env):
+    port = free_port()
+    cfg = env.write_cfg("lost.json", {"port": port, "master": f"http://127.0.0.1:{free_port()}", "device": "win-a",
+                                      "client_key": "k" * 43})
+    temp = subprocess.Popen(["sleep", "30"])                                  # 포트를 받고 있는 임시
+    Path(f"{cfg}.standby").write_text(str(temp.pid))
+    env.start(cfg)
+    time.sleep(1.5)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+    temp.kill()
+    temp.wait()
+    assert wait_until(lambda: json.loads(call(port, path="/_cct/healthz", method="GET")[1]))["ok"] is False   # 임시가 없으면 평소대로 연다
+
+
+def test_restart_refuses_a_proxy_that_cannot_drain(env, tmp_path, capsys, monkeypatch):
+    path = env.write_cfg("x.json", {"port": free_port(), "master": "local"})
+    args = type("A", (), {"config": str(path)})
+    killed = []
+    monkeypatch.setattr(cp.os, "kill", lambda *a: killed.append(a))
+    assert cp.restart(args) == 1 and "도는 프록시가 없음" in capsys.readouterr().err
+    monkeypatch.setattr(cp, "healthz", lambda cfg: {"ok": True, "pid": 999999, "caps": ["from"]})
+    assert cp.restart(args) == 1 and "끊긴다" in capsys.readouterr().err and killed == []
+    for pid in (0, 1, -5, True, os.getpid(), "7", None):                      # 0 과 음수는 프로세스 묶음 전체를 뜻한다
+        monkeypatch.setattr(cp, "healthz", lambda cfg, pid=pid: {"ok": True, "pid": pid, "caps": ["drain"]})
+        assert cp.restart(args) == 1 and "도는 프록시가 없음" in capsys.readouterr().err and killed == []

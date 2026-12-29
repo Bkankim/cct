@@ -180,7 +180,7 @@ def test_card_hides_org_and_check_but_flags_problems(tmp_path):
 
 def test_hidden_strip_shows_probe_failure(tmp_path):
     ok, bad, busy = account("fine", {"5h": None, "7d": None}), account("broken", {}), account("busy", {})
-    bad["usage"].update(state="no_response", windows=None, probe={"denied": "401"})
+    bad["usage"].update(state="token_invalid", windows=None, probe={"denied": "401"})
     busy["usage"].update(state="no_response", windows=None, probe={"denied": "529"})
     state = {"server": {}, "status": {}, "accounts": [ok, bad, busy],
              "settings": {"hidden": ["fine", "broken", "busy"]}}
@@ -194,6 +194,24 @@ def test_hidden_strip_shows_probe_failure(tmp_path):
     html = render_cards(tmp_path, [perm])["perm"]
     assert "조회 실패" in html and "무효" not in html and "재발급" not in html
     assert "재발급" in cards["broken"] and "재발급" not in cards["busy"] and "529" in cards["busy"]
+
+
+def test_proxy_menu_lists_recent_failures_by_kind(tmp_path):
+    px = {"installed": True, "epoch": "e", "version": 1, "label": "main", "proxy": "up", "status": {"peers": {}},
+          "errors": [{"err": "overloaded_error", "n": 3, "last": 1}, {"err": "connect:<b>", "n": 1, "last": 1}]}
+    html = run_mode(tmp_path, {"px": px, "accs": [], "now": 1}, "proxy")["read"]
+    assert "최근 24시간 실패: overloaded_error 3건 · connect:&lt;b&gt; 1건" in html
+    assert "최근 24시간 실패" not in run_mode(tmp_path, {"px": {**px, "errors": []}, "accs": [], "now": 1}, "proxy")["read"]
+
+
+def test_card_tells_rejected_token_from_no_answer(tmp_path):
+    rejected, silent = account("rejected", {}), account("silent", {})
+    rejected["usage"].update(state="token_invalid", windows=None)
+    silent["usage"].update(state="no_response", windows=None)
+    cards = render_cards(tmp_path, [rejected, silent])
+    assert cards["rejected"].count('<span class="badge bad">토큰 무효</span>') == 1 and "cct add" in cards["rejected"]
+    assert '<span class="badge bad">조회 실패</span>' in cards["silent"]
+    assert "cct add" not in cards["silent"]    # 재발급을 권하지 않는다
 
 
 def test_active_card_first_without_touching_saved_order(tmp_path):

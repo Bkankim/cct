@@ -9,6 +9,7 @@ set -u
 export CCT_GJC_WARN=0   # 호스트의 gjc 상태가 테스트 출력에 새지 않게 기본 차단 (전용 블록에서만 켬)
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+unset ORCA_AGENT_SESSION_ID CLAUDE_CODE_SESSION_ID CCT_SWITCH_BY   # 시험을 돌리는 세션의 출처가 기록 시험에 새지 않게
 # 실행 시험이 실제 HOME 의 설치본 유무에 흔들리지 않게 폴백 헬퍼는 리포 사본으로 고정한다.
 export CCT_FALLBACK_SCRIPT="$REPO/cct-fallback.sh"
 # 실제 HOME 의 프록시 설정(맥 마스터)과 떠 있는 실프록시가 실행·전환 시험에 끼지 않게, 따로 정하지 않은
@@ -428,6 +429,9 @@ test_session_hook(){
   rm -f "$CCT_SESSIONS_FILE"
   printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | SSH_CONNECTION='100.64.0.2 51234 100.64.0.1 22' CCT_LABEL=good bash "$hook"
   chk_has "SSH 출처 IP" '"origin":"ssh:100.64.0.2"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
+  rm -f "$CCT_SESSIONS_FILE"
+  printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | ORCA_AGENT_SESSION_ID=o1 SSH_CONNECTION='100.64.0.2 51234 100.64.0.1 22' CCT_LABEL=good bash "$hook"
+  chk_has "Orca 세션이 물려받은 SSH 값은 출처가 아님" '"origin":"local"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
   rm -f "$CCT_SESSIONS_FILE"
   printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","source":"startup"}' | SSH_CONNECTION='x","label":"evil 1 2 3' CCT_LABEL=good bash "$hook"
   chk_has "이상한 SSH 값은 ssh 로만" '"origin":"ssh"' "$(cat "$CCT_SESSIONS_FILE" 2>/dev/null)"
@@ -1200,12 +1204,14 @@ INSERT INTO auth_credentials VALUES ('openai', NULL);"
   chk "ledger: mode 600" "600" "$(wallet_mode "$sb/cct-token-log.jsonl" 2>/dev/null)"
   SSH_CONNECTION='100.64.0.2 5000 100.64.0.1 22' CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
   chk_has "ledger: SSH 출처 IP" '"from":"ssh:100.64.0.2"' "$(tail -n1 "$sb/cct-token-log.jsonl" 2>/dev/null)"
+  ORCA_AGENT_SESSION_ID=o1 SSH_CONNECTION='100.64.0.2 5000 100.64.0.1 22' CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
+  chk_has "ledger: Orca 세션이 물려받은 SSH 값은 출처가 아님" '"from":"local"' "$(tail -n1 "$sb/cct-token-log.jsonl" 2>/dev/null)"
   SSH_CONNECTION='x","label":"evil 1 2 3' CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
   chk "ledger: 이상한 SSH 값도 유효한 JSON" "br1/ssh" \
     "$(python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readlines()[-1]); print(d["label"]+"/"+d["from"])' "$sb/cct-token-log.jsonl" 2>&1)"
-  chk "ledger: 활성 없음은 기록 안 함" "3" \
+  chk "ledger: 활성 없음은 기록 안 함" "4" \
     "$(CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/no-active" sh "$REPO/cct-token.sh" >/dev/null 2>&1; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
-  chk "ledger: off 면 기록 안 함" "3" \
+  chk "ledger: off 면 기록 안 함" "4" \
     "$(CCT_TOKEN_LOG=off CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null; wc -l < "$sb/cct-token-log.jsonl" | tr -d ' ')"
   chmod 644 "$sb/cct-token-log.jsonl"
   CCT_ENV_FILE="$sb/bridge-tokens.env" CCT_ACTIVE_FILE="$sb/bridge-active" sh "$REPO/cct-token.sh" >/dev/null
@@ -1611,6 +1617,15 @@ SHIM
     "$(usage_json alpha)"
   chk "--json 응답실패 rc=0" "0" "$(usage_json alpha >/dev/null 2>&1; echo $?)"
 
+  # 401 은 토큰 거부다 - 응답이 없던 것과 다른 상태로 낸다
+  cat > "$sb/bin/curl" <<'SHIM'
+#!/bin/sh
+cat > /dev/null
+printf 'HTTP/2 401\r\n\r\n'
+SHIM
+  chmod 700 "$sb/bin/curl"
+  chk_has "--json: 401 은 state token_invalid" '"label":"alpha","state":"token_invalid","org":null' "$(usage_json alpha)"
+  chk_has "org 헤더 없는 401 도 사람용은 토큰 거부로" "토큰 거부 (401)" "$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha" 2>&1)"
   # 사용률 창이 하나도 없는 응답은 org 헤더가 있어도 ok 가 아니다. 401 은 다른 모델로 다시 부르지 않는다.
   usage_http(){ # $1 상태 코드
     rm -f "$sb/calls"
@@ -1628,6 +1643,8 @@ SHIM
   chk "403 은 모델별 권한일 수 있어 2회" "2" "$(grep -c x "$sb/calls")"
   usage_http 401
   chk_has "401 은 폴백 안 함으로 표시" '"denied":"401","fallback":false' "$(usage_json alpha)"
+  chk_has "org 헤더가 있어도 401 은 token_invalid" '"state":"token_invalid","org":"org12345"' "$(usage_json alpha)"
+  rm -f "$sb/calls"; usage_json alpha >/dev/null
   chk "401 은 1회만" "1" "$(grep -c x "$sb/calls")"
   chk_has "401 은 사람용 출력에도 토큰 거부로" "토큰 거부 (401)" \
     "$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha" 2>&1)"
@@ -4529,12 +4546,43 @@ test_proxy(){
   chk "epoch 16자 hex" "yes" "$(printf '%s' "$ep" | grep -Eq '^[0-9a-f]{16}$' && echo yes || echo no)"
   chk "label_since = version" "$v" "$(px_field "$sb" 4)"
   chk "사유 use" "use" "$(px_field "$sb" 6)"
+  # 전환 이력: 바뀔 때만 한 줄. 누가(cli·session·dashboard·proxy) 왜 바꿨는지가 남고 토큰은 없다
+  chk "이력 한 줄" "1" "$(wc -l < "$d/switches.jsonl" 2>/dev/null | tr -d ' ')"
+  chk "이력 mode 600" "600" "$(wallet_mode "$d/switches.jsonl" 2>/dev/null)"
+  chk_has "이력 내용" '"to":"beta","reason":"use","by":"cli","session":"","version":' "$(cat "$d/switches.jsonl" 2>/dev/null)"
+  chk_not_has "이력에 토큰 없음" "sk-ant" "$(cat "$d/switches.jsonl" 2>/dev/null)"
   out="$(pxc 'cct proxy use beta')"
   chk_has "같은 라벨이면 그대로" "이미" "$out"
   chk "같은 라벨이면 version 안 바뀜" "$v" "$(px_field "$sb" 2)"
   out="$(pxc 'set -u; cct proxy use beta')"; rc=$?
   chk "set -u 셸, 프록시 설정 없음 rc=0" "0" "$rc"
   chk_not_has "set -u 셸에서 unbound 없음" "unbound" "$out"
+  chk "같은 라벨이면 이력도 그대로" "1" "$(wc -l < "$d/switches.jsonl" 2>/dev/null | tr -d ' ')"
+  pxc 'CLAUDE_CODE_SESSION_ID=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab cct proxy use alpha' >/dev/null
+  chk_has "세션 안에서 바꾸면 그 세션" '"from":"beta","to":"alpha","reason":"use","by":"session","session":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab"' "$(tail -n1 "$d/switches.jsonl")"
+  pxc 'CCT_SWITCH_BY=dashboard CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct proxy use beta' >/dev/null
+  chk_has "대시보드가 바꾸면 dashboard" '"from":"alpha","to":"beta","reason":"use","by":"dashboard","session":""' "$(tail -n1 "$d/switches.jsonl")"
+  pxc 'CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct proxy use alpha; cct proxy use beta' >/dev/null
+  chk_not_has "이상한 세션 값은 안 적음" "evil" "$(cat "$d/switches.jsonl")"
+  chk "history 는 끝에서 N줄" "2" "$(pxc 'cct proxy history 2' | grep -c '"version"')"
+  out="$(pxc 'cct proxy history 0')"; rc=$?
+  chk "history 0 rc=2" "2" "$rc"
+  awk 'BEGIN{for(i=0;i<1005;i++) print "{\"old\":" i "}"}' > "$d/switches.jsonl"
+  pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
+  chk "이력은 1000줄까지" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
+  if [ "$(id -u)" != 0 ]; then
+    chmod 200 "$d/switches.jsonl"
+    pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
+    chmod 600 "$d/switches.jsonl"
+    chk "이력을 못 읽으면 덮어쓰지 않음" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
+  fi
+  rm -f "$d/switches.jsonl"; ln -s "$sb/elsewhere" "$d/switches.jsonl"
+  pxc 'cct proxy use alpha' >/dev/null
+  chk "링크면 따라가 쓰지 않음" "no" "$([ -e "$sb/elsewhere" ] && echo yes || echo no)"
+  chk "이력을 못 써도 전환은 됨" "alpha" "$(px_field "$sb" 3)"
+  rm -f "$d/switches.jsonl"
+  pxc 'cct proxy use beta' >/dev/null
+  chk "restart: 설치본이 없으면 rc=1" "1" "$(pxc 'cct proxy restart >/dev/null; echo $?' | tail -n1)"
   out="$(pxc 'cct proxy use nosuch')"; rc=$?
   chk "토큰 없는 라벨 rc=1" "1" "$rc"
   out="$(pxc 'cct proxy use BAD')"; rc=$?
