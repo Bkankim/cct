@@ -131,14 +131,15 @@ class Watched:
 
     def _run(self, gen: int, keep_old: bool = False) -> tuple:
         """한 번 읽는다. self._running 은 부른 쪽이 잡아 두었다. keep_old 면 실패한 읽기로 옛 값을 덮지 않는다."""
-        made = None
+        made, keep = None, False
         try:
             t0, wall, sig = time.monotonic(), time.time(), self._signature()
             made = (self._read(), sig, gen, t0, wall)
+            keep = not keep_old or self._good(made[0])
             return made
         finally:
             with self._cond:
-                if made is not None and gen == self.gen and not (keep_old and not self._good(made[0])):
+                if keep and gen == self.gen:
                     self._made = made
                 if self._running == gen:
                     self._running = None
@@ -153,7 +154,7 @@ class Watched:
 
     def get(self, fresh: bool = False) -> tuple[Any, float, bool]:
         """fresh=True 면 부른 뒤에 시작한 읽기의 값만 받는다."""
-        entered, sig = time.monotonic(), self._signature()
+        entered, sig, again = time.monotonic(), self._signature(), True
         while True:
             with self._cond:
                 made, gen = self._made, self.gen
@@ -175,5 +176,8 @@ class Watched:
                     self._cond.wait(1.0)       # 읽는 쪽이 죽어도 깨어나 스스로 읽는다
                     continue
                 self._running = gen
-            made = self._run(gen)              # 부른 뒤에 시작한 읽기라 그 사이 전환이 와도 앞선 값이 아니다
+            made = self._run(gen)
+            if again and gen != self.gen:      # 읽는 사이 전환이 끝났다. 한 번만 다시 읽는다 - 전환이 이어져도 답은 나간다
+                again = False
+                continue
             return made[0], made[4], False

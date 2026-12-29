@@ -618,7 +618,7 @@ class DashDB:
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_at ON proxy_requests(at)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_history_label ON history(label, at, src)")
         self._track_changes()
-        self._data_version: int | None = None
+        self._data_version = self.conn.execute("PRAGMA data_version").fetchone()[0]   # 이 뒤의 남의 쓰기부터 알아챈다
         self._reader = self.conn
         self._read_lock = self._lock
         if self.is_file:
@@ -700,7 +700,7 @@ class DashDB:
         with self._lock:
             now = self.conn.execute("PRAGMA data_version").fetchone()[0]
         was, self._data_version = self._data_version, now
-        return was is not None and was != now
+        return was != now
 
     def read(self, sql: str, args: tuple = ()) -> list[tuple]:
         with self._read_lock:

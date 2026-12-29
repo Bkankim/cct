@@ -1653,7 +1653,7 @@ function useRun(l, path){
     var bad = SWT = {label: l, phase: 'fail', msg: e.message, unsure: true};
     toast(l+' 로 전환 실패: '+e.message, true);
     // 일부만 바뀌었거나 답만 끊겼을 수 있어 실제 상태를 다시 읽는다. 읽기 전에는 그대로라고 말하지 않는다
-    return api('/api/state').then(function(){ bad.unsure = false; }, function(){}).then(function(){ return load(); })
+    return api('/api/state').then(function(st){ bad.unsure = false; RAW = st; S = toView(st); render(); }, function(){}).then(function(){ return load(); })
       .catch(function(){}).then(function(){ if(S) renderCards(); });
   }).then(function(){ clearTimeout(slow); busy = false; return runQueued(); });
 }

@@ -270,7 +270,6 @@ def test_failed_read_does_not_leave_a_smaller_total(busy, monkeypatch):
 
 
 def test_write_from_another_process_is_picked_up(busy):
-    busy.db.touched_elsewhere()
     before = everything(busy)
     other = srv.DashDB(busy.load.db_file)
     other.add_entries(busy.load.tokens(50))
@@ -632,8 +631,8 @@ def test_watched_read_that_began_before_a_switch_is_dropped():
             started.set()
             release.wait(5)
         return v
-    w, got = pb.Watched(read, lambda: 0, 60), []
-    early = threading.Thread(target=w.get)
+    w, got, late = pb.Watched(read, lambda: 0, 60), [], []
+    early = threading.Thread(target=lambda: late.append(w.get()))
     early.start()
     assert started.wait(5)
     box["v"] = "new"
@@ -643,6 +642,31 @@ def test_watched_read_that_began_before_a_switch_is_dropped():
     release.set()
     early.join(5)
     assert not early.is_alive() and w.get()[0] == "new"
+    assert [x[0] for x in late] == ["new"]      # 전환과 겹친 요청도 버린 값을 들고 나가지 않는다
+
+
+def test_watched_answers_even_if_switches_never_stop():
+    n = [0]
+
+    def read():
+        n[0] += 1
+        w.invalidate()
+        return n[0]
+    w = pb.Watched(read, lambda: 0, 60)
+    assert w.get()[0] == 2 and n[0] == 2
+
+
+def test_watched_broken_check_does_not_lock_the_reader():
+    def good(value):
+        checked.set()
+        raise RuntimeError("판정 실패")
+    checked, got = threading.Event(), []
+    w = pb.Watched(lambda: 1, lambda: 0, 0.0, good)
+    w.get()
+    w.get()                                     # 뒤에서 다시 읽기를 시킨다
+    assert checked.wait(5)
+    finish([threading.Thread(target=lambda: got.append(w.get(fresh=True)[0]))], 5)
+    assert got == [1]
 
 
 def test_watched_serves_old_value_with_its_time_then_refreshes():

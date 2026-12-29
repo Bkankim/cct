@@ -199,7 +199,8 @@ class Usage:
         return out
 
     def peaks(self, a: int, b: int, kind: str) -> list[tuple[float, float, int]]:
-        """at 이 a 이상 b 미만인 요청의 사용률 관측(관측 시각순). a 가 칸 중간이면 그 칸은 앞쪽을 빼고 다시 고른다."""
+        """at 이 a 이상 b 미만인 요청의 사용률 관측(관측 시각순). a 가 칸 중간이면 그 칸은 앞쪽을 빼고 다시 고른다.
+        b 는 칸 끝으로 올린다 - 부르는 쪽은 늘 지금보다 뒤를 준다."""
         col = 1 if kind == "5h" else 3
         out: list[tuple[float, float, int]] = []
         for t in range(a - a % CELL, b, CELL):

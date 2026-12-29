@@ -54,6 +54,7 @@ function answer(path, opt){                         // 요청을 받은 순간�
   const s = server[path], inm = opt.headers['If-None-Match'];
   if(dead.has(path)) return () => Promise.reject(new Error('연결 끊김'));
   if(!s) return () => new Promise(() => {});
+  if(s.last) dead.add(path);                         // 이 답까지만 나가고 끊긴다
   const same = inm && inm === s.etag, body = JSON.stringify(s.data), status = s.status || (same ? 304 : 200);
   const h = {'ETag': s.etag, 'X-CCT-As-Of': String(s.at), 'X-CCT-Stale': s.stale ? '1' : null};
   return () => Promise.resolve({ok: status < 300, status, headers: {get: k => h[k] || null},
@@ -127,6 +128,10 @@ const CASES = {
     const partly = [look(), card('b').includes('활성 계정은 바뀌었지만'), cards().includes('그대로입니다')];
     dead.add(ST); await switchTo('c'); const unsure = card('c').includes('확인하지 못했습니다'); dead.clear();
     return {partly, unsure, after, note: text.includes('전환 실패') && text.includes('잠금 &lt;사용 중&gt;'), toast: toasts.some(t => /전환 실패/.test(t)), next};
+  },
+  async answer_lost(){                   // 전환은 됐는데 답이 끊기고, 확인한 뒤 또 끊겨도 확인한 상태를 보인다
+    await boot(); dead.add(USE); put(ST, stateOf('b'), {last: true}); await switchTo('b');
+    return {after: look(), said: card('b').includes('활성 계정은 바뀌었지만'), wrong: cards().includes('그대로입니다')};
   },
   async queued(){                        // 다른 작업이 도는 중에 누른 전환은 버리지 않고 이어서 한다
     await boot(); put('/api/check', {ok: true, state: stateOf('a')}); hold.add('/api/check');

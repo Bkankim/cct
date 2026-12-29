@@ -738,6 +738,7 @@ B_PENDING = {"a": "active", "b": "pending", "c": ""}
     ("late_read", {"asked": True, "switched": B, "after": B, "reread": 1}),
     ("pending", {"during": B_PENDING, "said": 0, "text": True, "slow": True, "after": B, "toast": 1}),
     ("failed", {"partly": [B, True, False], "unsure": True, "after": A, "note": True, "toast": True, "next": C}),
+    ("answer_lost", {"after": B, "said": True, "wrong": False}),
     ("queued", {"during": B_PENDING, "sent": 0, "text": True, "sentAfter": 1, "after": B}),
     ("queue_expired", {"sent": 0, "after": A, "note": True}),
     ("other_period", {"bad": True, "healed": "", "reread": 1, "late": ""}),
