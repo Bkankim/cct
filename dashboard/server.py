@@ -845,7 +845,7 @@ class DashDB:
             self.conn.executemany(
                 "INSERT INTO session_links (session, parent, src) VALUES (?, ?, ?)"
                 " ON CONFLICT(session) DO UPDATE SET parent=excluded.parent, src=excluded.src"
-                " WHERE excluded.parent != session_links.parent"
+                " WHERE (excluded.parent != session_links.parent OR excluded.src != session_links.src)"
                 " AND (excluded.src = 'orca' OR (excluded.src = 'proxy' AND session_links.src != 'orca'))", rows)
             if self.conn.total_changes != before:
                 self.links_changed = True

@@ -451,6 +451,9 @@ def test_dispatch_record_wins_over_proxy_parent():
     assert db.session_parents()[S_WORK] == S_BOT and not db.links_changed     # 같은 값이면 이름 캐시를 비우지 않는다
     db.session_links_put([(S_CHILD, S_BOT, "proxy")])
     assert db.session_parents()[S_CHILD] == S_BOT and db.links_changed
+    db.session_links_put([(S_CHILD, S_BOT, "orca")])                          # 부모가 같아도 근거는 파견 기록으로 오른다
+    db.session_links_put([(S_CHILD, S_WORK, "proxy")])
+    assert db.session_parents()[S_CHILD] == S_BOT
 
 
 def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
@@ -464,5 +467,5 @@ def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
     out = run_mode(tmp_path, {"projects": rows}, "projects")["all"]
     assert "대화 기록에 없는 요청 $10.00의 출처: 실측 $4.00 · 추정 $2.00 · 모름 $4.00" in out
     assert "실측 $3.00 · 추정 $2.00 · 부른 봇 helper(추정)" in out
-    assert "실측 $1.00 · 부른 봇 a, b(일부 추정), c(추정) 외 1" in out
+    assert "실측 $1.00 · 부른 봇 a, b(일부 추정), c(모름) 외 1" in out
     assert "대화 기록에 없는 요청" not in run_mode(tmp_path, {"projects": rows[3:]}, "projects")["all"]

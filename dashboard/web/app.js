@@ -1863,10 +1863,10 @@ function detSessions(){
 var GRADES = ['실측', '추정', '모름'];
 function gradeTxt(g){ return GRADES.filter(function(k){ return g[k] !== undefined; }).map(function(k){ return k+' '+usd(g[k]); }).join(' · '); }
 function callerTxt(list){
-  var by = {}, names = [];
+  var by = Object.create(null), names = [];
   list.forEach(function(c){ if(!by[c.bot]){ by[c.bot] = {}; names.push(c.bot); } by[c.bot][c.grade] = 1; });
   var txt = names.slice(0, 3).map(function(n){
-    var g = by[n]; return n + (g['실측'] ? (g['추정'] || g['모름'] ? '(일부 추정)' : '') : '(추정)'); });
+    var g = by[n]; return n + (g['실측'] ? (g['추정'] || g['모름'] ? '(일부 추정)' : '') : g['추정'] ? '(추정)' : '(모름)'); });
   return txt.length ? '부른 봇 '+txt.join(', ')+(names.length > 3 ? ' 외 '+(names.length-3) : '') : '';
 }
 function projSub(r){
