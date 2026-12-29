@@ -194,6 +194,12 @@ def test_line_cut_forever_is_told(w):
         os.utime(w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript_full.jsonl", (NOW - DAY, NOW - DAY))
     w.calls.tick()
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 1)
+    assert w.calls.agy.tick() == 0
+    for n in (1, 2):                                       # 뒤늦게 이어 적혀도 한 번만 센다
+        whole = (w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript.jsonl").read_bytes()
+        (w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript_full.jsonl").open("r+b").write(whole)
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (4, 0)
 
 
 def test_long_first_reading_keeps_every_folder(w, monkeypatch):
@@ -252,7 +258,7 @@ def test_link_in_place_of_a_transcript_is_not_followed(w):
     (folder / "transcript_full.jsonl").rename(secret)
     (folder / "transcript_full.jsonl").symlink_to(secret)
     w.read()
-    assert w.agy()["summary"]["requests"] == 0
+    assert w.agy()["summary"]["requests"] == 0 and w.agy()["source"]["state"] == "unreadable"
 
 
 # ---------------------------------------------------------------- agy: 폴더
@@ -285,6 +291,27 @@ def test_broken_folder_list_is_told(w):
     w.summaries()
     w.calls.tick()
     assert w.agy()["source"]["sessions_ok"] is True
+
+
+@pytest.mark.parametrize("odd", ["null", "[", "3", "[3]"])
+def test_one_odd_folder_row_does_not_hide_the_rest(w, odd):
+    w.talk(1, {}, cwd="/work/a/b")
+    conn = sqlite3.connect(w.root / "conversation_summaries.db")
+    with conn:
+        conn.execute("INSERT INTO conversation_summaries (rowid, conversation_id, workspace_uris) VALUES (-1, ?, ?)", (CID % 9, odd))
+    conn.close()
+    w.read()
+    assert w.agy()["projects"][0]["project"] == "a/b" and w.agy()["source"]["sessions_ok"] is (odd == "null")
+
+
+def test_broken_line_does_not_hide_the_caller(w):
+    folder = w.talk(1, {}, at=T)
+    f = folder / "transcript_full.jsonl"
+    f.write_text("{broken\n" + f.read_text())
+    os.utime(f, (T - 60, T - 60))
+    w.shim(T - 2, BOT_SID, 102, "agy", conv=1)
+    w.read()
+    assert w.who.of(digest(CID % 1)[:32]) == (BOT_SID, "실측")
 
 
 def test_folder_list_in_wal_mode(w):
@@ -581,6 +608,9 @@ def test_agy_page(w, tmp_path):
     assert "부른 곳: 실측 0건, 추정 3건, 모름 0건" in page
     mixed = json.loads(json.dumps(w.agy()))
     mixed["projects"] = [dict(mixed["projects"][0], callers=[{"bot": "A", "grade": "실측"}], requests=11, guessed=10)]
+    many = json.loads(json.dumps(mixed))
+    many["projects"][0]["callers"] = [{"bot": b, "grade": "추정" if b == "D" else "실측"} for b in "ABCD"]
+    assert "외 1 · 부른 곳 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": many}])["pages"][0])
     assert "띄운 봇 A · 부른 곳 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": mixed}])["pages"][0])
     assert "7일 API 환산 $0.01 + 단가 없음" in text(out["cards"][0]) and 'href="#/provider/agy"' in out["cards"][0]
 

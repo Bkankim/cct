@@ -1,7 +1,7 @@
 """codex 와 agy 를 부른 세션 찾기: 대화 -> (부른 세션, 등급).
 
 - 실측: 껍데기(cct-call.sh)가 남긴 기록으로 이은 것. agy 는 프로세스 번호가 그 실행의 로그에 있어 정확하다. codex 는
-  번호를 남기지 않아, 기록과 대화가 20초 안에서 하나씩 맞고 그 사이에 다른 세션이 부른 일이 없을 때만이다.
+  번호를 남기지 않아, 기록 뒤 20초 안에 열린 대화이고, 그 사이에 다른 세션의 호출이 없고, 대화가 기록보다 많지 않을 때만이다.
 - 추정: 대화가 시작되기 전 1분 안에 그 도구를 부른 세션이 하나뿐인 것.
 - 그 밖(후보가 없거나 여럿)은 모름이라 답하지 않는다.
 
@@ -281,8 +281,8 @@ class Callers:
         who: dict[str, tuple[str, str]] = {}
         convs = [(conv, TOOLS[kind], at) for conv, kind, client, at in self.db.read(
             "SELECT l.conv, l.kind, l.client, COALESCE(s.started, MIN(l.at)) FROM call_log l"
-            " LEFT JOIN call_sessions s ON s.conv = l.conv WHERE l.conv != '' GROUP BY l.conv")
-            if kind in TOOLS and CLI_RE.match(client)]
+            " LEFT JOIN call_sessions s ON s.conv = l.conv WHERE l.conv != '' AND l.kind IN (%s) GROUP BY l.conv"
+            % ",".join("?" * len(TOOLS)), tuple(TOOLS)) if CLI_RE.match(client)]
         runs = self.db.read("SELECT at, sid, tool, pid, conv FROM call_runs ORDER BY at")
         exact: dict[str, set[str]] = {}
         for _at, sid, _tool, _pid, conv in runs:
@@ -307,8 +307,8 @@ class Callers:
                     if near and len(sids) == 1:
                         a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
                         group = between(shim, a, b)
-                        # 껍데기 기록과 대화가 하나씩 맞고 그 사이에 다른 세션이 없을 때만 실측이다. 껍데기를 거치지 않은
-                        # 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
+                        # 그 사이에 다른 세션의 호출이 없고 대화가 껍데기 기록보다 많지 않을 때만 실측이다. 껍데기를 거치지
+                        # 않은 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
                         if {sid for _at, sid in between(every, a, b)} == sids \
                                 and bisect_right(begun, b) - bisect_left(begun, a) <= len(group):
                             grade = "실측"

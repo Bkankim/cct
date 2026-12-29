@@ -279,8 +279,10 @@ class AgyLog:
                     f = folder / "transcript.jsonl"
                     st = f.lstat()
                 sig = (st.st_ino, st.st_size, st.st_mtime_ns)
-                if not stat.S_ISREG(st.st_mode) or self._seen.get(name) == sig:
+                if self._seen.get(name) == sig:
                     continue
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError("링크는 따라가지 않는다")
                 if left <= 0:
                     break
                 with open(f, "rb") as fh:
@@ -312,9 +314,10 @@ class AgyLog:
         fh.seek(pos)
         begin, count, rows, last, whole = pos, 0, [], int(first or st.st_mtime), True
         for raw in fh:
-            # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다
-            half = not raw.endswith(b"\n") and time.time() - st.st_mtime < LATE
-            if half or pos - begin > CHUNK:
+            # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다.
+            # 그래도 자리는 넘기지 않는다. 뒤늦게 이어 적히면 그 줄을 처음부터 다시 읽는다
+            half = not raw.endswith(b"\n")
+            if half and time.time() - st.st_mtime < LATE or pos - begin > CHUNK:
                 whole = False
                 break
             count += 1
@@ -323,12 +326,15 @@ class AgyLog:
             except (ValueError, RecursionError):
                 row = ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
                 log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
-            pos += len(raw)
+            pos += 0 if half else len(raw)
             if row:
                 rows.append(row)
                 last = row[2]
         with self.db.write() as conn:
-            ats, _again = put(conn, rows)
+            old = ("bad:" + digest("%s %d" % (key, begin)),)      # 전에 잘려 있던 줄은 이번에 다시 읽었다
+            ats = {at for at, in conn.execute("SELECT at FROM call_log WHERE uniq = ?", old)}
+            conn.execute("DELETE FROM call_log WHERE uniq = ?", old)
+            ats |= put(conn, rows)[0]
             conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv, mtime, tail) VALUES (?, ?, ?, ?, ?, ?)",
                          (key, st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))
         self.cells.note(ats)
@@ -348,18 +354,21 @@ class AgyLog:
                 if sig != self._db_sig or born:
                     # WAL 방식의 DB 는 곁 파일이 없으면 읽기 전용으로 열리지 않는다. 그때는 쓰는 이가 없으므로 그대로 읽는다
                     conn = sqlite3.connect(f.absolute().as_uri() + ("?mode=ro" if wal.exists() else "?immutable=1"), uri=True, timeout=1)
+                    ok = True
                     try:
                         for cid, uris in conn.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries"):
-                            uri = next(iter(json.loads(uris or "[]")), "")
-                            if digest(str(cid))[:32] in lost and isinstance(uri, str) and uri.startswith("file:///"):
-                                cwd = unquote(uri[7:])
-                                digest(cwd)        # 저장할 수 없는 글자가 있으면 ValueError
-                                found[digest(cid)[:32]] = MAIL_RE.sub("(메일)", cwd)
+                            try:
+                                uri = next(iter(json.loads(uris or "[]") or ()), "")
+                                if uri.startswith("file:///") and digest(cid)[:32] in lost:
+                                    cwd = unquote(uri[7:])
+                                    digest(cwd)    # 저장할 수 없는 글자가 있으면 ValueError
+                                    found[digest(cid)[:32]] = MAIL_RE.sub("(메일)", cwd)
+                            except (ValueError, TypeError, AttributeError, RecursionError):
+                                ok = False         # 이 줄만 못 읽었다
                     finally:
                         conn.close()
-                    self._db_sig = sig
-                self.folders_ok = True
-            except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
+                    self._db_sig, self.folders_ok = sig, ok
+            except (OSError, sqlite3.Error):
                 self.folders_ok = False            # 다음 번에 다시 본다
         if not rows and not found:
             return
