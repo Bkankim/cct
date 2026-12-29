@@ -254,8 +254,9 @@ class AgyLog:
         self.folders_ok = True
         self.rev = 0                               # 폴더를 새로 알게 될 때마다 오른다
         self._seen: dict[str, tuple] = {}          # 파일 -> 끝까지 읽은 때의 (번호, 크기, 고친 시각)
-        self._homes: dict[str, bool] = {c: cwd is not None for c, cwd in db.read(
-            "SELECT conv, cwd FROM call_sessions WHERE kind = ?", (AGY,))}
+        known = db.read("SELECT conv, cwd, started FROM call_sessions WHERE kind = ?", (AGY,))
+        self._homes: dict[str, bool] = {c: cwd is not None for c, cwd, _at in known}
+        self._undated = {c for c, _cwd, at in known if at is None}      # 첫 줄을 아직 못 읽은 대화
         self._db_sig: tuple | None = None
 
     def tick(self) -> int:
@@ -272,11 +273,11 @@ class AgyLog:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
                 # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽 하나만 읽는다
-                f = folder / "transcript_full.jsonl"
+                f, spare = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
                 try:
                     st = f.lstat()
                 except FileNotFoundError:
-                    f = folder / "transcript.jsonl"
+                    f = spare
                     st = f.lstat()
                 sig = (st.st_ino, st.st_size, st.st_mtime_ns)
                 if self._seen.get(name) == sig:
@@ -286,11 +287,15 @@ class AgyLog:
                 if left <= 0:
                     break
                 with open(f, "rb") as fh:
-                    lines, size, start, whole = self._read(f, fh, conv)
+                    lines, size, start, whole = self._read(f, fh, conv, f != spare and spare.is_file() and not spare.is_symlink())
+                if whole is None:                  # 마지막 줄이 쓰다 만 채로 남았다. 같은 응답이 다른 파일에는 온전할 수 있다
+                    with open(spare, "rb") as fh:
+                        more, extra, _start, whole = self._read(spare, fh, conv)
+                    lines, size = lines + more, size + extra
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
                     self._seen[name] = sig
-                if conv not in self._homes:
+                if conv not in self._homes or start is not None and conv in self._undated:
                     born[name] = start
             except FileNotFoundError:
                 continue                           # 기록을 아직 남기지 않은 대화
@@ -300,8 +305,8 @@ class AgyLog:
         self.state, self.read_at = "unreadable" if lost else "ok" if left > 0 else "reading", int(time.time())
         return count
 
-    def _read(self, path: Path, fh: Any, conv: str) -> tuple[int, int, int | None, bool]:
-        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 쓰다 만 줄 없이 다 읽었나)"""
+    def _read(self, path: Path, fh: Any, conv: str, spare: bool = False) -> tuple[int, int, int | None, bool | None]:
+        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나). spare 가 있는데 마지막 줄이 잘려 못 읽었으면 None."""
         key, st = _key(path), os.fstat(fh.fileno())
         ino, pos, tail = (self.db.read("SELECT ino, pos, tail FROM call_files WHERE path = ?", (key,)) or [(0, 0, "")])[0]
         if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
@@ -312,7 +317,8 @@ class AgyLog:
         except (ValueError, KeyError, TypeError, RecursionError):
             first = None
         fh.seek(pos)
-        begin, count, rows, last, whole = pos, 0, [], int(first or st.st_mtime), True
+        begin, count, rows, last = pos, 0, [], int(first or st.st_mtime)
+        whole: bool | None = True
         for raw in fh:
             # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다.
             # 그래도 자리는 넘기지 않는다. 뒤늦게 이어 적히면 그 줄을 처음부터 다시 읽는다
@@ -324,6 +330,9 @@ class AgyLog:
             try:
                 row = parse_agy(raw, conv)
             except (ValueError, RecursionError):
+                if half and spare:
+                    whole = None
+                    break
                 row = ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
                 log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
             pos += 0 if half else len(raw)
@@ -373,10 +382,12 @@ class AgyLog:
         if not rows and not found:
             return
         with self.db.write() as conn:
-            conn.executemany("INSERT OR IGNORE INTO call_sessions (conv, kind, sid, cwd, started, creator, root)"
-                             " VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            conn.executemany("INSERT INTO call_sessions (conv, kind, sid, cwd, started, creator, root)"
+                             " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(conv) DO UPDATE SET started = excluded.started", rows)
             conn.executemany("UPDATE call_sessions SET cwd = ? WHERE conv = ?", [(cwd, c) for c, cwd in found.items()])
-        self._homes.update({r[0]: False for r in rows})
+        for conv, _kind, _sid, _cwd, at, *_rest in rows:
+            self._homes.setdefault(conv, False)
+            (self._undated.add if at is None else self._undated.discard)(conv)
         self._homes.update({c: True for c in found if c in self._homes})
         self.rev += 1
 

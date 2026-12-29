@@ -307,10 +307,11 @@ class Callers:
                     if near and len(sids) == 1:
                         a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
                         group = between(shim, a, b)
-                        # 그 사이에 다른 세션의 호출이 없고 대화가 껍데기 기록보다 많지 않을 때만 실측이다. 껍데기를 거치지
+                        # 그 사이에 다른 세션의 호출이 없고 대화가 그때까지의 껍데기 기록보다 많은 적이 없을 때만 실측이다. 껍데기를 거치지
                         # 않은 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
+                        opened = begun[bisect_left(begun, a):bisect_right(begun, b)]
                         if {sid for _at, sid in between(every, a, b)} == sids \
-                                and bisect_right(begun, b) - bisect_left(begun, a) <= len(group):
+                                and all(n < bisect_right(group, (t0 + 1, "\uffff")) for n, t0 in enumerate(opened)):
                             grade = "실측"
                 if len(sids) == 1 and "" not in sids:
                     who[conv] = (next(iter(sids)), grade)

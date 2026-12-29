@@ -186,7 +186,7 @@ def test_what_cannot_be_read_is_not_zero(w):
 def test_line_cut_forever_is_told(w):
     """쓰다 죽은 마지막 줄은 조용히 빠지지 않는다. 온전하면 세고, 아니면 못 읽은 줄이다."""
     for n in (1, 2):
-        f = w.talk(n, {}, {}) / "transcript_full.jsonl"
+        f = w.talk(n, {}, {}, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
         f.write_text(f.read_text()[:-1 if n == 1 else -30])
     w.calls.tick()
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
@@ -196,10 +196,28 @@ def test_line_cut_forever_is_told(w):
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 1)
     assert w.calls.agy.tick() == 0
     for n in (1, 2):                                       # 뒤늦게 이어 적혀도 한 번만 센다
-        whole = (w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript.jsonl").read_bytes()
-        (w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript_full.jsonl").open("r+b").write(whole)
+        w.talk(n, {}, {}, files=("transcript_full.jsonl",))
     w.calls.tick()
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (4, 0)
+
+
+def test_other_file_fills_a_cut_line(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    f.write_text(f.read_text()[:-30])
+    os.utime(f, (NOW - DAY, NOW - DAY))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0) and w.calls.agy.tick() == 0
+
+
+def test_start_time_that_comes_late(w):
+    """첫 줄이 쓰이는 도중에 읽었어도, 나중에 대화가 열린 시각을 안다."""
+    f = w.talk(1, {}, at=T, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
+    whole = f.read_text()
+    f.write_text(whole[:20])
+    w.calls.tick()
+    f.write_text(whole)
+    w.calls.tick()
+    assert w.db.read("SELECT started FROM call_sessions")[0][0] == T
 
 
 def test_long_first_reading_keeps_every_folder(w, monkeypatch):
@@ -418,6 +436,8 @@ def test_agy_log_written_late(w):
     ([(-2, BOT_SID), (-1, BOT_SID)], [0, 1], "실측"),         # 한 세션이 나란히 둘을 불렀다
     ([(-2, BOT_SID), (-1, HOME_SID)], [0, 1], None),         # 두 세션이 겹치면 어느 쪽인지 모른다
     ([(-2, BOT_SID)], [0, 1], "추정"),                        # 기록 없는 호출이 섞였다
+    ([(-2, BOT_SID), (17, BOT_SID)], [0, 1], "추정"),          # 둘째 기록보다 대화 둘이 먼저다
+    ([(-2, BOT_SID), (3, BOT_SID)], [0, 5], "실측"),
     ([(-2, "")], [0], None),                                 # 터미널에서 부른 것
     ([(-90, BOT_SID)], [0], None),
     ([(5, BOT_SID)], [0], None)])

@@ -28,7 +28,7 @@ fi
   [ "${#tool}" -le 64 ] || tool="?"
   at="$(/bin/date +%s)" || exit 0
   mkdir -p "$(dirname "$log")" || exit 0
-  [ ! -e "$log" ] || chmod 600 "$log"
+  [ ! -e "$log" ] || chmod 600 "$log" || exit 0     # 남의 파일이면 남도 읽는다
   printf '{"at":%s,"session":"%s","pid":%s,"tool":"%s"}\n' "$at" "$sid" "$$" "$tool" >> "$log"
 ) < /dev/null > /dev/null 2>&1
 
