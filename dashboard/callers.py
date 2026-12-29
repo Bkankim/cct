@@ -209,8 +209,8 @@ class Callers:
         if self.words is not None and self.words.is_file() and not self.words.is_symlink():
             try:
                 extra = json.loads(self.words.read_text(encoding="utf-8"))
-            except (ValueError, RecursionError):
-                log.warning("도구를 부르는 명령 이름 표를 읽지 못함")
+            except (ValueError, RecursionError):   # 고치는 중일 수 있다. 빈 표로 여기면 지난 추정이 지워진다
+                raise OSError("명령 이름 표의 형식이 어긋남") from None
         rx, plain = {}, set(WORDS)
         for tool, base in WORDS.items():
             more = extra.get(tool) if isinstance(extra, dict) else None
@@ -227,12 +227,15 @@ class Callers:
         if self.claude_dir is None or since is None:
             return 0
         rx, needle = self._patterns()
-        sig = _sha(repr(sorted((t, p.pattern) for t, p in rx.items())))
-        if self.db.meta_get("callers_words") != sig:       # 찾을 이름이 바뀌었다 - 처음부터 다시 찾는다
+        sig = json.dumps(sorted([t, x] for t, p in rx.items() for x in p.pattern.split("|")))
+        old = self.db.meta_get("callers_names") or "[]"
+        if old != sig:                             # 찾을 이름이 바뀌었다 - 처음부터 다시 찾는다
             with self.db.write() as conn:
-                conn.execute("DELETE FROM call_runs WHERE pid IS NULL")
+                # 이름이 늘기만 했으면 찾아 둔 것을 지우지 않는다. 그 사이 원본이 지워졌으면 다시 찾을 수 없다
+                if any(x not in json.loads(sig) for x in json.loads(old)):
+                    conn.execute("DELETE FROM call_runs WHERE pid IS NULL")
                 conn.execute("DELETE FROM call_scans WHERE path != 'runs'")
-                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('callers_words', ?)", (sig,))
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('callers_names', ?)", (sig,))
 
         def parse(raw: bytes) -> list[tuple]:
             if b'"tool_use"' not in raw or b'"Bash"' not in raw or not needle.search(raw):

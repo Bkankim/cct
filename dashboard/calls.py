@@ -315,7 +315,7 @@ class AgyLog:
             return None
         if not stat.S_ISREG(st.st_mode):
             raise PermissionError("링크는 따라가지 않는다")
-        return st.st_ino, st.st_size, st.st_mtime_ns
+        return st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode
 
     @staticmethod
     def _twin(path: Path, pos: int, other: Path | None, conv: str) -> tuple | None:

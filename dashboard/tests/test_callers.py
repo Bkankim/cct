@@ -658,6 +658,20 @@ def test_broken_line_in_the_rest_of_the_other_file(w):
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 0)
 
 
+def test_files_locked_after_they_were_read(w):
+    folder = w.talk(1, {})
+    w.calls.tick()
+    assert w.calls.agy.state == "ok"
+    for f in folder.iterdir():
+        f.chmod(0)
+    w.calls.tick()
+    assert w.calls.agy.state == "unreadable" and w.agy()["summary"]["requests"] == 1
+    for f in folder.iterdir():
+        f.chmod(0o600)
+    w.calls.tick()
+    assert w.calls.agy.state == "ok"
+
+
 def test_links_are_not_followed(w):
     """이름 표와 폴더 목록이 다른 파일을 가리키는 링크면 열지 않는다."""
     w.talk(1, {}, cwd="/work/.orca/bots/helper")
@@ -756,7 +770,14 @@ def test_words_table_finds_wrappers_and_change_rereads(w):
     w.words.write_text(json.dumps(WORDS))
     w.who.scan()
     assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
-    w.words.write_text("{broken")
+    w.words.write_text("{broken")                          # 고치는 중이다. 찾아 둔 것은 그대로 두고 알린다
+    w.who.scan()
+    assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정") and not w.who.ok
+    (w.claude / (BOT_SID + ".jsonl")).unlink()             # 원본이 지워진 뒤에 이름이 늘어도 남는다
+    w.words.write_text(json.dumps({"codex": [*WORDS["codex"], "other-review"]}))
+    w.who.scan()
+    assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정") and w.who.ok
+    w.words.write_text(json.dumps({"codex": ["other-review"]}))
     w.who.scan()
     assert w.who.of(digest("a")[:32]) is None
 
