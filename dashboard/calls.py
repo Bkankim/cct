@@ -284,17 +284,23 @@ class AgyLog:
                     continue                       # 기록을 아직 남기지 않았거나 그대로다
                 if left <= 0:
                     break
-                f, other = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
-                if not (full and full[1]):         # 없거나 비어 있다
-                    f, other = (other, f) if spare else (f, other)
+                both = [(folder / n, st[1]) for n, st in (("transcript_full.jsonl", full), ("transcript.jsonl", spare)) if st]
+                can = sorted((x for x in both if os.access(x[0], os.R_OK)), key=lambda x: not x[1])     # 빈 파일은 뒤로
+                if len(can) < len(both):           # 읽히는 쪽만 읽고, 못 읽은 것이 있다고 알린다. 열리면 다시 본다
+                    lost += 1
+                    self._met.discard(name)
+                if not can:
+                    continue
+                f, other = can[0][0], can[1][0] if len(can) > 1 else None
                 # 다 읽은 뒤에(또는 서버가 꺼진 사이에) 어느 쪽이든 바뀌었는데 못 읽은 것이 남아 있으면, 처음부터 다시 읽는다
                 again = (self._seen.pop(name, None) is not None or name not in self._met) and bool(
                     self.db.read("SELECT 1 FROM call_log WHERE conv = ? AND used = 'bad' LIMIT 1", (conv,)))
-                self._met.add(name)
-                lines, size, start, whole = self._read(f, conv, other if full and spare else None, again)
+                lines, size, start, whole = self._read(f, conv, other, again)
                 count, left = count + lines, left - size
-                if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
-                    self._seen[name] = sig
+                if len(can) == len(both):
+                    self._met.add(name)
+                    if left > 0 and whole:         # 다 못 읽었으면 다음 번에 이어 읽는다
+                        self._seen[name] = sig
                 if conv not in self._homes or start is not None and conv in self._undated:
                     born[name] = start
             except OSError:
@@ -410,7 +416,7 @@ class AgyLog:
         if lost:
             try:
                 wal = Path(str(f) + "-wal")
-                sig = tuple((st.st_ino, st.st_size, st.st_mtime_ns) for st in (os.stat(x) for x in (f, wal) if x.exists()))
+                sig = tuple(st for st in map(self._stat, (f, wal)) if st)     # 링크면 PermissionError
                 if sig != self._db_sig or born:
                     # WAL 방식의 DB 는 곁 파일이 없으면 읽기 전용으로 열리지 않는다. 그때는 쓰는 이가 없으므로 그대로 읽는다
                     conn = sqlite3.connect(f.absolute().as_uri() + ("?mode=ro" if wal.exists() else "?mode=ro&immutable=1"), uri=True, timeout=1)

@@ -206,7 +206,7 @@ class Callers:
     def _patterns(self) -> tuple[dict[str, re.Pattern], re.Pattern]:
         """-> (도구 -> 부르는 명령, 그 줄에 반드시 있는 낱말). 명령 이름 표는 {"codex": ["그 도구를 부르는 다른 명령"]} 이다."""
         extra: Any = {}
-        if self.words is not None and self.words.is_file():
+        if self.words is not None and self.words.is_file() and not self.words.is_symlink():
             try:
                 extra = json.loads(self.words.read_text(encoding="utf-8"))
             except (ValueError, RecursionError):

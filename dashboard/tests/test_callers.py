@@ -606,6 +606,31 @@ def test_file_repaired_while_the_server_was_down(w):
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
 
 
+@pytest.mark.parametrize("locked", ["transcript_full.jsonl", "transcript.jsonl"])
+def test_one_of_the_two_files_is_locked(w, locked):
+    folder = w.talk(1, {}, {})
+    (folder / locked).chmod(0)
+    try:
+        for _ in range(2):
+            w.calls.tick()
+            assert (w.agy()["summary"]["requests"], w.calls.agy.state) == (2, "unreadable")
+    finally:
+        (folder / locked).chmod(0o600)
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.calls.agy.state) == (2, "ok")
+
+
+def test_links_are_not_followed(w):
+    """이름 표와 폴더 목록이 다른 파일을 가리키는 링크면 열지 않는다."""
+    w.talk(1, {}, cwd="/work/.orca/bots/helper")
+    for f in (w.words, w.root / "conversation_summaries.db"):
+        f.rename(w.tmp / ("away-" + f.name))
+        f.symlink_to(w.tmp / ("away-" + f.name))
+    w.calls.tick()
+    assert not w.calls.agy.folders_ok and w.db.read("SELECT cwd FROM call_sessions") == [(None,)]
+    assert not w.who._patterns()[0]["codex"].search("my-review x")
+
+
 def test_agy_log_written_late(w):
     w.talk(1, {}, at=T)
     w.shim(T - 2, BOT_SID, 102, "agy", conv=1)
