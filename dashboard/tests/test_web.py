@@ -836,7 +836,7 @@ def test_screen_order(case, want):
 @pytest.mark.parametrize("case, want", [
     ("pushed", {"asking": True, "shown": True, "done": "a 갱신 완료", "reads": 0, "since": [1, 2, 3]}),
     ("pushed_late", {"after": B, "again": 3, "next": C}),
-    ("poll_behind", {"after": B, "restarted": C}),
+    ("poll_behind", {"after": B, "restarted": C, "gone": C}),
     ("push_lost", {"early": 0, "gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
     ("push_hidden", {"used": True, "cut": True, "back": 1, "idle": False, "woke": True}),
     ("known", {"shown": True, "button": False,

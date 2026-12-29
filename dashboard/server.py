@@ -3020,12 +3020,15 @@ class State:
             acc = self.data["accounts"].setdefault(label, {})
             acc["usage"] = usage
             acc["usage_at"] = at or now_i()
+            acc.pop("full_at", None)             # 앞 기록의 것이다
 
     @staticmethod
     def asked_at(acc: dict) -> int:
-        """모든 창을 물어 답을 받은 때. full_at 을 적기 전의 기록은 출처가 없으면 직접 조회다."""
-        usage = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}
-        return acc.get("full_at", 0 if usage.get("source") else acc.get("usage_at") or 0)
+        """직접 물은 때. 이보다 먼저 잰 헤더는 쓰지 않는다. full_at 을 적기 전의 기록은 출처가 없으면 직접 조회다."""
+        usage, at = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}, acc.get("usage_at") or 0
+        if usage and usage.get("state") != "ok":             # 먼저 잰 값이 그 뒤의 실패를 가리지 않는다
+            return max(acc.get("full_at", 0), at)
+        return acc.get("full_at", 0 if usage.get("source") else at)
 
     def observe(self, label: str, usage: dict, at: int, partial: bool = False) -> dict | None:
         """잰 값을 넣고 카드에 보일 usage 를 돌려준다. 더 새로 잰 값이 이미 있어 바뀐 것이 없으면 None.
@@ -3047,10 +3050,10 @@ class State:
                 seen[key] = w
             new = {k: {"at": at, **w} if isinstance(w, dict) else w for k, w in (usage.get("windows") or {}).items()}
             if partial:
-                if old and old.get("state") != "ok":     # 실패한 조회보다 먼저 잰 값이 실패를 가리지 않는다
-                    new = {k: w for k, w in new.items() if w["at"] >= usage_at}
                 # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
                 whole = self.asked_at(acc)
+                if old.get("state") == "ok":
+                    acc.setdefault("full_at", whole)     # 출처가 proxy 로 바뀐 뒤에도 옛 기록의 조회 때를 잃지 않게
 
                 def wins(key: str, w: dict) -> bool:
                     was = seen.get(key)

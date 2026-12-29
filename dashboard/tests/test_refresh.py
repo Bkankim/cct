@@ -107,6 +107,24 @@ def test_older_header_does_not_revive_a_closed_window(app):
     assert app.state.observe("main", old, now, partial=True)["windows"]["5h"]["at"] == now
 
 
+def test_closed_window_stays_closed_in_a_record_without_full_at(app):
+    # 옛 상태 파일의 직접 조회(5h 만 있다) 뒤에 5h 헤더가 오고, 그 앞에 잰 7d 헤더가 늦게 온다
+    now = int(time.time())
+    app.state.data["accounts"]["main"] = {"usage": ok(**{"5h": window(0.2, now + 900)}), "usage_at": now - 20}
+    header = lambda **w: {**ok(**w), "source": "proxy"}                                     # noqa: E731
+    app.state.observe("main", header(**{"5h": window(0.3, now + 900)}), now - 10, partial=True)
+    assert app.state.observe("main", header(**{"7d": window(0.9, now + 90000)}), now - 30, partial=True) is None
+
+
+def test_header_before_the_failure_does_not_hide_one_after_it(app, proxied):
+    proxied(ago=30, u5=0.9)
+    app.state.observe("main", {"label": "main", "state": "no_response", "windows": None}, int(time.time()) - 20)
+    proxied(ago=10, u5=0.7)
+    app._proxy_tick()
+    got = app.state.account("main")["usage"]
+    assert got["state"] == "ok" and got["windows"]["5h"]["utilization"] == 0.7
+
+
 def test_header_leaves_premium_window_with_its_own_time(client, app, proxied):
     probed(app, ago=4000)
     proxied()
