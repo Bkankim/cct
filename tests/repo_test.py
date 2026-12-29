@@ -23,6 +23,13 @@ REPO = Path(__file__).resolve().parent.parent
 CI = ".github/workflows/test.yml"
 
 
+REAL_TOKEN = re.compile(r"sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{60,}")
+PERSONAL = [re.compile(r) for r in (
+    r"(?:/Users|/home|[A-Z]:\\+Users)[/\\]+(?!(?:you|x|runner|user|me|demo|fixture)\b)[A-Za-z][\w.-]*",
+    r"[\w.%+-]+@(?!example\.com|Example\.com|x\.ai)[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|kr|io|ai|dev)\b",
+    r"\b[\w-]+\.(?!(?:tail|t|example)\.ts\.net)[\w-]+\.ts\.net")]
+
+
 def read(root: Path, name: str) -> str:
     return (root / name).read_text(encoding="utf-8")
 
@@ -61,7 +68,7 @@ def check_reserved_labels(root: Path) -> list[str]:
     """서브커맨드 이름은 라벨이 될 수 없다. cct.sh 의 명령 분기와 예약어, 서버, 화면의 목록이 모두 같다."""
     sh = read(root, "cct.sh")
     dispatch = sh.split("\ncct() {", 1)[1]
-    commands = {name for names in re.findall(r"^    ([a-z|-]+)\)\s+shift\b", dispatch, re.M)
+    commands = {name for names in re.findall(r"^    ([a-z|-]+)\)", dispatch, re.M)
                 for name in names.split("|") if "-" not in name}      # 하이픈은 라벨 문자가 아니라 겹칠 수 없다
     body = sh.split("_cct_reserved_label() {", 1)[1].split("return 0", 1)[0]
     lists = {"cct.sh _cct_reserved_label": set(re.search(r"in ([a-z|]+)\)", body)[1].split("|"))}
@@ -123,7 +130,7 @@ def check_changelog(root: Path) -> list[str]:
     out = [] if first and first[1].startswith("Unreleased") else ["CHANGELOG.md: 첫 절이 Unreleased 가 아니다"]
     text = re.split(r"^## ", text, flags=re.M)[1] if first else ""
     bare = re.sub(r"`[^`]*`|\"[^\"]*\"", lambda m: "\n" * m[0].count("\n"), text)
-    return out + ["CHANGELOG.md 첫 절: " + ln.strip()[:80] for ln in bare.splitlines()
+    return out + ["CHANGELOG.md 첫 절: " + ln.strip() for ln in bare.splitlines()
                   if re.search(r"[가-힣]", ln)]
 
 
@@ -145,6 +152,8 @@ def check_commands_match_ci(root: Path) -> list[str]:
     ci = [re.sub(r"^(- )?run: ", "", ln.strip()) for ln in read(root, CI).splitlines()]
     readme = read(root, "README.md").split("\n## 시험", 1)[1].split("\n## ", 1)[0]
     out = ["CI 에 없음: " + c for c in commands if c not in ci]
+    out += ["CI 단계를 건너뛸 수 있음: " + ln for ln in ci if re.match(r"(- )?(if|continue-on-error):", ln)
+            and ln != "if: ${{ !cancelled() }}"]
     out += ["README 에 없음: " + c for c in commands if c not in readme]
     checked = set(" ".join(ln[11:] for ln in ci if ln.startswith("shellcheck ")).split())
     out += ["shellcheck 가 보지 않음: " + n for n in tracked(root) if n.endswith(".sh") and n not in checked]
@@ -153,17 +162,13 @@ def check_commands_match_ci(root: Path) -> list[str]:
 
 def check_no_real_token(root: Path) -> list[str]:
     """실제 토큰 모양(접두어 뒤 60자 이상)이 없다. 값은 적지 않고 자리만 알린다."""
-    long = re.compile(r"sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{60,}")
-    return ["%s:%d" % (n, t[:m.start()].count("\n") + 1) for n, t in texts(root) for m in long.finditer(t)]
+    return ["%s:%d" % (n, t[:m.start()].count("\n") + 1) for n, t in texts(root) for m in REAL_TOKEN.finditer(t)]
 
 
 def check_no_personal_trace(root: Path) -> list[str]:
     """개인 홈 경로, 예시가 아닌 메일 주소, 실제 테일넷 이름이 없다. 값은 적지 않고 자리만 알린다."""
-    rules = [r"(?:/Users|/home|[A-Z]:\\+Users)[/\\]+(?!(?:you|x|runner|user|me|demo|fixture)\b)[A-Za-z][\w.-]*",
-             r"[\w.%+-]+@(?!example\.com|Example\.com|x\.ai)[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|kr|io|ai|dev)\b",
-             r"\b[\w-]+\.(?!(?:tail|t|example)\.ts\.net)[\w-]+\.ts\.net"]
     return ["%s:%d" % (n, t[:m.start()].count("\n") + 1)
-            for n, t in texts(root) for r in rules for m in re.finditer(r, t)]
+            for n, t in texts(root) for r in PERSONAL for m in r.finditer(t)]
 
 
 CHECKS = {f.__name__[6:]: f for f in (
@@ -172,9 +177,17 @@ CHECKS = {f.__name__[6:]: f for f in (
     check_no_real_token, check_no_personal_trace)}
 
 
+def broken(name: str, root: Path) -> list[str]:
+    """어긴 곳의 목록. 실패 메시지는 CI 로그에 남으므로 토큰과 개인정보는 가린다."""
+    out = CHECKS[name](root)
+    for rx in (REAL_TOKEN, *PERSONAL):
+        out = [rx.sub("<가림>", v) for v in out]
+    return out
+
+
 @pytest.mark.parametrize("name", CHECKS)
 def test_repo_follows(name):
-    assert CHECKS[name](REPO) == []
+    assert broken(name, REPO) == []
 
 
 # ---------------------------------------------------------------- 일부러 어긴 사본
@@ -187,6 +200,7 @@ BREAKS = [
     ("claude_md", "CLAUDE.md", "@AGENTS.md", "@AGENTS.md\n\n- 규칙 하나 더"),
     ("reserved_labels", "cct.sh", "refresh|fallback|proxy) return 0", "refresh|fallback) return 0"),
     ("reserved_labels", "cct.sh", "    active)   shift;", "    newcmd)   shift; return ;;\n    active)   shift;"),
+    ("reserved_labels", "cct.sh", "    active)   shift;", "    newcmd) return 0 ;;\n    active)   shift;"),
     ("reserved_labels", "dashboard/server.py", '"use", "fallback", "proxy",', '"use", "fallback",'),
     ("reserved_labels", "dashboard/web/app.js", "'use','fallback','proxy'];", "'use','proxy'];"),
     ("stdlib_only", "cct-proxy.py", "import argparse", "import argparse\nimport requests"),
@@ -207,6 +221,7 @@ BREAKS = [
     ("commands_match_ci", CI, "zsh -n cct.sh", "# zsh -n cct.sh"),
     ("commands_match_ci", CI, "zsh -n cct.sh", "true # zsh -n cct.sh"),
     ("commands_match_ci", CI, " cct-fallback.sh", ""),
+    ("commands_match_ci", CI, "      - name: Run static checks\n", "      - name: Run static checks\n        if: ${{ false }}\n"),
     ("commands_match_ci", "README.md", "uv run --with pytest pytest dashboard/tests -q", "pytest dashboard"),
     ("no_real_token", "docs/fallback-spike.md", "\n", "\n" + TOKEN + "\n"),
     ("no_personal_trace", "docs/fallback-spike.md", "\n", "\n" + HOME_PATH + "\n"),
@@ -228,12 +243,23 @@ def copy(tmp_path_factory) -> Path:
 def test_breaking_it_is_caught(copy, name, path, old, new):
     before = read(copy, path)
     assert old in before, "고칠 자리가 없다 - 시험을 지금 코드에 맞춘다"
-    assert CHECKS[name](copy) == []
+    assert broken(name, copy) == []
     try:
         (copy / path).write_text(before.replace(old, new), encoding="utf-8")
-        assert CHECKS[name](copy) != []
+        assert broken(name, copy) != []
     finally:
         (copy / path).write_text(before, encoding="utf-8")
+
+
+def test_failure_message_hides_private_text(tmp_path):
+    for name in ("README.md", "README.en.md", "CHANGELOG.md"):
+        shutil.copyfile(REPO / name, tmp_path / name)
+    text = read(tmp_path, "CHANGELOG.md").replace("\n- ", "\n- 한글 %s %s %s\n- " % (TOKEN, HOME_PATH, MAIL), 1)
+    (tmp_path / "CHANGELOG.md").write_text(text, encoding="utf-8")
+    text = read(tmp_path, "README.md").replace("bash install.sh\n", "bash install.sh %s\n" % TOKEN)
+    (tmp_path / "README.md").write_text(text, encoding="utf-8")
+    shown = "\n".join(broken("changelog", tmp_path) + broken("readme_pair", tmp_path))
+    assert shown.count("<가림>") >= 3 and not [x for x in (TOKEN, HOME_PATH, MAIL) if x in shown]
 
 
 @pytest.mark.parametrize("name", ["docs/메모.md", "sample.env", "이름만", "a\rb.md"])
