@@ -73,7 +73,7 @@
 
 ### 2.3 마스터 프로세스 (`serve`, `master: "local"`)
 
-- 0.5초마다 상태 파일·지갑·`order`·`blocked`·`proxy-devices`의 (mtime, 크기, inode)를 본다. 바뀌면 `cct-fallback.sh proxy-snapshot`을 부른다(`/bin/zsh -f`로 cct.sh를 source하는 기존 입구, 고정 PATH, `CCT_ENV_FILE` 명시).
+- 0.2초마다 상태 파일·지갑·`order`·`blocked`·`proxy-devices`의 (mtime, 크기, inode)를 본다. 바뀌면 `cct-fallback.sh proxy-snapshot`을 부른다(`/bin/zsh -f`로 cct.sh를 source하는 기존 입구, 고정 PATH, `CCT_ENV_FILE` 명시).
 - 시험 주입: 마스터 프로세스는 자기 env의 `CCT_FALLBACK_TEST_PATH_TOOLS`·`CCT_FALLBACK_PROBE_SYNC`·`CCT_FALLBACK_NOW`·`CCT_FALLBACK_CCT_SH`·`CCT_ACTIVE_FILE`을 스냅샷·429 호출에 그대로 넘기고, `CCT_FALLBACK_TEST_PATH_TOOLS=1`일 때만 PATH도 넘긴다(시험이 가짜 `curl`로 프로브를 막는 길).
 - 스냅샷은 폴백 잠금 안에서 읽힌다. 단 cct 밖에서 `tokens.env`를 직접 고치면 version이 안 바뀐다: 마스터는 같은 (epoch, version)인데 토큰·목록·막힘이 다른 스냅샷을 받으면 내부 입구 `proxy-bump`(잠금 안 version+1)를 부르고 다시 읽는다. 스냅샷 호출이 실패하면 마지막 정상 상태를 유지하고 다음 주기에 다시 시도한다.
 - 스냅샷의 (epoch, version)이 바뀌었으면 메모리 상태를 바꾸고 대기 중인 long-poll을 깨운다.
@@ -130,7 +130,7 @@
 ### 2.7 로컬 프록시 동작
 
 - 엔드포인트:
-  - `GET /_cct/healthz` → 200 `{"ok","label","master_label","epoch","version","device","master":"local|connected|offline|unauthorized","since","pid","v","caps"}`(토큰 없음). `caps`는 이 프록시가 아는 기능(`from` = 부모 세션 경로, `drain` = 하던 요청을 끝내고 내려감)이고, 세션 훅은 `from`을 보고 표시를 붙이고 `restart`는 `drain`을 보고 교대한다. `build`(코드 지문), `started`, `inflight`(진행 중 요청 수)도 낸다. `ok`는 쓸 토큰이 있을 때만 true.
+  - `GET /_cct/healthz` → 200 `{"ok","label","master_label","epoch","version","device","pending","master":"local|connected|offline|unauthorized","since","pid","v","caps"}`(토큰 없음). `caps`는 이 프록시가 아는 기능(`from` = 부모 세션 경로, `drain` = 하던 요청을 끝내고 내려감)이고, 세션 훅은 `from`을 보고 표시를 붙이고 `restart`는 `drain`을 보고 교대한다. `build`(코드 지문), `started`, `inflight`(진행 중 요청 수)도 낸다. `ok`는 쓸 토큰이 있을 때만 true. `pending`은 45초 안에 연결된 기기 중 이 version을 아직 적용하지 않은 수이고, 전환 명령이 이 값과 version을 보고 답한다.
   - `GET /_cct/status`(루프백 요청만) → healthz + 로컬 막힘 + 마스터면 `order`·`blocked`·기기별 `{last_seen, acked}`.
   - `/_cct/pass/<원래 경로>` → pass 모드(접두사 `/_cct/pass`를 떼고 넘김).
   - 그 밖 모든 경로 → upstream으로 전달.
@@ -138,7 +138,7 @@
 - 응답: upstream 상태를 받은 뒤 429 판단을 먼저 하고(아래), 아니면 상태·헤더를 보낸다. upstream에 `Content-Length`가 있으면 그 길이 그대로 바이트를 넘기고, 없으면 chunked로 다시 싼다. HEAD·204·304는 본문 없음. 본문은 `read1(65536)`로 받은 만큼 바로 쓰고 flush한다(무버퍼). 클라이언트가 끊으면 upstream 연결도 닫는다.
 - 계정 결정: override(로컬 429 재시도로 바꾼 라벨, 그때의 (epoch, version)에 묶임)가 있고 마스터 (epoch, version)이 그대로면 override, 아니면 마스터 라벨.
 - 401(upstream이 우리 토큰을 거부): 자동 전환하지 않는다. 로그에 남기고 그대로 돌려준다.
-- 요청 로그 `~/.claude/cct-proxy-log.jsonl`(mode `600`, 20MB 넘으면 `.1` 한 세대. 5MB는 하루 만에 돌아 원인을 찾을 기록이 없었다): `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode","client","sid","parent","err"}`. `sid`는 `x-claude-code-session-id`, `parent`는 base URL에 붙은 부모 세션(`/_cct/from/<세션 ID>/…`)이고 둘 다 UUID 모양일 때만 적는다. 프록시는 이 앞부분을 떼고 나머지 경로로 처리하므로 upstream에는 나가지 않는다(2026-12-29).
+- 요청 로그 `~/.claude/cct-proxy-log.jsonl`(mode `600`, 20MB 넘으면 `.1` 한 세대. 5MB는 하루 만에 돌아 원인을 찾을 기록이 없었다): `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","cw1h","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode","client","sid","parent","err"}`. `sid`는 `x-claude-code-session-id`, `parent`는 base URL에 붙은 부모 세션(`/_cct/from/<세션 ID>/…`)이고 둘 다 UUID 모양일 때만 적는다. 프록시는 이 앞부분을 떼고 나머지 경로로 처리하므로 upstream에는 나가지 않는다(2026-12-29).
   - `path`는 쿼리를 뺀 경로만. `rid`는 upstream `request-id` 헤더(형식 `[A-Za-z0-9_-]{1,80}`) - Claude Code 대화 기록의 `requestId`와 같은 값이라 대시보드가 메시지 단위로 계정을 맞춘다(3절). `fp`는 보낸 토큰 지문(sha256 앞 12자, 막힘 기록과 같은 규칙).
   - usage: gzip을 `zlib.decompressobj`로 흘려 풀며 읽는다(본문은 그대로 클라이언트로 감). SSE는 줄 버퍼로 이벤트를 모아 `message_start`의 `message.usage`(입력·캐시)와 `message_delta`의 `usage`(출력, 누적값이라 마지막 값으로 덮어씀)를 쓴다. 비스트림 JSON은 끝에서 `usage`.
   - 사용률은 응답 헤더 `anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}`.
@@ -167,7 +167,7 @@
 1. 로컬 프록시가 계정 A(토큰 지문 fA)로 보낸 요청이 429. 아직 클라이언트에 아무것도 안 보냈다.
 2. A를 로컬 막힘에 넣는다: `(A, fA) → 해제 시각`. 해제 = `status=rejected`인 창의 reset 중 늦은 값, 없으면 통합 reset, 없으면 `retry-after`, 없으면 지금+30분. 로컬 막힘은 그 시각 또는 그 뒤에 받은 마스터 스냅샷이 올 때 사라진다(그 뒤로는 마스터 `blocked`가 기준). 토큰 지문이 바뀌면 적용하지 않는다.
 3. 보고 `{label:A, fp:fA, v:지금 마스터 version}`: 원격은 큐로 보낸다(재접속 때까지 보관, 최대 200), 맥은 같은 프로세스가 바로 `proxy-429`를 부른다.
-4. 다음 계정 = 마지막 스냅샷 `order` 맨 앞부터, 시도한 계정이 아니고, 마스터·로컬 막힘이 아니고, 토큰이 있고, A·막힌 라벨과 토큰이 다른 첫 계정. 없으면 429를 그대로 돌려준다.
+4. 다음 계정 = 마지막 스냅샷 `order` 맨 앞부터, 시도한 계정이 아니고, 마스터·로컬 막힘이 아니고, 토큰이 있고, A·막힌 라벨과 토큰이 다른 첫 계정. 없으면 429를 그대로 돌려준다. 단, 지금 계정이 이미 A가 아니고 쓸 수 있으면 순서를 보지 않고 그 계정으로 간다(override 없음). 고르기와 override 기록은 한 잠금 안에서 한다.
 5. 같은 요청(본문 그대로)을 새 계정으로 다시 보낸다. 최대 시도 = 포함 계정 수. 성공하면 override = 그 계정.
 6. `proxy-429 A <at> fA <v>` (폴백 잠금 안):
    - 지갑의 A 지문이 fA가 아니면(토큰 교체 뒤 늦은 보고) 아무것도 하지 않는다(막힘·전환·프로브 없음).

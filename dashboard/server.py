@@ -69,9 +69,9 @@ TIMEOUT_USAGE = 60      # curl 25초 x 2 + 여유
 TIMEOUT_CHECK = 45
 TIMEOUT_DEFAULT = 15
 
-# 프로브 1회 근사 토큰(프리미엄 max_tokens 32, 폴백 1)
-TOK_PER_USAGE = 32
-TOK_PER_FALLBACK = 1
+# 프로브 1회 토큰: 입력 + 출력 1 (입력은 2026-12-29 count_tokens 실측. 프리미엄 32, 폴백 10)
+TOK_PER_USAGE = 33
+TOK_PER_FALLBACK = 11
 TOK_PER_CHECK = 1
 
 # 히스토리·알림·토큰 분석 (0.2.0)
@@ -452,6 +452,13 @@ def mark_estimate(row: dict) -> dict:
     return row
 
 
+def proxy_tokens(i: Any, o: Any, cr: Any, cw: Any, cw1h: Any) -> dict[str, int]:
+    """프록시 요청 한 줄의 토큰. 1시간 몫을 남기지 않은 옛 줄(NULL)은 예전처럼 전부 5분 단가다 - 지난 금액이 그대로다."""
+    c1h = min(int(cw1h or 0), int(cw or 0))
+    return {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0) - c1h, "cache_1h": c1h,
+            "cache_read": int(cr or 0)}
+
+
 def entry_cost(model: str, tokens: dict[str, int], cost_usd: Any) -> float | None:
     """엔트리 1건의 비용(USD). 로그의 costUSD 를 우선하고, 없으면 단가표로 계산한다."""
     if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool):
@@ -551,10 +558,12 @@ class DashDB:
                 " cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER, r7 INTEGER,"
                 " s5 TEXT, s7 TEXT)")
             pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxy_requests)")}
-            added = (("dur_ms", "INTEGER"), ("client", "TEXT"), ("sid", "TEXT"), ("parent", "TEXT"), ("err", "TEXT"))
+            added = (("dur_ms", "INTEGER"), ("client", "TEXT"), ("sid", "TEXT"), ("parent", "TEXT"),
+                     ("cache_write_1h", "INTEGER"), ("err", "TEXT"))
             if any(col not in pcols for col, _typ in added):
-                # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms), 클라이언트 종류, 부른 세션과 그 부모 세션. 옛 행은
-                # 로그를 처음부터 다시 읽어 채운다(proxy_add 의 upsert). 회전으로 사라진 줄의 행은 NULL 로 남는다.
+                # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms), 클라이언트 종류, 부른 세션과 그 부모 세션, 캐시 쓰기
+                # 가운데 1시간 몫. 옛 행은 로그를 처음부터 다시 읽어 채운다(proxy_add 의 upsert). 로그에 값이 없는 줄과
+                # 회전으로 사라진 줄의 행은 NULL 로 남는다.
                 for col, typ in added:
                     if col not in pcols:
                         self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
@@ -886,13 +895,14 @@ class DashDB:
 
     # -- 로컬 프록시 요청 로그
     PROXY_COLS = ("uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,"
-                  " u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, err")
-    PROXY_FILL = ("dur_ms", "client", "sid", "parent", "err")       # 나중에 생긴 칸 - 다시 읽을 때 빈 칸만 채운다
+                  " u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, cache_write_1h, err")
+    # 나중에 생긴 칸 - 다시 읽을 때 빈 칸만 채운다
+    PROXY_FILL = ("dur_ms", "client", "sid", "parent", "cache_write_1h", "err")
 
     def proxy_add(self, rows: list[tuple]) -> int:
         """(uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,
-        u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, err) 벌크 삽입. 같은 uniq 는 비어 있던 PROXY_FILL 칸만 채운다
-        (옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
+        u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, cache_write_1h, err) 벌크 삽입.
+        같은 uniq 는 비어 있던 PROXY_FILL 칸만 채운다(옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
         if not rows:
             return 0
         with self._lock, self.conn:
@@ -903,7 +913,7 @@ class DashDB:
                     self.PROXY_COLS, ", ".join("?" * len(self.PROXY_COLS.split(","))),
                     ", ".join("%s = COALESCE(proxy_requests.%s, excluded.%s)" % (c, c, c) for c in self.PROXY_FILL),
                     " OR ".join("(proxy_requests.%s IS NULL AND excluded.%s IS NOT NULL)" % (c, c)
-                                for c in self.PROXY_FILL)), [r + (None,) * (23 - len(r)) for r in rows])
+                                for c in self.PROXY_FILL)), [r + (None,) * (24 - len(r)) for r in rows])
             return self.conn.total_changes - before
 
     def proxy_prune(self, before: int) -> None:
@@ -936,7 +946,7 @@ class DashDB:
         with self._lock:
             return self.conn.execute(
                 "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write, p.client,"
-                " p.sid, p.parent, a.source, a.name, a.grade, a.bot, a.bot_grade"
+                " p.sid, p.parent, a.source, a.name, a.grade, a.bot, a.bot_grade, p.cache_write_1h"
                 " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
                 " LEFT JOIN request_sources a ON a.uniq = p.uniq"
                 " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
@@ -1386,6 +1396,7 @@ def proxy_row(obj: Any) -> tuple | None:
             _proxy_int(obj.get("cw")), _proxy_float(obj.get("u5h")), _proxy_float(obj.get("u7d")),
             _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7, _proxy_int(obj.get("dur_ms")), client,
             *(obj[k] if isinstance(obj.get(k), str) and pj.UUID_RE.match(obj[k]) else None for k in ("sid", "parent")),
+            _proxy_int(obj.get("cw1h")),
             obj["err"] if isinstance(obj.get("err"), str) and PROXY_ERR_RE.match(obj["err"]) else None)
 
 
@@ -2857,6 +2868,11 @@ class State:
                     s.get("notify", NOTIFY_DEFAULT))
 
     # -- 알림
+    def active_alert(self, key: str) -> dict | None:
+        with self._lock:
+            item = self.data["alerts"]["active"].get(key)
+            return dict(item) if isinstance(item, dict) else None
+
     def update_alerts(self, label: str, new: dict[str, dict]) -> tuple[list, list]:
         """라벨 하나의 활성 알림을 교체하고 (새로 발화, 해소) 목록을 돌려준다.
 
@@ -3340,6 +3356,12 @@ class App:
         for win, key in (("5h", "5h"), ("7d", "7d"), ("7f", "7d_oi")):
             w = windows.get(key)
             if not isinstance(w, dict):
+                # 응답에 없는 창은 재지 못한 것이다. 안 보인다고 켜져 있던 알림을 해소로 바꾸지 않는다.
+                # 그 창이 초기화됐으면(시각을 모르면 창 길이만큼 지났으면) 놓아 준다.
+                old = self.state.active_alert("%s|%s" % (label, win))
+                if old and now_i() < (old.get("reset") or int(old.get("since") or 0)
+                                      + (5 * 3600 if win == "5h" else 7 * 86400)):
+                    new["%s|%s" % (label, win)] = old
                 continue
             util = w.get("utilization")
             status = w.get("status")
@@ -3355,7 +3377,8 @@ class App:
                 new["%s|%s" % (label, win)] = {
                     "label": label, "win": win, "level": level,
                     "util": util if isinstance(util, (int, float)) else None,
-                    "status": status, "reset": w.get("reset"),
+                    "status": status,
+                    "reset": w["reset"] if isinstance(w.get("reset"), int) else None,
                 }
         fired, cleared = self.state.update_alerts(label, new)
         now = now_i()
@@ -3878,13 +3901,12 @@ class App:
                 "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
                 "cache_read": int(cr or 0), "cost": float(cost or 0.0)}))
         # 대화 기록에 없는 이 세션의 보조 호출(제목 짓기, 압축 등) - 세션 표의 합과 맞게 함께 보인다
-        for (at, _dev, model, i, o, cr, cw, *_rest) in self.db.proxy_unmatched(
+        for (at, _dev, model, i, o, cr, cw, *_rest, cw1h) in self.db.proxy_unmatched(
                 label, now_i() - days * 86400, session):
-            tokens = {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0),
-                      "cache_1h": 0, "cache_read": int(cr or 0)}
+            tokens = proxy_tokens(i, o, cr, cw, cw1h)
             reqs.append(mark_estimate({
                 "at": at, "model": model or "?", "input": tokens["input"], "output": tokens["output"],
-                "cache_create": tokens["cache_5m"], "cache_read": tokens["cache_read"],
+                "cache_create": tokens["cache_5m"] + tokens["cache_1h"], "cache_read": tokens["cache_read"],
                 "cost": entry_cost(model or "", tokens, None) or 0.0}))
         reqs.sort(key=lambda r: r["at"])
         return {"ok": True, "label": label, "session": session, "requests": reqs}
@@ -3970,9 +3992,8 @@ class App:
         unmatched = self.db.proxy_unmatched(label, min(win_floor, month0))
         first_cwd.update(self.db.session_first_cwds(sorted({r[8] for r in unmatched if r[8]} - set(first_cwd))))
         for (at, device, model, i, o, cr, cw, client, sid, parent,
-             source, source_name, grade, bot, bot_grade) in unmatched:
-            tokens = {"input": int(i or 0), "output": int(o or 0), "cache_5m": int(cw or 0),
-                      "cache_1h": 0, "cache_read": int(cr or 0)}
+             source, source_name, grade, bot, bot_grade, cw1h) in unmatched:
+            tokens = proxy_tokens(i, o, cr, cw, cw1h)
             cost = entry_cost(model or "", tokens, None) or 0.0
             if at >= month0:
                 month_cost += cost
@@ -4001,7 +4022,7 @@ class App:
                  "pre_tracking": False,
                  "origin": self.proxy_origin(dev, client, "swap"), "via": None, "proxied": True,
                  "model": model or "?", "input": tokens["input"],
-                 "output": tokens["output"], "cache_create": tokens["cache_5m"],
+                 "output": tokens["output"], "cache_create": tokens["cache_5m"] + tokens["cache_1h"],
                  "cache_read": tokens["cache_read"], "cost": cost}
             win_msgs.append(m)
             if at >= since:

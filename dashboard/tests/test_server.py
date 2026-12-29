@@ -213,7 +213,7 @@ def test_state_file_mode_600_and_reload(tmp_path):
     again = srv.State(path)
     assert again.account("main")["check"]["result"] == "valid"
     assert again.budget_view(30, None)["usage_probes"] == 2
-    assert again.budget_view(30, None)["est_tokens"] == 2 * 32 + 1
+    assert again.budget_view(30, None)["est_tokens"] == 2 * 33 + 11
     assert again.log_view()[0]["cmd"] == "cct usage --json main"
 
 
@@ -344,7 +344,7 @@ def test_refresh_single_then_too_soon(client, app):
     assert account["usage"]["windows"]["7d_oi"]["utilization"] == 0.71
     assert account["usage_at"] is not None
     assert out["state"]["budget"]["usage_probes"] == 1
-    assert out["state"]["budget"]["est_tokens"] == 32
+    assert out["state"]["budget"]["est_tokens"] == 33
 
     code, out = refresh_and_wait(client, {"label": "main"})
     assert code == 429 and out["error"]["code"] == "too_soon"
@@ -356,7 +356,7 @@ def test_refresh_all_counts_budget_and_fallback(client, app):
     assert sorted(out["targets"]) == ["alt2", "alt4", "alt4b", "alt5", "main", "team"]
     budget = out["state"]["budget"]
     assert budget["usage_probes"] == 6                 # spare 는 토큰이 없어 제외
-    assert budget["est_tokens"] == 6 * 32 + 2          # alt4·team 폴백 1토큰씩
+    assert budget["est_tokens"] == 6 * 33 + 2 * 11   # alt4·team 폴백
     states = {a["label"]: (a["usage"] or {}).get("state") for a in out["state"]["accounts"]}
     assert states["team"] == "no_response"
     assert states["spare"] is None
@@ -736,6 +736,53 @@ def test_alerts_no_refire_then_clear(client, app):
     view = app.state.alerts_view(50)
     assert not any(a["label"] == "alt4" for a in view["active"])
     assert view["events"][0]["level"] == "ok" and view["events"][0]["label"] == "alt4"
+
+
+def test_alerts_survive_probe_that_did_not_measure(client, app, monkeypatch):
+    """못 잰 창은 정상이 아니다 - 무응답이나 프리미엄 거부로 창이 안 보여도 켜진 알림을 해소하지 않는다."""
+    def wins():
+        return {a["win"]: a["level"] for a in app.state.alerts_view(50)["active"] if a["label"] == "alt2"}
+
+    def oks():
+        return [e for e in app.state.alerts_view(50)["events"] if e["label"] == "alt2" and e["level"] == "ok"]
+    refresh_and_wait(client, {"label": "alt2"})
+    assert wins()["7d"] == "crit" and wins()["7f"] == "crit"
+    good = json.loads(json.dumps(app.fake_cct.usage_lines["alt2"]))
+    app.fake_cct.usage_lines["alt2"].update(state="no_response", windows=None)
+    app._last_probe.clear()
+    refresh_and_wait(client, {"label": "alt2"})
+    assert wins() == {"7d": "crit", "7f": "crit", "probe": "crit"} and oks() == []
+    cur = json.loads(json.dumps(good))                    # 프리미엄만 거부 - 7d 는 재서 정상, 7f 는 못 쟀다
+    cur["probe"] = dict(cur.get("probe") or {}, denied="529", fallback=True)
+    cur["windows"]["7d"].update(utilization=0.1, status="allowed")
+    cur["windows"]["7d_oi"] = None
+    app.fake_cct.usage_lines["alt2"].clear()
+    app.fake_cct.usage_lines["alt2"].update(cur)
+    app._last_probe.clear()
+    refresh_and_wait(client, {"label": "alt2"})
+    assert wins() == {"7f": "crit"} and {e["win"] for e in oks()} == {"7d", "probe"}
+    cur = json.loads(json.dumps(good))                    # 7d 는 모든 요금제에 있다 - 응답에 빠졌으면 못 잰 것이다
+    refresh = lambda: (app._last_probe.clear(), refresh_and_wait(client, {"label": "alt2"}))
+    app.fake_cct.usage_lines["alt2"].clear()
+    app.fake_cct.usage_lines["alt2"].update(json.loads(json.dumps(good)))
+    refresh()
+    cur["windows"]["7d"] = None
+    app.fake_cct.usage_lines["alt2"].update(json.loads(json.dumps(cur)))
+    refresh()
+    assert wins()["7d"] == "crit"
+    cur["windows"]["7d_oi"] = None                        # 거부 없이 창만 빠져도 못 잰 것이다
+    app.fake_cct.usage_lines["alt2"].update(json.loads(json.dumps(cur)))
+    refresh()
+    assert wins()["7f"] == "crit"
+    app.fake_cct.usage_lines["alt2"].update(state="no_response", windows=None)
+    reset = app.state.active_alert("alt2|7f")["reset"]
+    monkeypatch.setattr(srv, "now_i", lambda: reset - 1)
+    refresh()
+    assert "7f" in wins()
+    monkeypatch.setattr(srv, "now_i", lambda: reset + 1)  # 초기화된 창의 알림은 놓아 준다
+    app._last_probe.clear()
+    refresh_and_wait(client, {"label": "alt2"})
+    assert "7f" not in wins()
 
 
 def test_alerts_escalation_refires(client, app):
@@ -2622,6 +2669,32 @@ def test_proxy_unmatched_lines_count_as_device_share(client, app, tmp_path, pric
     assert body["summary"]["input"] == 1005
 
 
+def test_proxy_unmatched_prices_1h_cache_writes(client, app, tmp_path, monkeypatch):
+    """캐시 쓰기의 1시간 몫(cw1h)은 2배 단가, 나머지는 1.25배. 값이 없는 옛 줄은 전부 5분 단가 그대로다."""
+    monkeypatch.setattr(srv, "PRICING", {"m-one": srv._p(4.0, 20.0, 0.2)})
+    t = srv.now_i() - 600
+    log = tmp_path / "proxy.jsonl"
+    sid = "10000000-0000-4000-8000-000000000001"
+    base = {"ts": t, "label": "main", "device": "pc-one", "model": "m-one", "status": 200, "cw": 1_000_000, "sid": sid}
+
+    def cost_of(**kw):
+        write_proxy_log(log, [dict(base, **kw)])
+        app.db.conn.execute("DELETE FROM proxy_requests")
+        app.db.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
+        assert srv.proxy_ingest(app.db, log) == 1
+        body = client.get("/api/account?label=main&days=7")[1]
+        assert body["summary"]["requests"] == 1 and body["summary"]["cache_create"] == 1_000_000
+        reqs = client.get("/api/account?label=main&days=7&session=" + sid)[1]["requests"]     # 세션 안 요청 목록도 같다
+        assert len(reqs) == 1 and reqs[0]["cache_create"] == 1_000_000
+        assert round(reqs[0]["cost"], 6) == round(body["summary"]["cost"], 6)
+        return round(body["summary"]["cost"], 6)
+    assert cost_of(rid="q_old") == 5.0                            # 4 x 1.25
+    assert cost_of(rid="q_1h", cw1h=1_000_000) == 8.0             # 4 x 2
+    assert cost_of(rid="q_mix", cw1h=400_000) == 6.2
+    assert cost_of(rid="q_zero", cw1h=0) == 5.0
+    assert cost_of(rid="q_bad", cw1h=9_000_000) == 8.0            # 합보다 큰 몫은 합까지만
+
+
 def test_device_names_table(tmp_path):
     f = tmp_path / "names.json"
     dn = srv.DeviceNames(f)
@@ -2806,7 +2879,8 @@ def test_proxy_columns_backfill_on_old_db(tmp_path):
     dbp = tmp_path / "old.sqlite3"
     log = tmp_path / "proxy.jsonl"
     t = srv.now_i()
-    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "q1", "in": 1, "dur_ms": 4200, "client": "cc:orca"}])
+    write_proxy_log(log, [{"ts": t, "label": "main", "rid": "q1", "in": 1, "dur_ms": 4200, "client": "cc:orca",
+                           "cw": 9, "cw1h": 7}])
     c = sqlite3.connect(dbp)
     c.execute("CREATE TABLE proxy_requests (uniq TEXT PRIMARY KEY, rid TEXT, at INTEGER NOT NULL,"
               " label TEXT NOT NULL, device TEXT, model TEXT, mode TEXT, status INTEGER, input INTEGER,"
@@ -2819,8 +2893,8 @@ def test_proxy_columns_backfill_on_old_db(tmp_path):
     c.close()
     db = srv.DashDB(dbp)
     srv.proxy_ingest(db, log)
-    row = db.conn.execute("SELECT dur_ms, client FROM proxy_requests WHERE uniq='r:q1'").fetchone()
-    assert row == (4200, "cc:orca")
+    row = db.conn.execute("SELECT dur_ms, client, cache_write_1h FROM proxy_requests WHERE uniq='r:q1'").fetchone()
+    assert row == (4200, "cc:orca", 7)
     assert srv.proxy_ingest(db, log) == 0                         # 다시 읽어도 바뀐 행 없음
     db.close()
 
@@ -3337,7 +3411,7 @@ def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, t
     now, path = int(time.time()), tmp_path / "px.jsonl"
     base = {"label": "main", "device": "mac"}
     write_proxy_log(path, [
-        {**base, "ts": now, "rid": "e1", "status": 529, "err": "overloaded_error"},
+        {**base, "ts": now, "rid": "e1", "status": 529, "err": "overloaded_error", "cw": 30, "cw1h": 20},
         {**base, "ts": now, "rid": "e2", "status": 529, "err": "overloaded_error"},
         {**base, "ts": now, "status": 502, "err": "connect:gaierror"},
         {**base, "ts": now, "rid": "e4", "status": 404},                              # 종류가 없던 옛 줄
@@ -3349,6 +3423,8 @@ def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, t
         fh.write("깨진 줄\n")
     assert srv.proxy_ingest(app.db, path) == 8
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == ["프록시 기록 1줄은 형식이 달라 건너뜀"]
+    assert app.db.conn.execute("SELECT cache_write, cache_write_1h, err FROM proxy_requests WHERE rid = 'e1'").fetchone() == (
+        30, 20, "overloaded_error")
     errs = client.get("/api/proxy")[1]["errors"]
     assert errs[0] == {"err": "overloaded_error", "n": 2, "last": now}
     assert {e["err"]: e["n"] for e in errs} == {"overloaded_error": 2, "connect:gaierror": 1, "http_404": 1, "http_400": 1}

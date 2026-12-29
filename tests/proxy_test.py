@@ -427,8 +427,8 @@ def test_version_order():
     assert not st.apply({"epoch": "e1", "version": 9, "unchanged": True})  # 토큰 없는 응답은 상태를 안 바꾼다
     assert st.apply(snap(epoch="e2", version=1, label="c"))  # 다른 epoch 는 받아들인다
     assert st.current()[0] == "c"
-    st.set_override("b")
-    assert st.current()[0] == "b"
+    assert st.after_429("c", {"c"})[0] == "a"         # 폴백 순서 첫 계정으로 옮기고 이 version 에 붙인다
+    assert st.current()[0] == "a"
     assert st.apply(snap(epoch="e2", version=2, label="c"))
     assert st.current()[0] == "c"  # 새 스냅샷이 오면 override 를 버린다
 
@@ -843,6 +843,247 @@ def test_log_records_client_kind_not_raw_ua(env, up):
     assert "9.9.9" not in raw and "sess-secret-1" not in raw and "sid" not in line      # UUID 모양이 아닌 값은 버린다
     assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "Bad Value!"}).get("client") is None
     assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "cc:orca"})["client"] == "cc:orca"
+
+
+# ── 전환과 늦은 429, 대기의 끝, 기록 유실 (2026-12-29) ───────────────
+def slow_upstream(up, header="X-Slow"):
+    """header 가 있는 요청만 gate 가 열릴 때까지 답을 미룬다. 도착하면 arrived 가 켜진다."""
+    gate, arrived = threading.Event(), threading.Event()
+    H = up.server.RequestHandlerClass
+    orig = H.handle_any
+
+    def do_post(self):
+        if self.headers.get(header):
+            arrived.set()
+            assert gate.wait(20)
+        return orig(self)
+    H.do_POST = do_post
+    return gate, arrived
+
+
+def test_switch_answer_means_applied(env, up):
+    """`cct proxy use` 가 답한 뒤 시작한 첫 요청은 새 계정으로 간다(기다리지 않으면 상태 파일 감시 간격만큼 옛 계정)."""
+    m = env.master(up)
+    n = 0
+    for lab in ("b", "c", "a", "c", "b"):
+        r = subprocess.run(["bash", "-c", 'source "$1"; cct proxy use "$2"', "t", str(REPO / "cct.sh"), lab],
+                           env=env.env(CCT_PROXY_CONFIG=str(m["cfg"])), capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and "⚠️" not in r.stdout, (r.stdout, r.stderr)
+        call(m["port"])
+        assert up.requests[-1]["auth"] == "Bearer " + TOK[lab]
+        n += 1
+    assert n == 5 and len(up.requests) == 5
+
+
+def test_late_429_follows_the_users_switch(env, up):
+    """a 로 떠난 요청이 429 를 받기 전에 사용자가 c 로 옮겼으면 폴백 순서 첫 계정(b)이 아니라 c 로 간다."""
+    m = env.master(up)
+    gate, arrived = slow_upstream(up)
+    up.limited.add(TOK["a"])
+    got = {}
+
+    def late():
+        c = http.client.HTTPConnection("127.0.0.1", m["port"], timeout=30)
+        got["status"] = call(m["port"], headers={"X-Slow": "1"}, conn=c)[0].status
+    th = threading.Thread(target=late)
+    th.start()
+    assert arrived.wait(10)
+    env.cct("proxy", "use", "c")
+    wait_until(lambda: health(m["port"])["label"] == "c")
+    gate.set()
+    th.join(20)
+    assert got["status"] == 200
+    for _ in range(3):
+        call(m["port"])
+    toks = up.tokens_seen()
+    assert toks[0] == TOK["a"] and toks[1:] == [TOK["c"]] * 4
+
+
+def test_after_429_unit():
+    st = cp.State()
+    st.apply(snap(version=1, label="a"))
+    assert st.after_429("a", {"a"})[0] == "b" and st.current()[0] == "b"       # 그 자리에서 폴백
+    assert st.after_429("a", {"a"})[0] == "b"                                   # 동시에 떠 있던 요청도 같은 계정
+    st.apply(snap(version=2, label="c"))
+    lab, tok, v = st.after_429("a", {"a"})
+    assert (lab, tok, v) == ("c", TOK["c"], 2) and st.override is None          # 전환된 계정, override 없음
+    st.mark_blocked("c", cp.fp12(TOK["c"]), int(time.time()) + 100)
+    assert st.after_429("a", {"a"})[0] == "b"                                   # 지금 계정도 막혔으면 폴백 순서
+    assert st.after_429("b", {"a", "b", "c"}) is None                           # 다 써 봤으면 끝(무한 재시도 없음)
+
+
+def raw_post(port: int, clen: int, body: bytes, path: bytes = b"/sse-gated") -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(b"POST " + path + b" HTTP/1.1\r\nHost: x\r\nX-Slow: 1\r\nAuthorization: Bearer " + TOK["a"].encode()
+              + b"\r\nContent-Length: %d\r\n\r\n" % clen + body)
+    return s
+
+
+@pytest.mark.parametrize("path,used", [(b"/sse-gated", {"in": 7, "cr": 3}), (b"/plain", {"in": 1, "out": 2})])
+def test_client_reset_before_headers_is_still_logged(env, up, path, used):
+    """클라이언트가 답을 받기 전에 끊어도 upstream 은 입력을 처리했다 - 쓴 양과 함께 한 줄이 남는다."""
+    import struct
+    m = env.master(up)
+    gate, arrived = slow_upstream(up)
+    body = b'{"model":"claude-haiku-5-5"}'
+    s = raw_post(m["port"], len(body), body, path)
+    assert arrived.wait(10)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))   # RST 로 끊는다
+    s.close()
+    time.sleep(0.2)
+    gate.set()
+    log = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))
+    assert len(log) == 1 and {k: log[0][k] for k in ("in", "out", "cr") if k in log[0]} == used
+    assert log[0]["err"] == "client_closed" and health(m["port"])["inflight"] == 0
+
+
+def chunked_post(port: int, body: bytes) -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(b"POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOK["a"].encode()
+              + b"\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+    return s
+
+
+def test_truncated_body_is_not_sent(env, up):
+    m = env.master(up)
+    s = raw_post(m["port"], 500, b'{"model":')
+    s.shutdown(socket.SHUT_WR)
+    assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+    s.close()
+    s = socket.create_connection(("127.0.0.1", m["port"]), timeout=10)
+    s.sendall(b"POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOK["a"].encode()
+              + b"\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nabc")
+    s.shutdown(socket.SHUT_WR)
+    assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+    s.close()
+    s = chunked_post(m["port"], b"2\r\n{}\r\n0\r\n")           # 끝맺음 빈 줄이 없다
+    s.shutdown(socket.SHUT_WR)
+    assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+    s.close()
+    assert up.requests == []
+    assert call(m["port"])[0].status == 200 and len(up.requests) == 1
+
+
+def local_proxy(up, monkeypatch, **const):
+    """상수를 바꿔 볼 수 있게 이 프로세스 안에서 띄운 프록시."""
+    for k, v in const.items():
+        monkeypatch.setattr(cp, k, v)
+    st = cp.State()
+    st.apply(snap())
+    cfg = {"upstream": f"http://127.0.0.1:{up.port}", "device": "mac"}
+    srv = cp.Server(("127.0.0.1", 0), cp.make_handler(cp.Proxy(cfg, st, cp.RequestLog(None), None, None)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_stalled_upload_ends_but_idle_keepalive_and_slow_answer_live(up, monkeypatch):
+    srv = local_proxy(up, monkeypatch, BODY_TIMEOUT=0.5)
+    port = srv.server_address[1]
+    try:
+        s = raw_post(port, 500, b'{"model":')       # 올리다 멈춤(끊지는 않음)
+        t0 = time.monotonic()
+        with s.makefile("rb") as f:
+            got = f.read()                         # 답이 오고 연결이 닫힐 때까지
+        assert b" 400 " in got.split(b"\r\n")[0] and 0.4 < time.monotonic() - t0 < 5
+        s.close()
+        # 본문 상한보다 오래 쉰 연결과 오래 걸리는 응답은 끊지 않는다
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        assert call(port, conn=c)[0].status == 200
+        time.sleep(1.0)
+        gate, arrived = slow_upstream(up)
+        threading.Timer(1.0, gate.set).start()
+        assert call(port, headers={"X-Slow": "1"}, conn=c)[0].status == 200 and arrived.is_set()
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize("start,drip", [(None, b" "), (b"2\r\n{}\r\n0\r\n", b"X: a\r\n"), (b"", b"1")])
+def test_trickled_body_has_a_total_deadline(up, monkeypatch, start, drip):
+    srv = local_proxy(up, monkeypatch, BODY_TIMEOUT=5, BODY_DEADLINE=0.6)
+    try:
+        port = srv.server_address[1]
+        s = raw_post(port, 500, b"{") if start is None else chunked_post(port, start)
+        t0 = time.monotonic()
+        s.settimeout(0.1)
+        got, reset = b"", False
+        while time.monotonic() - t0 < 5 and not got:
+            try:
+                s.sendall(drip)
+                got = s.recv(4096)
+            except TimeoutError:
+                pass
+            except OSError:                        # 닫힌 뒤에 보낸 조각 때문에 답을 못 읽을 수 있다
+                reset = True
+                break
+        assert time.monotonic() - t0 < 4 and up.requests == [] and (reset or b" 400 " in got)
+    finally:
+        srv.shutdown()
+
+
+def test_body_that_ends_after_the_deadline_is_not_sent(up, monkeypatch):
+    srv = local_proxy(up, monkeypatch, BODY_TIMEOUT=5, BODY_DEADLINE=0.6)
+    try:
+        port = srv.server_address[1]
+        for s, last in ((chunked_post(port, b"2\r\n{}\r\n0\r\n\r"), b"\n"), (raw_post(port, 2, b"{"), b"}")):
+            time.sleep(1)
+            s.sendall(last)
+            assert b" 400 " in s.recv(4096).split(b"\r\n")[0]
+            s.close()
+        assert up.requests == []
+    finally:
+        srv.shutdown()
+
+
+def test_usage_keeps_1h_cache_write_share():
+    sc = cp.UsageScanner("text/event-stream", "")
+    sc.feed(b'data: {"type":"message_start","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":100,'
+            b'"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":70}}}}\n\n')
+    sc.feed(b'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n')
+    assert sc.finish() == {"in": 2, "cw": 100, "cw1h": 70, "out": 5}
+    line = cp.RequestLog.clean({"ts": 1, "label": "a", "cw": 100, "cw1h": 70})
+    assert line["cw1h"] == 70                        # 원격 기기 줄도 마스터가 버리지 않는다
+    sc = cp.UsageScanner("application/json", "")
+    sc.feed(b'{"usage":{"input_tokens":1,"cache_creation_input_tokens":9}}')
+    assert sc.finish() == {"in": 1, "cw": 9}         # 나눈 값이 없으면 0 이 아니라 없음
+
+
+def test_switch_during_a_snapshot_is_not_lost(env, monkeypatch):
+    """감시가 스냅샷을 읽는 사이에 쓴 전환도 다음 감시에서 적용된다. 바뀐 것이 없으면 셸을 다시 부르지 않는다."""
+    for k, v in env.env().items():
+        monkeypatch.setenv(k, v)
+    st = cp.State()
+    mst = cp.Master({"wallet": str(env.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")}, st, cp.RequestLog(None))
+    env.cct("proxy", "use", "a")
+    mst.refresh()
+    assert st.label == "a"
+    real, calls = mst.call, []
+
+    def call(*a, **k):
+        calls.append(a)
+        r = real(*a, **k)
+        if len(calls) == 1:
+            env.cct("proxy", "use", "c")
+        return r
+    monkeypatch.setattr(mst, "call", call)
+    env.cct("proxy", "use", "b")
+    for _ in range(3):
+        mst.refresh()
+    assert st.label == "c" and len(calls) == 2
+
+
+def test_health_counts_connected_peers_behind(env, up):
+    m = env.master(up)
+    assert health(m["port"])["pending"] == 0
+    r1 = env.remote(up, m["mport"], "pc1")
+    wait_until(lambda: health(m["port"])["pending"] == 0 and health(r1["port"])["label"] == "a")
+    r1["proc"].terminate()
+    r1["proc"].wait(5)
+    env.cct("proxy", "use", "b")
+    wait_until(lambda: health(m["port"])["label"] == "b")
+    assert health(m["port"])["pending"] == 1         # 방금까지 연결돼 있던 기기가 아직 적용하지 않았다
+    mst = cp.Master({"wallet": str(env.wallet)}, cp.State(), cp.RequestLog(None))
+    mst.peers["pc1"] = {"last_seen": int(time.time()) - cp.PEER_LIVE_SEC - 5}
+    assert mst.pending("e1", 1) == 0                 # 떠난 기기는 전환을 붙들지 않는다
 
 
 SID = "10000000-0000-4000-8000-000000000001"

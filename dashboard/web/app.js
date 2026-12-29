@@ -275,11 +275,12 @@ function checkWord(a){
   if(!a.check) return ['', '미확인'];
   return a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
 }
+// 토큰이 거부된 응답(401, token_invalid)만 무효다. 403 은 모델별 권한일 수 있고, 과부하나 연결 실패는 토큰 탓이 아니다.
 // 조회 실패·토큰 무효 이름. 카드 배지와 숨긴 계정 줄이 같이 쓴다. 없으면 ''.
 function failWord(a){
   if(!a.token) return '';
   if(a.state==='token_invalid') return '토큰 무효';
-  if(a.state==='no_response') return '응답 없음';      // 토큰 탓인지 네트워크 탓인지 모른다
+  if(a.state==='no_response') return '조회 실패';
   if(a.state==='parse_error') return '해석 실패';
   // 점검에서 무효였어도 그 뒤 조회가 성공했으면 지난 일이다
   if(a.check && a.check.res==='invalid' && !(a.ok && a.probeAt > a.check.at)) return '토큰 무효';
@@ -332,10 +333,10 @@ function accountCard(a, dups, noActive){
     note = '<div class="ac-note">지갑에 토큰이 없습니다. 편집 모드에서 등록하거나 터미널에서 <code>cct add '+esc(a.label)+'</code></div>';
   } else if(a.state==='no_response'){
     body = naMetric('5h','응답 실패') + naMetric('7d','응답 실패') + naMetric('7f','응답 실패');
-    note = '<div class="ac-note bad">조회 응답이 없습니다 - 네트워크나 API 문제일 수 있습니다. 토큰이 무효인지는 확인하지 못했습니다.</div>';
+    note = '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 재지 못했습니다. 잠시 뒤 다시 갱신하고, 계속되면 토큰을 점검하세요.</div>';
   } else if(a.state==='token_invalid'){
     body = naMetric('5h','토큰 무효') + naMetric('7d','토큰 무효') + naMetric('7f','토큰 무효');
-    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 다시 발급해 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>';
+    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요.</div>';
   } else if(a.state==='parse_error'){
     body = naMetric('5h','해석 실패') + naMetric('7d','해석 실패') + naMetric('7f','해석 실패');
     note = '<div class="ac-note bad">usage 출력 해석 실패 - 서버 로그를 확인하세요.</div>';

@@ -2,6 +2,23 @@
 
 ## Unreleased - local proxy
 
+- **Less wasted usage, and no missing readings treated as good.**
+  - `cct use` and `cct proxy use` answer after the proxy has applied the new account (about 0.4 s, at most about
+    5 s). Before, a request started right after the answer could still go to the old account and write its prompt
+    cache there. If the proxy or another connected machine has not applied the switch in time, cct says so.
+  - A switch made while the proxy was reading the previous state is no longer missed. Before, the proxy could stay on
+    the old account until the next change.
+  - A 429 that arrives after the global account changed is retried on the current account, not on the first account
+    in the fallback order, so it no longer overrides the account you just chose.
+  - The usage probe asks for 1 output token instead of 32, and a 401 is no longer followed by a second call with
+    the same rejected token. The dashboard says "토큰 무효" (invalid) only for 401; other failures say "조회 실패".
+  - A probe response without any utilization window (for example a 529) is now `no_response`, not `ok`. A 429 block
+    is cleared only when the probe confirmed it (premium probe 200 and a 7d window status), and dashboard alerts
+    stay on for windows that were not measured. `cct check` with no registered accounts returns `2` instead of `0`.
+  - The proxy does not forward a request whose body was cut off or stalled, and logs the input usage of a request
+    whose client disconnected before the first event.
+  - The request log records the 1-hour part of cache writes (`cw1h`), and the dashboard prices it at the 1-hour
+    rate. Log lines written before this keep their previous (5-minute) price, so past totals do not change.
 - **Dashboard: project names you can recognise.** The per-project table in the account detail used the last folder
   name only, so subfolders split into separate rows and different repos with the same folder name were merged.
   It now groups by full path: a workspace shows as `repo / workspace` with its task name and the bot that started
@@ -23,7 +40,7 @@
     A cleared alert records the current value, or that the window was reset, and alerts of idle accounts end with
     their window.
   - A rejected token (HTTP 401) is now its own state, `token_invalid`, in `cct usage`, on the card and in alerts.
-    `no_response` now means only that no answer came, and the card no longer suggests replacing the token for it.
+    `no_response` now means only that usage could not be measured, and the card no longer suggests replacing the token for it.
   - The dashboard log leaves out successful reads and closed browser tabs; it adds start (commit) and stop, slow
     reads, scan summaries and skipped broken lines. Repeated usage lookups in the run log fold into one line a day.
   - The proxy's service log no longer prints a traceback when a client hangs up; its lines now have a time, and it

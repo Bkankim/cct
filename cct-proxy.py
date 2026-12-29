@@ -64,11 +64,20 @@ BLOCK_DEFAULT = 1800
 LOG_MAX = 20 * 1024 * 1024               # 바쁜 날 5MB 는 하루를 못 채웠다 - 대시보드가 며칠 꺼져도 빈틈이 없게
 POLL_WAIT = 25
 SEEN_TTL = 86400
+WATCH_SEC = 0.2          # 마스터가 상태 파일 stat 을 보는 간격(바뀌었을 때만 셸을 부른다)
+PEER_LIVE_SEC = 45       # 이 안에 소식이 있던 기기만 "연결됨"으로 본다(롱폴 25초 + 여유)
+# 로컬 클라이언트 소켓의 대기 상한. 다음 요청을 기다리는 쉼(keep-alive)에는 걸지 않는다 - 끊는 순간과 새 요청이
+# 겹치면 클라이언트가 다시 보내게 된다. 쓰기 상한이 긴 것은 멈춰 둔(ctrl-Z) 클라이언트가 이미 값을 치른 응답을
+# 이어 받을 수 있게 하기 위해서다.
+BODY_TIMEOUT = 30        # 본문이 한 조각도 오지 않는 시간
+BODY_DEADLINE = 600      # 본문 전체
+WRITE_TIMEOUT = 3600
+PAID_SCAN_SEC = 30       # 클라이언트가 끊은 뒤 입력 usage 가 실린 첫 이벤트를 기다리는 상한
 PATH_RE = re.compile(r"^/[A-Za-z0-9/_.-]{0,120}$")
 RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FP_RE = re.compile(r"^[0-9a-f]{12}$")
 LOG_KEYS = {"ts": int, "label": str, "fp": str, "device": str, "path": str, "rid": str, "model": str, "status": int,
-            "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "u5h": float, "u7d": float,
+            "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "cw1h": int, "u5h": float, "u7d": float,
             "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str, "sid": str, "parent": str, "err": str}
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # base URL 에 붙는 부모 세션 표시: /_cct/from/<세션ID>/v1/... - 여기서 떼고 upstream 에는 보내지 않는다
@@ -341,23 +350,38 @@ class State:
         lb = self.local_blocked.get(lab)
         return bool(lb and lb[1] > t and self.fps.get(lab) == lb[0])
 
-    def pick_next(self, failed: str, tried: set[str]) -> str | None:
-        """폴백 목록 맨 앞부터: 실패·시도한 계정이 아니고, 막히지 않았고, 토큰이 있고, 실패 계정과 토큰이 다른 첫 계정."""
+    def _usable_locked(self, failed: str, tried: set[str], labels: list[str]) -> str | None:
         t = now()
-        with self.lock:
-            bad_toks = {self.tokens[x] for x in self.tokens if x == failed or x in tried or self._blocked_locked(x, t)}
-            for lab in self.order:
-                if lab == failed or lab in tried or self._blocked_locked(lab, t):
-                    continue
-                tok = self.tokens.get(lab)
-                if not tok or tok in bad_toks:  # 막힌 라벨과 토큰이 같은 별칭도 건너뛴다(_cct_svc_pick_next 규칙)
-                    continue
-                return lab
+        bad_toks = {self.tokens[x] for x in self.tokens if x == failed or x in tried or self._blocked_locked(x, t)}
+        for lab in labels:
+            if lab == failed or lab in tried or self._blocked_locked(lab, t):
+                continue
+            tok = self.tokens.get(lab)
+            if not tok or tok in bad_toks:  # 막힌 라벨과 토큰이 같은 별칭도 건너뛴다(_cct_svc_pick_next 규칙)
+                continue
+            return lab
         return None
 
-    def set_override(self, label: str) -> None:
+    def pick_next(self, failed: str, tried: set[str]) -> str | None:
+        """폴백 목록 맨 앞부터: 실패·시도한 계정이 아니고, 막히지 않았고, 토큰이 있고, 실패 계정과 토큰이 다른 첫 계정."""
         with self.lock:
-            self.override = (label, self.epoch, self.version)
+            return self._usable_locked(failed, tried, self.order)
+
+    def after_429(self, failed: str, tried: set[str]) -> tuple[str, str, int] | None:
+        """429 를 받은 요청을 다시 보낼 (라벨, 토큰, version). 쓸 계정이 없으면 None.
+
+        요청이 떠 있는 동안 지금 계정이 바뀌었으면(사용자가 전환했거나 다른 요청의 429 가 먼저 옮겼으면) 폴백 순서가
+        아니라 그 계정으로 간다 - 늦은 429 가 방금 고른 계정을 밀어내면 다른 대화까지 고르지 않은 계정에 캐시를
+        다시 쓴다. 고르기와 override 기록을 한 잠금 안에서 해 그 사이에 온 전환을 덮지 않는다."""
+        with self.lock:
+            cur = self.current_label_locked()
+            lab = self._usable_locked(failed, tried, [cur])
+            if lab is None:
+                lab = self._usable_locked(failed, tried, self.order)
+                if lab is None:
+                    return None
+                self.override = (lab, self.epoch, self.version)
+            return lab, self.tokens[lab], self.version
 
     def wait_change(self, epoch: str, after: int, timeout: float) -> None:
         end = time.monotonic() + timeout
@@ -442,7 +466,9 @@ class Master:
             except (ValueError, IndexError):
                 eprint("스냅샷 JSON 오류")
                 return False
-            self._sig = self._signature()
+            # 부르기 전의 서명을 남긴다. 부른 뒤에 다시 찍으면 스냅샷을 읽은 뒤에 쓴 전환을 본 것으로 쳐서 다음 변경이
+            # 있을 때까지 놓친다. 스냅샷 자신이 파일을 만들었으면 다음 감시에서 한 번 더 부르고 멎는다.
+            self._sig = sig
             was = self.state.label or "-"
             changed = self.state.apply(snap)
             if not changed and not _retry and self._content_differs(snap):
@@ -467,7 +493,7 @@ class Master:
                 self.refresh()
             except Exception as e:  # 감시 루프는 죽지 않는다
                 eprint("감시 오류:", type(e).__name__)
-            time.sleep(0.5)
+            time.sleep(WATCH_SEC)
 
     def device_ok(self, device: str, key: str) -> bool:
         if not DEVICE_RE.match(device or "") or not key:
@@ -495,6 +521,13 @@ class Master:
     def peers_public(self) -> dict:
         with self.peers_lock:
             return {k: dict(v) for k, v in self.peers.items()}
+
+    def pending(self, epoch: str, version: int) -> int:
+        """지금 연결된 기기 가운데 이 version 을 아직 적용했다고 알리지 않은 수(전환 명령이 기다린다)."""
+        t = now()
+        with self.peers_lock:
+            return sum(1 for p in self.peers.values() if t - p.get("last_seen", 0) <= PEER_LIVE_SEC
+                       and (p.get("acked_epoch") != epoch or p.get("acked", -1) < version))
 
     def report_429(self, label: str, at: int, fp: str, v: int) -> None:
         if not LABEL_RE.match(label) or not FP_RE.match(fp or ""):
@@ -772,6 +805,11 @@ class UsageScanner:
             v = u.get(src)
             if isinstance(v, int) and not isinstance(v, bool):
                 self.usage[dst] = v
+        # 캐시 쓰기는 5분(1.25배)과 1시간(2배)의 단가가 다르다 - 합(cw)만 남기면 금액을 적게 센다.
+        split = u.get("cache_creation")
+        v = split.get("ephemeral_1h_input_tokens") if isinstance(split, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool):
+            self.usage["cw1h"] = v
 
     def _take_error(self, obj: Any) -> None:
         e = obj.get("error") if isinstance(obj, dict) else None
@@ -875,8 +913,9 @@ class Proxy:
 
     def health(self) -> dict:
         pub = self.state.public()
+        pending = self.master.pending(pub["epoch"], pub["version"]) if self.master is not None else 0
         return {"ok": self.state.ok(), "label": pub["label"], "master_label": pub["master_label"],
-                "epoch": pub["epoch"], "version": pub["version"], "device": self.cfg["device"],
+                "epoch": pub["epoch"], "version": pub["version"], "pending": pending, "device": self.cfg["device"],
                 "master": "local" if self.master is not None else self.state.master_status,
                 "since": self.state.since, "reason": pub["reason"], "pid": os.getpid(), "v": VERSION,
                 "caps": CAPS, "build": BUILD, "started": self.started, "inflight": self.inflight}
@@ -911,13 +950,40 @@ def make_handler(px: Proxy):
         def _err(self, code: int, etype: str, msg: str) -> None:
             self._json(code, {"type": "error", "error": {"type": etype, "message": "cct-proxy: " + msg}})
 
+        def _read_exact(self, n: int, end: float) -> bytes | None:
+            """n 바이트. 그 전에 끊기면 None. 조금씩 계속 보내는 클라이언트도 end 에서 끝난다."""
+            parts, left = [], n
+            while left > 0:
+                chunk = self.rfile.read1(min(left, 1 << 20))
+                if not chunk:
+                    return None
+                if time.monotonic() > end:
+                    raise TimeoutError("본문이 너무 오래 걸림")
+                parts.append(chunk)
+                left -= len(chunk)
+            return b"".join(parts)
+
+        def _read_line(self, end: float) -> bytes | None:
+            """chunked 의 짧은 줄 하나. 끝나기 전에 끊기거나 너무 길면 None."""
+            line = b""
+            while not line.endswith(b"\n"):
+                c = self.rfile.read(1)
+                if not c or len(line) >= 8192:
+                    return None
+                if time.monotonic() > end:
+                    raise TimeoutError("본문이 너무 오래 걸림")
+                line += c
+            return line
+
         def _read_body(self) -> bytes | None:
+            """요청 본문. 보내다 끊긴 본문은 None - upstream 에 보내지 않는다."""
+            end = time.monotonic() + BODY_DEADLINE
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 parts = []
                 while True:
-                    line = self.rfile.readline(65537)
-                    if not line:
+                    line = self._read_line(end)
+                    if line is None:
                         return None
                     try:
                         n = int(line.split(b";", 1)[0].strip(), 16)
@@ -925,15 +991,21 @@ def make_handler(px: Proxy):
                         return None
                     if n == 0:
                         while True:
-                            t = self.rfile.readline(65537)
-                            if t in (b"\r\n", b"\n", b""):
+                            t = self._read_line(end)
+                            if t is None:       # 끝맺음 빈 줄 전에 끊겼다
+                                return None
+                            if t in (b"\r\n", b"\n"):
                                 break
                         break
-                    parts.append(self.rfile.read(n))
-                    self.rfile.readline(3)
+                    part = self._read_exact(n, end)
+                    if part is None:
+                        return None
+                    parts.append(part)
+                    if self._read_line(end) not in (b"\r\n", b"\n"):
+                        return None
                 return b"".join(parts)
             n = int(self.headers.get("Content-Length") or 0)
-            return self.rfile.read(n) if n > 0 else b""
+            return self._read_exact(n, end)
 
         def _cred(self) -> str | None:
             """자격 증명 하나. Bearer 와 x-api-key 가 둘 다 있고 값이 다르면 None(모호함)."""
@@ -971,13 +1043,30 @@ def make_handler(px: Proxy):
                 return self._internal(path)
             px.enter()
             try:
-                self._proxy(path)
+                self._receive(path)
             finally:
                 px.leave()
 
-        def _proxy(self, path: str) -> None:
-            body = self._read_body()
+        def _receive(self, path: str) -> None:
+            self.connection.settimeout(BODY_TIMEOUT)
+            try:
+                body = self._read_body()
+            except (OSError, ValueError):   # 시간 초과·끊김·깨진 길이
+                body = None
+            self.connection.settimeout(WRITE_TIMEOUT)
+            try:
+                self._handle(path, body)
+            except OSError:                 # 응답을 받을 클라이언트가 이미 없다
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(None)
+                except OSError:
+                    pass
+
+        def _handle(self, path: str, body: bytes | None) -> None:
             if body is None:
+                self.close_connection = True
                 return self._err(400, "invalid_request_error", "요청 본문을 읽지 못함")
             mode = "swap"
             up_path = path
@@ -1088,16 +1177,11 @@ def make_handler(px: Proxy):
                     px.report_429(label, fp, pick_v)
                     tried.add(label)
                     eprint(f"429 label={label} until={until}")
-                    nxt = px.state.pick_next(label, tried)
+                    nxt = px.state.after_429(label, tried)
                     if nxt:
-                        with px.state.lock:
-                            ntok = px.state.tokens.get(nxt)
-                        if ntok:
-                            px.state.set_override(nxt)
-                            retry_from = retry_from or label
-                            label, tok = nxt, ntok
-                            pick_v = px.state.version
-                            continue
+                        retry_from = retry_from or label
+                        label, tok, pick_v = nxt
+                        continue
                     # 쓸 계정이 없다 - 마지막 429 를 그대로 돌려준다.
                     if cut429:
                         cut = cut429
@@ -1183,8 +1267,30 @@ def make_handler(px: Proxy):
                 self.close_connection = True
                 if err == "upstream_closed":
                     err += ":" + type(e).__name__
+                else:
+                    self._scan_paid_input(resp, scan)
             usage = scan.finish()
             return usage, err or scan.error
+
+        def _scan_paid_input(self, resp: http.client.HTTPResponse, scan: UsageScanner) -> None:
+            """클라이언트가 첫 이벤트 전에 끊었어도 upstream 은 입력(캐시 쓰기 포함)을 이미 처리했다. 그 양이 실린
+            첫 이벤트까지만 읽어 기록에 남긴다. 그 뒤에는 바로 닫아 출력을 더 쓰지 않는다. 비스트림 응답은 헤더가
+            왔을 때 생성이 이미 끝났으므로 남은 본문을 끝까지 읽는다."""
+            if not scan.kind or scan.usage:
+                return
+            end = time.monotonic() + PAID_SCAN_SEC
+            try:
+                sock = getattr(getattr(resp.fp, "raw", None), "_sock", None)
+                if sock is None:
+                    return
+                while not scan.usage and time.monotonic() < end:
+                    sock.settimeout(max(0.05, end - time.monotonic()))
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        return
+                    scan.feed(chunk)
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
 
         def _log(self, label: str, tok: str | None, path: str, model: str, resp: http.client.HTTPResponse | None,
                  t0: float, usage: dict, retry_from: str, mode: str, err: str = "") -> None:
@@ -1225,6 +1331,7 @@ def make_handler(px: Proxy):
 def make_master_handler(master: Master, state: State, log: RequestLog):
     class M(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60                       # 기기 프록시는 요청마다 새로 연결한다 - 멈춘 연결을 붙들지 않는다
         server_version = "cct-proxy-master"
         sys_version = ""
 
