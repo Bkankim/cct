@@ -238,7 +238,7 @@ def test_api_state_schema(client, app):
     assert code == 200
     assert sorted(body) == ["accounts", "alerts", "budget", "degraded", "doctor", "live", "log",
                             "providers", "refresh_failed", "refresh_started_at", "refreshed_at",
-                            "refreshing", "refreshing_labels", "server", "settings", "status"]
+                            "refreshing", "refreshing_labels", "seq", "server", "settings", "status"]
     assert sorted(body["settings"]) == ["alert_crit", "alert_warn", "auto_min", "card_order", "hidden", "notify",
                                        "plan_usd", "show_titles"]
     assert body["settings"]["alert_warn"] == 65
@@ -246,7 +246,7 @@ def test_api_state_schema(client, app):
     assert body["settings"]["notify"] == "crit"
     assert sorted(body["alerts"]) == ["active", "events"]
     assert body["alerts"]["active"] == [] and body["alerts"]["events"] == []
-    assert sorted(body["server"]) == ["bind", "cct_path", "fake", "started_at", "version"]
+    assert sorted(body["server"]) == ["bind", "boot", "cct_path", "fake", "started_at", "version"]
     assert body["server"]["fake"] is True
     assert sorted(body["status"]) == ["accounts", "active", "claude", "claude_version",
                                       "default", "mode", "sticky", "wallet"]
@@ -261,7 +261,7 @@ def test_api_state_schema(client, app):
     assert first["active"] is True and first["default"] is True
     assert body["accounts"][-1]["has_token"] is False
     assert sorted(body["budget"]) == ["auto_min", "check_probes", "day", "est_tokens",
-                                      "floor_min", "next_auto_at", "usage_probes"]
+                                      "floor_min", "next_auto_at", "prefetches", "usage_probes"]
     assert body["budget"]["floor_min"] == 15
     assert sorted(body["live"]) == ["at", "context_pct", "cost_usd", "five_hour",
                                     "label_guess", "model", "seven_day", "stale"]
@@ -1259,8 +1259,7 @@ def test_failed_refresh_does_not_look_fresh(client, app, monkeypatch):
 
 def test_wallet_writes_wait_for_running_probe(client, app):
     # 수집 중에 지우면 늦게 끝난 프로브가 지운 기록을 되살린다
-    app._refresh_lock.acquire()
-    app._mark_refresh(["main"])
+    app._running["main"] = claim = object()
     for path, body in (("/api/rm", {"label": "main"}), ("/api/rename", {"old": "main", "new": "gv2"})):
         code, out = client.post(path, body, WRITE)
         assert code == 409 and out["error"]["code"] == "busy"
@@ -1270,7 +1269,7 @@ def test_wallet_writes_wait_for_running_probe(client, app):
     assert code == 409 and out["error"]["code"] == "busy"
     assert not calls_of(app, "add")
     assert client.post("/api/rm", {"label": "alt5"}, WRITE)[0] == 200    # 수집과 무관한 라벨은 그대로
-    app._unmark_refresh()
+    app._release_refresh("main", claim)
     assert client.post("/api/rm", {"label": "main"}, WRITE)[0] == 200
 
 
@@ -3315,7 +3314,7 @@ def test_proxy_latest_orders_by_header_time_and_settles_parallel_requests():
     add(4, now - 58, 0.89)                               # 동시에 떠 있던 요청의 조금 낮은 값
     assert db.proxy_latest(now - 3600)["alt2"][:2] == (now - 58, 0.91)
     add(5, now - 5, 0.02, reset=R + 18000)               # 새 창은 낮아도 바로 따른다
-    at, u5, u7, r5, r7, s5, _s7 = db.proxy_latest(now - 3600)["alt2"]
+    at, u5, u7, r5, r7, s5, *_ = db.proxy_latest(now - 3600)["alt2"]
     assert (at, u5, u7, r5, r7, s5) == (now - 5, 0.02, None, R + 18000, None, "allowed")
 
 

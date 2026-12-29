@@ -45,6 +45,7 @@ let clock = 1.8e12;
 class FakeDate extends Date { constructor(...a){ super(...(a.length ? a : [clock])); } static now(){ return clock; } }
 
 // 서버: 주소마다 {data, etag, stale, at}. hold 에 있는 주소는 응답을 붙잡는다.
+const waits = [];                                    // 바뀌기를 기다리는 요청(/api/watch)
 const server = {}, reqs = [], held = [], hold = new Set(), dead = new Set();
 const acct = (label, active) => ({label, has_token: true, active, default: false, usage_at: clock/1000 - 60,
   usage: {label, state: 'ok', org: 'f0', now: clock/1000, probe: {denied: null}, windows: {'5h': null, '7d': null}}});
@@ -64,8 +65,14 @@ const ctx = {
   document: doc, location: {search: '', hash: ''}, sessionStorage: stub, localStorage: stub, navigator: {},
   matchMedia: () => ({matches: true, addEventListener(){}}), requestAnimationFrame: () => 0, getComputedStyle: () => stub,
   requestIdleCallback: fn => { idle.push(fn); },
+  AbortController,
   fetch: (path, opt) => {
     path = String(path);
+    if(path.startsWith('/api/watch?')) return new Promise((res, rej) => {
+      const w = {since: +/since=(\d+)/.exec(path)[1], use: /active=1/.test(path), res, rej, cut: false};
+      opt.signal.addEventListener('abort', () => { w.cut = true; rej(new Error('중단')); });
+      waits.push(w);
+    });
     const go = answer(path, opt);
     reqs.push({m: opt.method, path, inm: opt.headers['If-None-Match'] || null, low: opt.priority === 'low'});
     if(!hold.has(path)) return go();
@@ -97,7 +104,56 @@ const detail = (req, more) => Object.assign({ok: true, label: 'b', days: 7, sinc
   plan: {usd: null, month_cost: 0, multiple: null, month_start: clock/1000 - 1e6}, window_kind: '7d', window_sec: 604800, bucket_sec: 900, buckets: [], ext_attr: {}, tracking_since: clock/1000 - 60, limits: [], estimated: {}, show_titles: false,
   windows: [], history: [], models: [], projects: [], origins: [], sessions: [], sessions_total: 0, top_cache: null, insights: {external_share: null, cache_read_share: null, limit_hits: 0}}, more);
 
+// 번호가 붙은 상태. used 는 계정 a 의 5h 사용률이다.
+const at = (seq, active, more, boot) => { const s = Object.assign(stateOf(active), {seq, refreshing: false, refreshing_labels: [], refresh_failed: []}, more);
+  s.server = {boot: boot || 'one'}; if(more && 'used' in more) s.accounts[0].usage = {state: 'ok', source: 'proxy', windows: {'5h': {utilization: more.used, reset: clock/1000 + 900, status: 'allowed', at: clock/1000}}};
+  return s; };
+const tell = async body => { const w = waits[waits.length-1]; w.res({ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(body)))}); await flush(); };
+const lose = async () => { waits[waits.length-1].rej(new Error('끊김')); await flush(); };
+const backoffs = () => later.filter(t => t.ms >= 2e3 && t.ms <= 60e3 && t.ms % 1e3 === 0 && ![3200, 5e3, 40e3].includes(t.ms));
+
 const CASES = {
+  async pushed(){                        // 누른 갱신의 결과는 서버가 밀어 준 답으로 바로 보인다 - 다시 묻지 않는다
+    put(ST, at(1, 'a')); await boot(); const n = count('GET', ST);
+    put('/api/refresh', {ok: true, started: true, targets: ['a'], state: at(2, 'a', {refreshing: true, refreshing_labels: ['a']})}); await press('usage', 'a');
+    const asking = card('a').includes('조회 중');
+    await tell(at(2, 'a', {refreshing: true, refreshing_labels: ['a']})); await tell(at(3, 'a', {used: 0.42}));
+    return {asking, shown: card('a').includes('42%'), done: toasts.slice(-1)[0], reads: count('GET', ST) - n, since: waits.map(w => w.since)};
+  },
+  async pushed_late(){                   // 전환 전에 만든 답이 전환 뒤에 도착한다
+    put(ST, at(1, 'a')); await boot(); put(USE, {ok: true, state: at(2, 'b'), notes: [], message: 'ok'}); put(ST, at(2, 'b'));
+    await switchTo('b'); await tell(at(2, 'a')); const after = look();
+    await tell(at(3, 'c')); return {after, again: waits.length, next: look()};
+  },
+  async poll_behind(){                   // 먼저 떠난 읽기가 밀어 준 답보다 늦게 온다. 서버가 다시 떴으면 번호가 작아도 받는다
+    put(ST, at(4, 'a')); await boot(); hold.add(ST); await poll(); await tell(at(5, 'b')); await free(ST); const after = look();
+    await tell(at(0, 'c', null, 'two')); return {after, restarted: look()};
+  },
+  async push_lost(){                     // 끊기면 갈수록 뜸하게 다시 걸고, 바뀐 것 없이 바로 온 답에도 쉬지 않고 묻지 않는다
+    put(ST, at(1, 'a')); await boot(); await lose(); const one = backoffs(); one[0].fn(); await flush(); await lose(); const two = backoffs();
+    two[1].fn(); await flush(); await tell(at(1, 'a')); const three = backoffs(), n = waits.length;
+    three[2].fn(); await flush(); await tell({same: true, seq: 1});
+    return {gaps: three.map(t => t.ms), before: n, healed: waits.length - n, polls: timers.some(t => t.every === 30e3)};
+  },
+  async push_hidden(){                   // 안 보이는 탭은 기다리지 않는다. 쉬는 화면은 쓰지 않는다고 알리고, 손대면 바로 알린다
+    put(ST, at(1, 'a')); await boot(); const used = waits[0].use; doc.hidden = true; on['doc:visibilitychange']({}); await flush();
+    const cut = waits[0].cut, n = waits.length; doc.hidden = false; on['doc:visibilitychange']({}); await flush(); const back = waits.length - n;
+    clock += 121e3; await tell({same: true, seq: 1}); const idle = waits[waits.length-1]; on['doc:pointerdown']({target: element('x')}); await flush();
+    return {used, cut, back, idle: idle.use, woke: idle.cut && waits[waits.length-1].use};
+  },
+  async known(){                         // 물을 것이 없으면 그 까닭을 말하고 기다리지 않는다
+    put(ST, at(1, 'a')); await boot(); put('/api/refresh', {ok: true, started: false, done: true, targets: [], live: ['a'], skipped: ['b'], held: ['c'], state: at(2, 'a', {used: 0.42})});
+    on['btn-refresh:click'].call(element('btn-refresh'), {}); await flush();
+    return {shown: card('a').includes('42%'), said: toasts.slice(-1)[0], button: element('btn-refresh').disabled};
+  },
+  async age_only(){                      // 잰 시각만 새로우면 카드를 갈아 끼우지 않고 시각만 고친다(누르던 단추가 사라지지 않게)
+    ctx.__cctTest = {}; await boot(); let swaps = 0;
+    const b = {t: clock - 9e3, getAttribute(){ return String(this.t); }, setAttribute(k, v){ this.t = +v; }, textContent: '9초 전'};
+    const child = {querySelectorAll: () => [b], set outerHTML(v){ swaps++; }}, host = {children: [child], set innerHTML(v){}};
+    const html = (t, x) => [['a', '<p>' + x + '<b data-ago="' + t + '">' + t + '</b></p>']], T = ctx.__cctTest;
+    T.patchList(host, html(clock - 9e3, 1)); T.patchList(host, html(clock - 2e3, 1)); const quiet = swaps;
+    T.patchList(host, html(clock - 2e3, 2)); return {quiet, text: b.textContent, moved: b.t === clock - 2e3, swaps};
+  },
   async unchanged(){                     // 그대로면 본문도 다시 안 받고 화면도 다시 안 그린다
     await boot(); const w = writes.cards, first = reqs.find(r => r.path === ST).inm;
     await poll(); await poll();

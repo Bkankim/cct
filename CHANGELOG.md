@@ -2,6 +2,21 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: refresh shows new values sooner, and asks less.** Times are from the press to the new value on screen
+  (median, real browser, upstream replaced by a stand-in with measured response times).
+  - A full refresh of ten accounts: 4,029 ms to 1,448 ms, and each account appears as soon as it answers. One account:
+    2,029 ms to 1,410 ms. GPT 2,014 to 657 ms, Grok 2,016 to 1,405 ms, Antigravity 6,029 to 4,954 ms. What is left is
+    the other side's response time.
+  - 5h and 7d values of requests that went through the local proxy appear without a press, about 0.2 s after the
+    request is logged (about 16 s before). The headers carry no 7f value, so the card keeps the last one and states
+    its age. An account is not asked again when 5h and 7d are under a minute old and 7f is recent enough (15 minutes
+    for a full refresh, 1 minute when you press the card); that press ends in about 12 ms, but it is rare.
+  - An account with a rejected token is skipped by full and automatic refreshes until the wallet file changes, a day
+    passes, or you press that card.
+  - While you use the page, GPT, Grok and Antigravity are read ahead every 2 minutes, at most 80 reads a day and
+    never more than the probes skipped that day, with growing gaps after failures. Probes that use account quota are never read ahead.
+  - Each window keeps the time it was measured, so a late answer no longer replaces a newer value. New endpoint
+    `GET /api/watch`; `POST /api/refresh` also returns `live`, `held` and `done`.
 - **Dashboard: the per-project panel starts with the bars.** The line under its title that added up requests with no
   transcript by evidence grade is gone. The small text under each bar (calling bot, task name, amounts per grade)
   and the server responses are unchanged.

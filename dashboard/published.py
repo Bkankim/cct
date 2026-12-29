@@ -1,6 +1,6 @@
-"""요청을 기다리게 하지 않는 두 도구: 만들어 둔 응답(Published)과 외부 명령으로 읽는 값(Watched).
+"""요청을 기다리게 하지 않는 도구: 만들어 둔 응답(Published), 외부 명령으로 읽는 값(Watched), 바뀜 알림(Pulse).
 
-둘 다 같은 약속을 지킨다. 요청이 온 뒤의 상태보다 앞선 값을 지금 값처럼 내지 않는다.
+앞의 둘은 같은 약속을 지킨다. 요청이 온 뒤의 상태보다 앞선 값을 지금 값처럼 내지 않는다.
 - Published: 판 번호가 지금과 같을 때만 그대로 준다. 다르면 그 요청이 직접 만든다.
 - Watched: 파일 지문과 세대가 지금과 같을 때만 그대로 준다. 오래됐을 뿐이면 옛 값에 읽은 시각과 "다시 읽는 중"을
   붙여 바로 주고 뒤에서 다시 읽는다.
@@ -99,6 +99,45 @@ class Published:
             return [k for k, it in self._items.items() if it["used"] >= floor]
 
 
+class Pulse:
+    """보이는 값이 바뀔 때마다 오르는 번호. 화면은 본 번호를 들고 기다리다가 바뀌는 순간 답을 받는다.
+
+    번호는 값을 다 쓴 뒤에 올리고, 상태를 만드는 쪽은 값보다 번호를 먼저 읽는다. 그래서 어떤 상태에 적힌 번호보다
+    새로운 값이 있으면 번호도 반드시 그보다 크다 - 놓치는 바뀜이 없다.
+    """
+
+    MAX_WAITING = 32       # 기다리는 화면 하나가 스레드 하나다
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.seq = 0
+        self.waiting = 0
+        self._closed = False
+
+    def bump(self) -> None:
+        with self._cond:
+            self.seq += 1
+            self._cond.notify_all()
+
+    def wait(self, since: int, timeout: float) -> bool | None:
+        """번호가 since 가 아니게 되면 True, 시간이 다 되면 False, 자리가 없으면 None."""
+        with self._cond:
+            if self.seq == since and not self._closed:
+                if self.waiting >= self.MAX_WAITING:
+                    return None
+                self.waiting += 1
+                try:
+                    self._cond.wait_for(lambda: self.seq != since or self._closed, timeout)
+                finally:
+                    self.waiting -= 1
+            return self.seq != since
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
 class Watched:
     """느린 읽기(셸 명령) 하나를 지켜본다.
 
@@ -158,8 +197,9 @@ class Watched:
         except Exception:                      # 다음 요청이 다시 시도한다. 옛 값은 읽은 시각과 함께 남는다
             pass
 
-    def get(self, fresh: bool = False) -> tuple[Any, float, bool]:
-        """fresh=True 면 부른 뒤에 시작한 읽기의 값만 받는다."""
+    def get(self, fresh: bool = False, ttl: float | None = None) -> tuple[Any, float, bool]:
+        """fresh=True 면 부른 뒤에 시작한 읽기의 값만 받는다. ttl 은 이번 한 번만 쓰는 수명."""
+        ttl = self.ttl if ttl is None else ttl
         entered, sig, again = time.monotonic(), self._signature(), True
         while True:
             with self._cond:
@@ -168,7 +208,7 @@ class Watched:
                     if made[3] >= entered:
                         return made[0], made[4], not made[5]
                     if made[1] == sig and not fresh:
-                        if made[5] and time.monotonic() - made[3] < self.ttl:
+                        if made[5] and time.monotonic() - made[3] < ttl:
                             return made[0], made[4], False
                         if self._running is None:
                             self._running = gen

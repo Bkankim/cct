@@ -32,6 +32,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -625,10 +626,19 @@ FETCHERS: dict[str, Callable[[dict], dict]] = {
 
 # ---------------------------------------------------------------- 매니저
 
+class _Claim:
+    """조회 중인 칸의 예약 표. quiet 는 화면을 쓰는 동안 미리 하는 조회 - 단추를 막지 않게 화면에 알리지 않는다."""
+    __slots__ = ("quiet",)
+
+    def __init__(self, quiet: bool = False):
+        self.quiet = quiet
+
+
 class ProviderManager:
     """서버(App)가 쓰는 파사드. view() 는 토큰 값을 절대 포함하지 않는다."""
 
     fake = False
+    on_change: Callable[[], None] | None = None      # 칸 하나의 조회가 시작되거나 끝날 때마다
 
     def __init__(self, store: ProviderStore | None = None,
                  specs: dict[str, dict] | None = None,
@@ -644,14 +654,14 @@ class ProviderManager:
         self._sessions: dict[str, LoginSession] = {}
         self._lock = threading.Lock()
         self._last_fetch: dict[str, float] = {}
-        self._refreshing: dict[str, object] = {}   # 조회 중인 칸 -> 예약 표시. 화면이 폴링으로 완료를 본다
+        self._refreshing: dict[str, _Claim] = {}   # 조회 중인 칸 -> 예약 표시. 화면이 폴링으로 완료를 본다
 
     # -- 조회
     def view(self) -> list[dict]:
         out = []
         for pid in self.slots:
             spec = self._spec(pid)
-            running = pid in self._refreshing   # 저장값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가지 않게
+            claim = self._refreshing.get(pid)   # 저장값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가지 않게
             rec = self.store.get(pid)
             session = self._sessions.get(pid)
             connected = bool(rec.get("access"))
@@ -661,7 +671,7 @@ class ProviderManager:
                 "name": self._name(pid),
                 "vendor": spec.get("vendor", ""),
                 "connected": connected,
-                "refreshing": connected and running,
+                "refreshing": connected and claim is not None and not claim.quiet,
                 "login_pending": bool(session and session.alive),
                 "login_error": session.error if session and session.done.is_set() else None,
             }
@@ -755,16 +765,20 @@ class ProviderManager:
             raise first
 
     def start_refresh_usage(self, provider: str | None = None, force: bool = False,
-                            on_done=None) -> bool:
+                            on_done=None, quiet: bool = False) -> bool:
         """사용량 조회를 뒤에서 시작만 하고 바로 돌아온다(agy 와 같은 방식).
 
         칸은 여기서 바로 예약하므로 돌아온 시점에 view() 의 refreshing 이 이미 켜져 있다.
         시작했으면 True, 모두 조회 중이거나 60초 간격 안이거나 연결된 칸이 없으면 False.
         명시한 칸이 미연결이면 동기로 거절한다. 결과와 오류는 칸의 usage·usage_error 로 받는다.
+        미리 하던 조회(quiet)가 도는 칸을 누르면 새로 시작하지 않고 그 결과를 함께 쓴다. 이때도 True 다.
         """
-        claims = self._claim(provider, force)
+        claims = self._claim(provider, force, quiet)
+        joined = force and not quiet and self._join(provider)
         if not claims:
-            return False
+            return joined
+        if not quiet:
+            self._changed()
 
         def run() -> None:
             t0 = time.monotonic()
@@ -783,7 +797,21 @@ class ProviderManager:
             raise ProviderError("busy", "조회를 시작하지 못했습니다 - 잠시 뒤 다시 시도하세요") from None
         return True
 
-    def _claim(self, provider: str | None, force: bool) -> dict[str, object]:
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
+
+    def _join(self, provider: str | None) -> bool:
+        """미리 하던 조회를 누른 조회로 바꾼다. 하나라도 있었으면 True."""
+        with self._lock:
+            hidden = [c for pid, c in self._refreshing.items() if c.quiet and provider in (None, pid)]
+            for claim in hidden:
+                claim.quiet = False
+        if hidden:
+            self._changed()
+        return bool(hidden)
+
+    def _claim(self, provider: str | None, force: bool, quiet: bool = False) -> dict[str, _Claim]:
         """조회할 칸을 한 번에 예약한다. 이미 조회 중이거나 60초 간격 안인 칸은 빠진다."""
         if provider is not None:
             spec = self._spec(provider)
@@ -793,7 +821,7 @@ class ProviderManager:
             targets = [provider]
         else:
             targets = [p for p in self.slots if self.store.get(p).get("access")]
-        claims: dict[str, object] = {}
+        claims: dict[str, _Claim] = {}
         with self._lock:
             now = time.monotonic()
             for pid in targets:
@@ -802,28 +830,35 @@ class ProviderManager:
                         (not force and last is not None and now - last < USAGE_COOLDOWN_SEC):
                     continue
                 self._last_fetch[pid] = now
-                claims[pid] = self._refreshing[pid] = object()
+                claims[pid] = self._refreshing[pid] = _Claim(quiet)
         return claims
 
-    def _release(self, provider: str, claim: object) -> None:
+    def _release(self, provider: str, claim: _Claim) -> None:
         with self._lock:
             if self._refreshing.get(provider) is claim:      # 재연결 뒤의 새 예약은 건드리지 않는다
                 del self._refreshing[provider]
+        self._changed()
 
-    def _run_claims(self, claims: dict[str, object]) -> ProviderError | None:
-        """예약한 칸을 차례로 조회하고 첫 오류를 돌려준다. 한 칸이 실패해도 나머지는 계속한다."""
-        first: ProviderError | None = None
-        for pid, claim in claims.items():
+    def _run_claims(self, claims: dict[str, _Claim]) -> ProviderError | None:
+        """예약한 칸을 함께 조회하고 첫 오류를 돌려준다. 칸마다 다른 서버라 서로 기다릴 까닭이 없고, 끝난 칸부터 보인다."""
+        def one(pid: str, claim: _Claim) -> ProviderError | None:
             try:
                 self._fetch_one(pid)
             except ProviderError as exc:
-                first = first or exc
+                return exc
             except Exception as exc:                         # 저장 실패 등 - 표시는 반드시 풀린다
                 log.warning("프로바이더 조회 기록 실패: %s", type(exc).__name__)
-                first = first or ProviderError("usage_failed", "사용량 조회 실패: %s" % type(exc).__name__)
+                return ProviderError("usage_failed", "사용량 조회 실패: %s" % type(exc).__name__)
             finally:
                 self._release(pid, claim)
-        return first
+            return None
+
+        if len(claims) < 2:
+            errors = [one(pid, claim) for pid, claim in claims.items()]
+        else:
+            with ThreadPoolExecutor(max_workers=len(claims), thread_name_prefix="provider") as pool:
+                errors = list(pool.map(one, claims.keys(), claims.values()))
+        return next((e for e in errors if e is not None), None)
 
     def _fetch_one(self, provider: str) -> None:
         spec = self._spec(provider)
@@ -942,7 +977,7 @@ class FakeProviderManager(ProviderManager):
         return None
 
     def start_refresh_usage(self, provider: str | None = None, force: bool = False,
-                            on_done=None) -> bool:
+                            on_done=None, quiet: bool = False) -> bool:
         if provider is not None:
             self._kind(provider)
         return True                       # 픽스처는 이미 최신 값이다
@@ -1029,9 +1064,10 @@ def parse_agy_usage(text: str) -> dict:
 class _AgyRun:
     """진행 중인 조회 하나. 뒤에 온 요청은 새로 실행하지 않고 이 결과를 함께 쓴다."""
 
-    def __init__(self) -> None:
+    def __init__(self, quiet: bool = False) -> None:
         self.done = threading.Event()
         self.error: ProviderError | None = None
+        self.quiet = quiet                  # 미리 하는 조회 - 누가 누르기 전에는 화면에 알리지 않는다
 
 
 class AgyUsage:
@@ -1041,6 +1077,8 @@ class AgyUsage:
     저장소에는 비율·초기화 시각·오류만 남기고, agy 의 출력 원문(이메일이 섞일 수 있다)은
     저장하지도 로그에 적지도 않는다.
     """
+
+    on_change: Callable[[], None] | None = None
 
     def __init__(self, store: ProviderStore, exe: str | None = None,
                  usage_timeout: float = AGY_USAGE_TIMEOUT_SEC,
@@ -1057,7 +1095,7 @@ class AgyUsage:
         self._closed = False
 
     def view(self) -> dict:
-        running = self._run is not None     # 저장값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가지 않게
+        run = self._run                     # 저장값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가지 않게
         rec = self.store.get(AGY_ID)
         err = rec.get("usage_error")
         blocked = isinstance(err, dict) and err.get("code") in ("agy_missing", "agy_login")
@@ -1066,22 +1104,26 @@ class AgyUsage:
             "connected": bool(rec.get("usage")) and not blocked,
             "login_pending": False, "login_error": None,
             "usage": rec.get("usage"), "usage_at": rec.get("usage_at"), "usage_error": err,
-            "refreshing": running,
+            "refreshing": run is not None and not run.quiet,
         }
 
-    def refresh(self, force: bool = False, wait: bool = False) -> None:
+    def refresh(self, force: bool = False, wait: bool = False, quiet: bool = False) -> None:
         with self._lock:
             if self._closed:
                 return
             run = self._run
+            if run is not None and not quiet:
+                run.quiet = False           # 미리 하던 조회를 누른 조회로 바꾸고 그 결과를 함께 쓴다
             if run is None:
                 if not force and self._last is not None \
                         and time.monotonic() - self._last < USAGE_COOLDOWN_SEC:
                     return
                 self._last = time.monotonic()
-                run = self._run = _AgyRun()
+                run = self._run = _AgyRun(quiet)
                 threading.Thread(target=self._work, args=(run,), daemon=True,
                                  name="agy-usage").start()
+        if self.on_change is not None and not quiet:
+            self.on_change()
         if wait:
             run.done.wait()                 # 실행마다 시간 제한이 있어 반드시 끝난다
             if run.error is not None:
@@ -1119,6 +1161,8 @@ class AgyUsage:
             with self._lock:
                 self._run = None
             run.done.set()
+            if self.on_change is not None:
+                self.on_change()
 
     def _fetch(self) -> dict:
         exe = self.exe or find_agy()
@@ -1200,7 +1244,7 @@ class FakeAgyUsage(AgyUsage):
             "usage_error": self._fixture.get("usage_error"), "refreshing": False,
         }
 
-    def refresh(self, force: bool = False, wait: bool = False) -> None:
+    def refresh(self, force: bool = False, wait: bool = False, quiet: bool = False) -> None:
         return None
 
     def close(self) -> None:

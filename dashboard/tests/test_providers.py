@@ -788,11 +788,56 @@ def test_refresh_all_continues_after_one_slot_fails(tmp_path, token_server):
         mgr.store.update("k-2", access="good", refresh="r", expires=pv.now_i() + 3600)
         with pytest.raises(pv.ProviderError):
             mgr.refresh_usage(force=True)               # 첫 칸 실패는 알리되
-        assert seen == ["bad", "good"]                  # 둘째 칸도 조회했다
+        assert sorted(seen) == ["bad", "good"]          # 둘째 칸도 조회했다(함께 묻는다)
         assert mgr.store.get("k")["usage_error"]["code"] == "http_401"
         assert mgr.store.get("k-2")["usage_at"] is not None
     finally:
         mgr.close()
+
+
+def two_gated(tmp_path, token_server):
+    """두 칸이 저마다 자기 문이 열릴 때까지 기다리는 매니저."""
+    mgr, _ = manager_two_slots(tmp_path, token_server)
+    gates = {"k": threading.Event(), "k-2": threading.Event()}
+    for pid in gates:
+        mgr.store.update(pid, access="tok-" + pid, refresh="r", expires=pv.now_i() + 3600)
+    real = mgr._fetch_one
+
+    def fetch_one(pid):
+        assert gates[pid].wait(5)
+        return real(pid)
+    mgr._fetch_one = fetch_one
+    return mgr, gates
+
+
+def test_slots_are_asked_together_and_finish_separately(tmp_path, token_server):
+    mgr, gates = two_gated(tmp_path, token_server)
+    seen, done = [], threading.Event()
+    mgr.on_change = lambda: seen.append([p["id"] for p in mgr.view() if p["refreshing"]])
+    assert mgr.start_refresh_usage(force=True, on_done=lambda e, ms: done.set())
+    gates["k-2"].set()                       # 뒤 칸이 먼저 끝난다 - 앞 칸을 기다리지 않고 풀린다
+    for _ in range(250):
+        if ["k"] in seen:
+            break
+        time.sleep(0.01)
+    assert seen[0] == ["k", "k-2"] and ["k"] in seen and not done.is_set()
+    gates["k"].set()
+    assert done.wait(5) and seen[-1] == []
+
+
+def test_press_joins_quiet_fetch_and_shows_it(tmp_path, token_server):
+    mgr, gates = two_gated(tmp_path, token_server)
+    changes = []
+    mgr.on_change = lambda: changes.append(1)
+    assert mgr.start_refresh_usage("k", quiet=True, force=True)
+    assert changes == [] and not mgr.view()[0]["refreshing"]          # 단추를 막지 않는다
+    assert mgr.start_refresh_usage("k", force=False) is False         # 자동 조회는 겹쳐 묻지도, 드러내지도 않는다
+    assert not mgr.view()[0]["refreshing"]
+    assert mgr.start_refresh_usage("k", force=True) is True
+    assert mgr.view()[0]["refreshing"] and changes == [1]
+    gates["k"].set()
+    wait_idle(mgr)
+    assert mgr.view()[0]["usage_at"] and len(changes) == 2
 
 
 def test_logout_cancels_pending_login_and_frees_other_slot(tmp_path, token_server):
@@ -977,6 +1022,22 @@ def test_agy_single_flight_background_and_cooldown(tmp_path):
     assert n <= 2                                                # 늦게 뜬 스레드가 한 번 더 돌 수는 있어도 3번은 아니다
     agy.refresh(force=False, wait=True)                          # 60초 안의 자동 갱신은 건너뛴다
     assert len(agy_calls(tmp_path)) == n
+
+
+def test_agy_press_joins_quiet_run(tmp_path):
+    exe = make_agy(tmp_path, 'while [ ! -e "$D/go" ]; do sleep 0.02; done; cat "$D/out.json"')
+    agy = make_usage(tmp_path, exe)
+    changes = []
+    agy.on_change = lambda: changes.append(agy.view()["refreshing"])
+    agy.refresh(quiet=True)
+    assert agy.view()["refreshing"] is False and changes == []
+    run = agy._run
+    agy.refresh(force=True)
+    assert agy._run is run and changes == [True]
+    (tmp_path / "go").touch()
+    assert run.done.wait(5)
+    agy.refresh(wait=True)
+    assert agy.view()["usage"] and changes[1] is False and len(agy_calls(tmp_path)) == 1
 
 
 def test_agy_close_stops_running_process(tmp_path):
