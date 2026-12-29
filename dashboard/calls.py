@@ -272,21 +272,25 @@ class AgyLog:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
                 # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽 하나만 읽는다
-                f, st = next((f, os.lstat(f)) for f in (folder / "transcript_full.jsonl", folder / "transcript.jsonl") if os.path.lexists(f))
+                f = folder / "transcript_full.jsonl"
+                try:
+                    st = f.lstat()
+                except FileNotFoundError:
+                    f = folder / "transcript.jsonl"
+                    st = f.lstat()
                 sig = (st.st_ino, st.st_size, st.st_mtime_ns)
                 if not stat.S_ISREG(st.st_mode) or self._seen.get(name) == sig:
                     continue
                 if left <= 0:
-                    self.state = "reading"
-                    return count
+                    break
                 with open(f, "rb") as fh:
-                    lines, size, start = self._read(f, fh, conv)
+                    lines, size, start, whole = self._read(f, fh, conv)
                 count, left = count + lines, left - size
-                if left > 0:                       # 다 못 읽었으면 다음 번에 이어 읽는다
+                if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
                     self._seen[name] = sig
                 if conv not in self._homes:
                     born[name] = start
-            except (StopIteration, FileNotFoundError):
+            except FileNotFoundError:
                 continue                           # 기록을 아직 남기지 않은 대화
             except OSError:
                 lost += 1
@@ -294,8 +298,8 @@ class AgyLog:
         self.state, self.read_at = "unreadable" if lost else "ok" if left > 0 else "reading", int(time.time())
         return count
 
-    def _read(self, path: Path, fh: Any, conv: str) -> tuple[int, int, int | None]:
-        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각)"""
+    def _read(self, path: Path, fh: Any, conv: str) -> tuple[int, int, int | None, bool]:
+        """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 쓰다 만 줄 없이 다 읽었나)"""
         key, st = _key(path), os.fstat(fh.fileno())
         ino, pos, tail = (self.db.read("SELECT ino, pos, tail FROM call_files WHERE path = ?", (key,)) or [(0, 0, "")])[0]
         if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
@@ -306,9 +310,12 @@ class AgyLog:
         except (ValueError, KeyError, TypeError, RecursionError):
             first = None
         fh.seek(pos)
-        begin, count, rows, last = pos, 0, [], int(first or st.st_mtime)
+        begin, count, rows, last, whole = pos, 0, [], int(first or st.st_mtime), True
         for raw in fh:
-            if not raw.endswith(b"\n") or pos - begin > CHUNK:
+            # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다
+            half = not raw.endswith(b"\n") and time.time() - st.st_mtime < LATE
+            if half or pos - begin > CHUNK:
+                whole = False
                 break
             count += 1
             try:
@@ -325,7 +332,7 @@ class AgyLog:
             conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv, mtime, tail) VALUES (?, ?, ?, ?, ?, ?)",
                          (key, st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))
         self.cells.note(ats)
-        return count, pos - begin, int(first) if first else None
+        return count, pos - begin, int(first) if first else None, whole
 
     def _folders(self, born: dict[str, int | None], names: list[str]) -> None:
         """대화 -> 작업 폴더. 목록 DB 에서 폴더 칸만 읽는다(제목과 첫머리는 묻지 않는다)."""
@@ -820,7 +827,7 @@ class CallLog:
             linked = sorted({*self._links.values(), *([AGY] if sources.get(AGY, {}).get("since") else [])})
         out = {"ok": True, "days": days, "linked": linked}
         if pid is None:
-            return dict(out, sources=sources, totals=sums)
+            return dict(out, sources=sources, source=sources[GPT], totals=sums)      # source 는 열려 있던 옛 화면이 읽는다
         for row in places.values():
             row["callers"] = [{"bot": b, "grade": g} for b, g in sorted(row["callers"], key=lambda x: -row["callers"][x])]
         rows = sorted(places.values(), key=lambda r: (-r["cost"], -_all(r), -r["requests"]))

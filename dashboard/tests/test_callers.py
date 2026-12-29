@@ -183,8 +183,40 @@ def test_what_cannot_be_read_is_not_zero(w):
     assert w.view(ca.UNKNOWN)["source"]["bad_lines"] == 0      # 다른 프로바이더의 못 읽은 줄과 섞지 않는다
 
 
+def test_line_cut_forever_is_told(w):
+    """쓰다 죽은 마지막 줄은 조용히 빠지지 않는다. 온전하면 세고, 아니면 못 읽은 줄이다."""
+    for n in (1, 2):
+        f = w.talk(n, {}, {}) / "transcript_full.jsonl"
+        f.write_text(f.read_text()[:-1 if n == 1 else -30])
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
+    for n in (1, 2):
+        os.utime(w.root / "brain" / (CID % n) / ".system_generated" / "logs" / "transcript_full.jsonl", (NOW - DAY, NOW - DAY))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 1)
+
+
+def test_long_first_reading_keeps_every_folder(w, monkeypatch):
+    """한 번에 다 못 읽어 나눠 읽어도 앞서 읽은 대화의 폴더를 잃지 않는다."""
+    monkeypatch.setattr(ca, "CHUNK", 900)
+    for n in range(4):
+        w.talk(n, *[{}] * (n + 1), cwd="/work/p%d" % n)
+    w.calls.tick()
+    assert w.agy()["source"]["state"] == "reading"
+    for _ in range(20):
+        w.calls.tick()
+    v = w.agy()
+    assert v["source"]["state"] == "ok" and v["summary"]["requests"] == 10
+    assert sorted(p["project"] for p in v["projects"]) == ["~/p%d" % n for n in range(4)]
+
+
 @pytest.mark.skipif(os.name != "posix" or not os.geteuid(), reason="권한을 막을 수 없음")
 def test_locked_and_missing_folders(w):
+    logs = w.talk(1, {}).parent
+    logs.chmod(0)
+    w.calls.tick()
+    assert w.agy()["source"]["state"] == "unreadable"
+    logs.chmod(0o700)
     folder = w.talk(1, {})
     f = folder / "transcript_full.jsonl"
     f.chmod(0)
@@ -314,6 +346,33 @@ def test_agy_shim_needs_the_same_process(w):
     log.write_text(log.read_text().replace("pid 102", "pid 1021"))
     w.read()
     assert w.who.of(digest(CID % 1)[:32]) != (BOT_SID, "실측")
+
+
+def test_agy_talk_with_two_callers_is_unknown(w):
+    """다른 세션이 이어 부른 대화는 누구의 것인지 정하지 않는다."""
+    w.talk(1, {}, at=T)
+    w.shim(T - 5, BOT_SID, 102, "agy", conv=1)
+    w.shim(T + 120, HOME_SID, 103, "agy", conv=1)
+    w.read()
+    assert w.who.of(digest(CID % 1)[:32]) is None
+
+
+def test_terminal_call_is_a_candidate_too(w):
+    """터미널에서 부른 대화를 곁의 세션 것으로 적지 않는다."""
+    gpt(w, "a", T + 1)
+    gpt(w, "b", T + 6)
+    w.shim(T, BOT_SID, 101)
+    w.shim(T + 5, "", 102)
+    w.read()
+    assert w.who.of(digest("b")[:32]) is None and w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
+
+
+def test_command_of_another_session_lowers_the_grade(w):
+    gpt(w, "a", T)
+    w.shim(T - 2, BOT_SID, 101)
+    w.bash(T + 10, HOME_SID, "codex exec x")
+    w.read()
+    assert w.who.of(digest("a")[:32]) == (BOT_SID, "추정")
 
 
 def test_agy_log_written_late(w):
@@ -520,6 +579,9 @@ def test_agy_page(w, tmp_path):
     assert "Fix login · 띄운 봇 helper bot(추정)" in page and "단가 없음" in page and "Google 공개 단가 (2026-12-29 확인)" in page
     assert "agy 대화 기록에 있는 것만" in page and "opencodex" not in page and "계정 모름" not in page and "토큰이 이어진 곳" not in page
     assert "부른 곳: 실측 0건, 추정 3건, 모름 0건" in page
+    mixed = json.loads(json.dumps(w.agy()))
+    mixed["projects"] = [dict(mixed["projects"][0], callers=[{"bot": "A", "grade": "실측"}], requests=11, guessed=10)]
+    assert "띄운 봇 A · 부른 곳 일부 추정" in text(html(tmp_path, pages=[{"id": "agy", "data": mixed}])["pages"][0])
     assert "7일 API 환산 $0.01 + 단가 없음" in text(out["cards"][0]) and 'href="#/provider/agy"' in out["cards"][0]
 
 

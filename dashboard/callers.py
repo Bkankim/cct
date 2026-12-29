@@ -1,7 +1,7 @@
 """codex 와 agy 를 부른 세션 찾기: 대화 -> (부른 세션, 등급).
 
-- 실측: 껍데기(cct-call.sh)가 남긴 기록으로 이은 것. agy 는 프로세스 번호가 그 실행의 로그에 있고, codex 는 기록과 대화가
-  같은 자리에 하나씩 맞을 때만이다.
+- 실측: 껍데기(cct-call.sh)가 남긴 기록으로 이은 것. agy 는 프로세스 번호가 그 실행의 로그에 있어 정확하다. codex 는
+  번호를 남기지 않아, 기록과 대화가 20초 안에서 하나씩 맞고 그 사이에 다른 세션이 부른 일이 없을 때만이다.
 - 추정: 대화가 시작되기 전 1분 안에 그 도구를 부른 세션이 하나뿐인 것.
 - 그 밖(후보가 없거나 여럿)은 모름이라 답하지 않는다.
 
@@ -290,7 +290,7 @@ class Callers:
                 exact.setdefault(conv, set()).add(sid)
         for tool in (CODEX, AGY):
             shim = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is not None]
-            every = [(at, sid) for at, sid, t, _pid, _c in runs if t == tool and sid]
+            every = [(at, sid) for at, sid, t, _pid, _c in runs if t == tool]
             begun = sorted(at for _c, t, at in convs if t == tool)
 
             def between(rows: list, a: float, b: float) -> list:
@@ -299,20 +299,21 @@ class Callers:
             for conv, t, at in convs:
                 if t != tool:
                     continue
-                sids = exact.get(conv)
-                if sids is None and tool == CODEX and (near := between(shim, at - RUN_NEAR, at + 1)):
-                    a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
-                    group = between(shim, a, b)
-                    # 껍데기를 거치지 않은 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
-                    if bisect_right(begun, b) - bisect_left(begun, a) <= len(group):
-                        sids = {sid for _at, sid in group}
-                if sids is not None and len(sids) == 1:
-                    if "" not in sids:             # 빈 세션은 Claude 밖(터미널 등)에서 부른 것이다
-                        who[conv] = (next(iter(sids)), "실측")
-                    continue
-                sids = {sid for _at, sid in between(every, at - CMD_NEAR, at + 1)}
-                if len(sids) == 1:
-                    who[conv] = (sids.pop(), "추정")
+                # 빈 세션은 Claude 밖(터미널 등)에서 부른 것이다. 누구인지는 몰라도 후보 하나로 친다
+                sids, grade = exact.get(conv), "실측"
+                if sids is None:
+                    sids, grade = {sid for _at, sid in between(every, at - CMD_NEAR, at + 1)}, "추정"
+                    near = between(shim, at - RUN_NEAR, at + 1) if tool == CODEX else []
+                    if near and len(sids) == 1:
+                        a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
+                        group = between(shim, a, b)
+                        # 껍데기 기록과 대화가 하나씩 맞고 그 사이에 다른 세션이 없을 때만 실측이다. 껍데기를 거치지 않은
+                        # 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
+                        if {sid for _at, sid in between(every, a, b)} == sids \
+                                and bisect_right(begun, b) - bisect_left(begun, a) <= len(group):
+                            grade = "실측"
+                if len(sids) == 1 and "" not in sids:
+                    who[conv] = (next(iter(sids)), grade)
         if who != self._who:
             self._who = who
             self.rev += 1

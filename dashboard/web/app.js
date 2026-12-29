@@ -1580,7 +1580,8 @@ function pcTable(rows, key, title, name, sub){
 // 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇. 부른 곳을 시각으로만 이었으면 추정이라 적고, 모르면 봇 자리를 비운다
 function pcSub(r){
   var guess = !r.guessed ? '' : r.guessed < r.requests ? '부른 곳 일부 추정' : '부른 곳 추정';
-  return [r.task, callerTxt(r.callers, '띄운 봇 ') || guess].filter(Boolean).join(' · ');
+  var told = r.callers.some(function(c){ return c.grade === '추정'; });          // 봇 이름에 이미 추정이라 적었다
+  return [r.task, callerTxt(r.callers, '띄운 봇 '), told ? '' : guess].filter(Boolean).join(' · ');
 }
 function pcCallers(){
   var g = PC.grades, all = GRADES.reduce(function(t, k){ return t+g[k]; }, 0);
