@@ -1595,7 +1595,7 @@ el('sel-notify').addEventListener('change', function(){
 // 서버가 읽은 요청 기록(/api/calls)을 프로젝트별, 모델별로 보인다. 응답 모양은 같고 기록의 이름과 설명만 다르다.
 var PC_UNKNOWN = 'openai-unknown', PC_DAYS = 7, PC_SHOW = 10, PC_CARD_DAYS = 7;
 var PC_ID = null, PC = null, PC_ERR = '', PC_ALL = {}, PC_SUMS = null, PC_STALE = false;   // 연 카드, 그 응답, 오류, 펼친 표, 카드마다의 합계, 합계를 새로 받지 못함
-function detOpen(){ return !!(DET_LABEL || PC_ID); }
+function detOpen(){ return !!(DET_LABEL || PC_ID || WK_OPEN); }
 function pcPath(){ return '/api/calls?provider='+encodeURIComponent(PC_ID)+'&days='+PC_DAYS; }
 function pcAgy(id){ return id === 'agy'; }
 function pcLog(id){ return pcAgy(id) ? 'agy 대화 기록' : 'opencodex 요청 기록'; }
@@ -1641,7 +1641,7 @@ function pcCost(r){
 }
 function pcNotes(r){
   return [r.unread ? '<span class="bad">토큰 못 읽음 '+r.unread+'건</span>' : '', r.silent ? '토큰 기록 없음 '+r.silent+'건' : '',
-          r.rough ? '추정 '+r.rough+'건' : ''].filter(Boolean).join(' · ');
+          r.rough ? '토큰 수 어림 '+r.rough+'건' : ''].filter(Boolean).join(' · ');
 }
 function pcTable(rows, key, title, name, sub){
   if(!rows.length) return '<p class="hint">이 기간에 이어진 요청이 없습니다.</p>';
@@ -1661,25 +1661,30 @@ function pcTable(rows, key, title, name, sub){
 }
 // 프로젝트 이름 아래 보조 글: 작업 이름과 띄운 봇. 부른 곳을 시각으로만 이었으면 추정이라 적고, 모르면 봇 자리를 비운다
 function pcSub(r){
-  var guess = !r.guessed ? '' : r.guessed < r.requests ? '부른 곳 일부 추정' : '부른 곳 추정';
+  var guess = !r.guessed ? '' : r.guessed < r.requests ? '누가 불렀는지 일부 추정' : '누가 불렀는지 추정';
   var who = callerTxt(r.callers, '띄운 봇 ');
   return [r.task, who, who.indexOf('추정)') < 0 ? guess : ''].filter(Boolean).join(' · ');
 }
 function pcCallers(){
   var g = PC.grades, all = GRADES.reduce(function(t, k){ return t+g[k]; }, 0);
-  return (all ? '<p>부른 곳: '+GRADES.map(function(k){ return k+' '+g[k].toLocaleString('en-US')+'건'; }).join(', ')+'. ' : '<p>')
+  return (all ? '<p>누가 불렀나: '+GRADES.map(function(k){ return k+' '+g[k].toLocaleString('en-US')+'건'; }).join(', ')+'. ' : '<p>')
     + '실측은 폴더나 Orca 의 파견 기록, '+(pcAgy(PC_ID) ? '호출 기록(cct-call)의 프로세스 번호로 이은 것이고'
         : '호출 기록(cct-call)으로 이은 것입니다. 호출 기록은 그 뒤 20초 안에 열린 대화이고 그 사이에 다른 세션의 호출이 없을 때만 씁니다')+(pcAgy(PC_ID) ? ', ' : '. ')+'추정은 대화가 열리기 전 1분 안에 이 도구를 부른 세션이 하나뿐인 것입니다. 후보가 없거나 여럿이면 모름으로 두고 봇을 적지 않습니다.'
     + (PC.callers_ok ? '' : ' <span class="bad">부른 세션의 기록 일부를 읽지 못했습니다.</span>')+'</p>';
 }
+// 상세의 기간 단추
+function daysSeg(who, now){
+  return '<div class="dt-seg" role="group" aria-label="기간">'+[1, 7, 30].map(function(d){
+    return '<button class="btn sm'+(now===d ? ' on' : '')+'" type="button" data-'+who+'-days="'+d+'" aria-pressed="'+(now===d)+'">'+daysTxt(d)+'</button>'; }).join('')+'</div>';
+}
+function daysTxt(d){ return d===1 ? '24시간' : d+'일'; }
 function pcHtml(card){
   var agy = pcAgy(PC_ID), name = PC_ID === PC_UNKNOWN ? 'GPT · 계정 모름' : card ? card.name : PC_ID, usage = card && card.usage, w = usage && usage.windows || {};
-  var seg = '<div class="dt-seg" role="group" aria-label="기간">'+[1, 7, 30].map(function(d){
-    return '<button class="btn sm'+(PC_DAYS===d ? ' on' : '')+'" type="button" data-pc-days="'+d+'" aria-pressed="'+(PC_DAYS===d)+'">'+(d===1 ? '24시간' : d+'일')+'</button>'; }).join('')+'</div>';
+  var seg = daysSeg('pc', PC_DAYS);
   var head = '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a><div class="dt-acct">'+provLogo(agy ? 'agy' : 'openai')+'<h1>'+esc(name)+'</h1>'
     + (usage && usage.plan ? '<span class="badge acc">'+esc(usage.plan)+'</span>' : '')+'</div><div class="tctl">'+seg+'</div></header>';
   if(!PC) return head+'<p class="hint dt-loading">'+(PC_ERR ? '받지 못했습니다: '+esc(PC_ERR) : '불러오는 중…')+'</p>';
-  var t = PC.summary, src = PC.source, days = PC.days === 1 ? '최근 24시간' : '최근 '+PC.days+'일', span = days+' · API 환산';
+  var t = PC.summary, src = PC.source, days = '최근 '+daysTxt(PC.days), span = days+' · API 환산';
   var trouble = [PC_ERR ? '새 값을 받지 못했습니다: '+esc(PC_ERR) : '', esc(pcTrouble(src, PC_ID)),
                  src.bad_lines ? '형식이 달라 못 읽은 줄이 '+src.bad_lines+'개 있습니다. '+(agy ? '' : '어느 계정의 것인지 몰라 ')+'아래 숫자에 없습니다.' : '',
                  PC_ID !== PC_UNKNOWN && !agy && src.since && PC.linked.indexOf(PC_ID) < 0 ? '이 카드의 계정으로 이을 근거를 아직 찾지 못했습니다. 0 이 아니라 모르는 것이고, 요청은 <a href="#/provider/'+PC_UNKNOWN+'">계정 모름</a>에 있습니다.' : ''].filter(Boolean);
@@ -1699,12 +1704,67 @@ function pcHtml(card){
            : '<p>계정은 응답이 알려 준 주간 한도의 초기화 시각이 카드가 조회한 것과 같은지로 가립니다. 인증 파일은 열지 않습니다.</p>')
     + pcCallers()
     + '<p>API 환산은 <a href="'+esc(PC.prices.url)+'" target="_blank" rel="noopener">'+esc(PC.prices.name)+' 공개 단가</a>('+esc(PC.prices.date)+' 확인)로 계산합니다. 입력에는 캐시 읽기가, 출력에는 추론 토큰이 겹치지 않게 한 번만 들어갑니다. '+(agy ? '캐시를 보관하는 요금은 기록에 없어 빠져 있습니다.' : '캐시 쓰기는 기록에 수가 있을 때만 더합니다.')+'</p>'
-    + (t.rough ? '<p>추정: 기록이 캐시 읽기 수를 재지 못했거나 토큰 수를 어림한 요청입니다. 캐시 할인 없이 계산하므로 실제는 이보다 작을 수 있습니다.</p>' : '')+'</div>';
+    + (t.rough ? '<p>토큰 수 어림: 기록이 캐시 읽기 수를 재지 못했거나 토큰 수를 어림한 요청입니다. 캐시 할인 없이 계산하므로 실제는 이보다 작을 수 있습니다.</p>' : '')+'</div>';
 }
 function renderPc(){
   setHtml(el('detail'), pcHtml(S && S.providers.filter(function(p){ return p.id === PC_ID; })[0]));
   tickAgo();
 }
+// ── 작업별 비용 (#/work) ─────────────────────────────────────
+// 서버가 세 기록을 작업공간마다 모은 /api/work 를 그린다. 카드 상세와 같은 칸을 다르게 묶은 것이라 어디에도 더하지 않는다.
+var WK_OPEN = false, WK = null, WK_ERR = '', WK_DAYS = 7, WK_ALL = false, WK_SHOW = 15;
+var WK_COLS = [['claude', '클로드'], ['openai', 'GPT'], ['agy', 'Antigravity']];
+function wkPath(){ return '/api/work?days='+WK_DAYS+(WK_ALL ? '' : '&top='+WK_SHOW); }
+function loadWk(){
+  var path = wkPath();
+  function mine(){ return WK_OPEN && path === wkPath(); }
+  return api(path).then(function(r){ if(mine()){ WK = r; WK_ERR = ''; renderWk(); } })
+    .catch(function(e){ if(mine()){ WK_ERR = e.message; renderWk(); } });
+}
+// 금액. 단가 없는 모델만 썼으면 0원 대신 그렇다고 적고, 그 토큰 수는 wkNotes 가 아래에 적는다
+function wkCost(c){ return !c.tokens ? '-' : c.cost || !c.unpriced ? usd(c.cost) : '단가 없음'; }
+function wkNotes(c){ return [c.guessed ? '그중 추정 '+usd(c.guessed) : '', c.unpriced ? '단가 없는 토큰 '+fmtTok(c.unpriced) : ''].filter(Boolean); }
+function wkRow(r){
+  var name = r.kind === 'work' ? r.task || r.place : r.kind === 'bot' ? '작업 없음' : r.kind === 'out' ? '작업공간과 봇 밖' : '모름';
+  var note = r.kind === 'work' ? (r.task ? r.place : '') : r.kind === 'out' ? '다른 폴더나 서비스에서 쓴 것' : r.kind === 'unknown' ? '폴더도 부른 이도 기록에 없는 것' : '';
+  function td(c, label, notes, cls){ return '<td role="cell"'+(cls || '')+' data-k="'+label+'">'+wkCost(c)+(notes.length ? '<small class="dim">'+notes.join('<br>')+'</small>' : '')+'</td>'; }
+  return '<tr role="row"><td role="rowheader" class="tm">'+esc(name)+(note ? '<small class="dim">'+esc(note)+'</small>' : '')+'</td>'
+    + '<td role="cell" class="wk-bot" data-k="띄운 봇">'+(esc(callerTxt(r.bots, ' ').trim()) || '<span class="dim">'+(r.kind === 'unknown' ? '모름' : '기록 없음')+'</span>')+'</td>'
+    + WK_COLS.map(function(c){ var v = r[c[0]]; return td(v, c[1], wkNotes({unpriced: v.unpriced})); }).join('')
+    + td(r, '합계', wkNotes({guessed: r.guessed}), ' class="tc wk-sum"')+'</tr>';
+}
+function wkHtml(){
+  var head = '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a><div class="dt-acct"><h1>작업별 비용</h1></div><div class="tctl">'+daysSeg('wk', WK_DAYS)+'</div></header>';
+  if(!WK) return head+'<p class="hint dt-loading">'+(WK_ERR ? '받지 못했습니다: '+esc(WK_ERR) : '불러오는 중…')+'</p>';
+  var t = WK.total, rest = WK.rows_total - WK_SHOW, lost = WK.unknown, days = '최근 '+daysTxt(WK.days), from = Date.now()/1000 - WK.days*86400;
+  function src(c){ return WK.sources[c[0]]; }
+  var trouble = [WK_ERR ? '새 값을 받지 못했습니다: '+esc(WK_ERR) : '',
+    WK.claude_ready ? '' : '클로드 대화 기록을 아직 다 읽지 않았거나 읽기가 꺼져 있습니다(--no-tokens). 클로드 금액이 실제보다 작을 수 있습니다.']
+    .concat(WK_COLS.slice(1).map(function(c){
+      var why = pcTrouble(src(c), c[0]), bad = src(c).bad_lines;
+      return why || bad ? c[1]+': '+esc(why)+(bad ? ' 형식이 달라 못 읽은 줄 '+bad+'개는 빠져 있습니다.' : '') : '';
+    })).filter(Boolean);
+  function sum(name, c, note){
+    return tile(name, wkCost(c), '', wkNotes(c).concat(c.unread ? '<span class="bad">토큰 못 읽음 '+c.unread+'건</span>' : '', note).filter(Boolean).join(' · ') || days);
+  }
+  return head + (trouble.length ? '<p class="pc-warn" role="status">'+trouble.join('<br>')+'</p>' : '')
+    + '<div class="dt-tiles">'+sum('합계', Object.assign({}, t, {unread: 0}), lost ? '모름 '+wkCost(lost) : '')
+    + WK_COLS.map(function(c){
+        var s = src(c);
+        return sum(c[1], t[c[0]], s && s.since > from ? mdhm(s.since*1000)+'부터의 기록' : '');
+      }).join('')+'</div>'
+    + '<section class="panel"><div class="p-head"><h3>작업</h3><span class="hint">'+days+' · API 환산</span></div><div class="p-body">'
+    + (WK.rows.length || lost ? '<div class="dt-scroll" tabindex="0" role="region" aria-label="작업별 비용 표"><table class="tok-table dt-table pc-table wk-table" role="table"><thead><tr role="row">'
+        + ['작업', '띄운 봇'].concat(WK_COLS.map(function(c){ return c[1]; }), '합계').map(function(h){ return '<th role="columnheader">'+h+'</th>'; }).join('')
+        + '</tr></thead><tbody role="rowgroup">'+(WK_ALL ? WK.rows : WK.rows.slice(0, WK_SHOW)).concat(lost || []).map(wkRow).join('')+'</tbody></table></div>'
+        : '<p class="hint">이 기간에 쓴 기록이 없습니다.</p>')
+    + (rest > 0 ? '<button class="btn sm ghost" type="button" data-wk-more aria-expanded="'+WK_ALL+'">'+(WK_ALL ? '접기' : '나머지 '+rest+'개 펼치기')+'</button>' : '')
+    + '</div></section><div class="hint dt-foot">'
+    + '<p>작업은 Orca 작업공간 하나입니다. 작업공간에서 일하던 세션이 부른 것은 그 작업에 넣고, 봇이 작업공간 밖에서 쓴 것은 봇마다 "작업 없음"으로 모읍니다.</p>'
+    + '<p>추정은 누가 불렀는지를 시각이나 출처표로 미루어 이은 금액이고 합계에 들어 있습니다. 모름은 나눠 넣지 않습니다.</p>'
+    + '<p>각 상세의 금액을 작업으로 다시 묶은 것이라 다른 총액에 더하지 않습니다. 클로드는 모든 계정 상세의 합이어서, 이 맥의 대화 기록만 세는 첫 화면의 비용과 다릅니다. 실제 청구액이 아닙니다.</p></div>';
+}
+function renderWk(){ setHtml(el('detail'), wkHtml()); tickAgo(); }
 // ── 계정 상세 (#/account/<라벨>) ─────────────────────────────────────
 // 세션 훅(cct-session-hook.sh) 기록으로 이 맥의 메시지를 계정에 귀속한 /api/account 를 그린다.
 var DET = null, DET_LABEL = null, DET_RANGE = 24, DET_REQ = {};
@@ -1970,11 +2030,12 @@ function hm(ts){ return clock(ts, false); }
 function mdhm(ts){ var d=new Date(ts); return (d.getMonth()+1)+'/'+d.getDate()+' '+hm(ts); }
 function durTxt(sec){ var h=Math.floor(sec/3600), m=Math.round(sec%3600/60); return h ? h+'시간 '+m+'분' : m+'분'; }
 function detRoute(){
-  var m = /^#\/account\/([a-z0-9_]+)$/.exec(location.hash), p = /^#\/provider\/([a-z0-9-]+)$/.exec(location.hash);
-  el('main').hidden = !!(m || p); el('detail').hidden = !(m || p);
+  var m = /^#\/account\/([a-z0-9_]+)$/.exec(location.hash), p = /^#\/provider\/([a-z0-9-]+)$/.exec(location.hash), w = location.hash === '#/work';
+  el('main').hidden = !!(m || p || w); el('detail').hidden = !(m || p || w);
+  if(w !== WK_OPEN){ WK_OPEN = w; WK_ALL = false; WK_ERR = ''; WK = w && (NET[wkPath()] || {}).data || null; if(w) window.scrollTo(0, 0); }
   if((p && p[1]) !== PC_ID){ PC_ID = p && p[1]; PC = PC_ID && (NET[pcPath()] || {}).data || null; PC_ERR = ''; PC_ALL = {}; if(p) window.scrollTo(0, 0); }
   if(!m) DET_LABEL = null;
-  if(p){ loadDetail(); renderDetail(); return; }
+  if(p || w){ loadDetail(); renderDetail(); return; }
   if(!m){ if(MAIN_OLD) render(); return; }
   if(DET_LABEL !== m[1]){
     DET_LABEL = m[1]; DET_REQ = {}; DET_MORE = {}; DET_ALL = false; DET_ERR = '';
@@ -1984,6 +2045,7 @@ function detRoute(){
   loadDetail(); renderDetail();            // 묻기 시작한 뒤에 그려야 "확인 중"이 보인다
 }
 function loadDetail(){
+  if(WK_OPEN) return loadWk();
   if(PC_ID) return loadPc();
   var l = DET_LABEL, all = DET_ALL; if(!l) return Promise.resolve();
   var late = setTimeout(function(){ if(l === DET_LABEL) renderDetail(); }, 1500);   // 답이 늦으면 지금 값의 시각을 보인다
@@ -2326,6 +2388,7 @@ function detInsights(){
     + card('한도 도달', ins.limit_hits+'회', hits.length ? hits.slice(0,3).join(' · ') : '최근 '+DET_DAYS+'일 없음');
 }
 function renderDetail(){
+  if(WK_OPEN) return renderWk();
   if(PC_ID) return renderPc();
   var host = el('detail'); if(!DET_LABEL) return;
   if(host.contains(document.activeElement) && document.activeElement.tagName==='INPUT' && document.activeElement.type!=='checkbox') return;   // 입력 중엔 다시 그리지 않는다
@@ -2357,6 +2420,11 @@ el('detail').addEventListener('click', function(e){
   var pm = e.target.closest('[data-pc-more]'), pd = e.target.closest('[data-pc-days]');
   if(pm){ var pk = pm.getAttribute('data-pc-more'); PC_ALL[pk] = !PC_ALL[pk]; renderPc(); return; }
   if(pd){ PC_DAYS = +pd.getAttribute('data-pc-days'); PC = (NET[pcPath()] || {}).data || null; PC_ERR = ''; loadPc(); renderPc(); return; }
+  var wd = e.target.closest('[data-wk-days]');
+  if(wd || e.target.closest('[data-wk-more]')){
+    if(wd) WK_DAYS = +wd.getAttribute('data-wk-days'); else WK_ALL = !WK_ALL;
+    WK = (NET[wkPath()] || {}).data || (wd ? null : WK); WK_ERR = ''; loadWk(); renderWk(); return;
+  }
   var mb = e.target.closest('[data-more]');
   if(mb){ var mk = mb.getAttribute('data-more'); DET_MORE[mk] = !DET_MORE[mk]; renderDetail();
     if(mk === 'ses' && DET_MORE.ses && DET && DET.sessions.length < DET.sessions_total){ DET_ALL = true; loadDetail(); }   // 나머지 줄은 펼칠 때 받는다
@@ -2500,6 +2568,7 @@ if(window.__cctTest){
   window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.provCard = provCard;
   window.__cctTest.callsHtml = function(c){ PC = c.data; PC_ID = c.id; PC_ERR = c.err || ''; PC_DAYS = c.data ? c.data.days : 7; PC_ALL = c.all || {}; return pcHtml(c.card); };
+  window.__cctTest.workHtml = function(c){ WK = c.data; WK_ERR = c.err || ''; WK_ALL = !!c.all; WK_DAYS = c.data ? c.data.days : 7; return wkHtml(); };
   window.__cctTest.callsCard = function(sums, card, stale){ PC_SUMS = sums; PC_STALE = !!stale; return provCard(card); };
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst;
   window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu;

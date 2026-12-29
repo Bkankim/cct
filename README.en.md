@@ -179,7 +179,7 @@ Known limits:
 
 ## Dashboard (optional)
 
-`dashboard/` holds a local web dashboard that shows wallet state on one screen: per-account 5h/7d/7f utilization and reset times, GPT/Grok/Antigravity subscription usage, API-equivalent cost of GPT and Antigravity requests by project and model with the bot that started them, and local token and cost totals, with `cct doctor` diagnostics shown only when something is wrong. It is vanilla HTML/CSS/JS plus a standard-library Python server, with no build step and no external resources.
+`dashboard/` holds a local web dashboard that shows wallet state on one screen: per-account 5h/7d/7f utilization and reset times, GPT/Grok/Antigravity subscription usage, API-equivalent cost of GPT and Antigravity requests by project and model with the bot that started them, cost per workspace across all three services, and local token and cost totals, with `cct doctor` diagnostics shown only when something is wrong. It is vanilla HTML/CSS/JS plus a standard-library Python server, with no build step and no external resources.
 
 ```sh
 uv run --script dashboard/server.py --port 8790          # real wallet

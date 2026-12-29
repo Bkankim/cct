@@ -147,7 +147,7 @@ log = logging.getLogger("cct-dash")
 
 
 def _load_sibling(name: str, filename: str):
-    """옆 파일(providers.py, projects.py, cells.py, published.py, calls.py, callers.py)을 파일 경로로 로드한다.
+    """옆 파일(providers.py, projects.py, cells.py, published.py, calls.py, callers.py, work.py)을 파일 경로로 로드한다.
 
     server.py 자체가 importlib 로 로드되는 테스트 환경에서도 sys.path 에
     의존하지 않도록 같은 방식으로 옆 파일을 읽는다. 이미 로드돼 있으면 재사용.
@@ -170,6 +170,7 @@ cl = _load_sibling("cct_dash_cells", "cells.py")
 pb = _load_sibling("cct_dash_published", "published.py")
 ca = _load_sibling("cct_dash_calls", "calls.py")
 wh = _load_sibling("cct_dash_callers", "callers.py")
+wk = _load_sibling("cct_dash_work", "work.py")
 
 
 def mask(text: str) -> str:
@@ -3373,6 +3374,7 @@ class App:
         self.calls = ca.CallLog(codex_db or self.db, cl, pj, codex_log, codex_dir,
                                 cards=providers.gpt_accounts if providers is not None else list,
                                 agy_dir=agy_dir, callers=callers)
+        self.works = wk.Works(self.projects, self.cells, self.calls, pj, lambda model: price_match(model)[0] is not None)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
         self.web_dir = Path(web_dir).expanduser()
@@ -4436,10 +4438,18 @@ class App:
         if self.scanner is not None:
             self.scanner.kick()
         # top: 세션 표의 앞줄 수. 화면은 접힌 표의 앞줄만 받고, 펼칠 때 전체를 다시 받는다
-        raw = (query.get("top") or [""])[0]
-        if raw and not (raw.isdigit() and 1 <= int(raw) <= 1000):
+        top = self._top(query)
+        if top is None:
             return self._err(400, "bad_request", "top 은 1~1000 정수여야 합니다")
-        return self._publish(("account", label, days, int(raw) if raw else 0))
+        return self._publish(("account", label, days, top))
+
+    @staticmethod
+    def _top(query: dict) -> int | None:
+        """받을 앞줄 수. 0 = 전부, None = 잘못된 값."""
+        raw = (query.get("top") or [""])[0]
+        if not raw:
+            return 0
+        return int(raw) if raw.isdigit() and 1 <= int(raw) <= 1000 else None
 
     def api_calls(self, query: dict) -> tuple[int, dict]:
         """구독 프로바이더 호출 기록. provider 가 없으면 카드마다의 합계, 있으면 그 카드의 프로젝트별, 모델별 표."""
@@ -4452,11 +4462,26 @@ class App:
             return self._err(400, "bad_request", "days 는 정수여야 합니다")
         return self._publish(("calls", pid, max(1, min(days, TOKENS_DAYS_MAX))))
 
+    def api_work(self, query: dict) -> tuple[int, dict]:
+        """작업(작업공간)마다의 클로드, GPT, Antigravity 금액."""
+        try:
+            days = int((query.get("days") or ["7"])[0])
+        except (TypeError, ValueError):
+            return self._err(400, "bad_request", "days 는 정수여야 합니다")
+        if self.scanner is not None:
+            self.scanner.kick()
+        top = self._top(query)
+        if top is None:
+            return self._err(400, "bad_request", "top 은 1~1000 정수여야 합니다")
+        return self._publish(("work", max(1, min(days, TOKENS_DAYS_MAX)), top))
+
     # -- 만들어 둔 응답(published.py)
     def _version(self, name: tuple) -> tuple:
         """이 응답이 기대는 것 전부의 지금 판 번호. 하나라도 다르면 다시 만든다."""
         if name[0] == "calls":
             return self.calls.version(), today_str(), self.projects.rev
+        if name[0] == "work":
+            return self.cells.sync(), self.cells.names_rev, self.calls.version(), today_str(), self.projects.rev, self._local_known()
         rev, kind, today = self.cells.sync(), name[0], today_str()
         if kind == "history":
             return rev, today
@@ -4476,6 +4501,8 @@ class App:
         until: float = now + VIEW_TTL
         if kind == "calls":
             return self.calls.view(self.projects, name[1], name[2], lambda c: client_name(c) or "도구 모름", now), until
+        if kind == "work":
+            return dict(self.works.view(name[1], now, name[2]), claude_ready=self._local_known()), until
         if kind == "history":
             return {"ok": True, "hours": name[1], "series": self.db.history_series(name[1])}, until
         if kind == "tokens":
@@ -4715,7 +4742,7 @@ class App:
         windows = account_windows(history, usage, limits, now, wkind, tracking_since, attr, name_of,
                                   split)
         ledger = self.ledger_for(label)        # 15분 칸 -> 출처들
-        local_known = self.tokens_enabled and (self.scanner is None or self.scanner.scanned_at is not None)
+        local_known = self._local_known()
         # 1%당 토큰 보정은 기간 밖 창까지 써서 잡고, 화면·한도 집계에는 기간과 겹치는 창만 낸다
         insights = account_insights(windows, summary, history, now, tracking_since, ledger, local_known)
         windows = [w for w in windows if w["reset"] > since]
@@ -4723,6 +4750,10 @@ class App:
         return {"since": since, "until": until, "month0": month0, "usage": usage, "total": total, "summary": summary,
                 "limits": [ev for ev in limits if ev["at"] >= since], "windows": windows, "insights": insights,
                 "ledger": ledger, "kind": wkind, "dur": dur, "name_of": name_of, "split": split}
+
+    def _local_known(self) -> bool:
+        """이 맥의 대화 기록을 한 번이라도 다 읽었는가."""
+        return self.tokens_enabled and (self.scanner is None or self.scanner.scanned_at is not None)
 
     def _account_payload(self, label: str, days: int, top: int = 0) -> dict:
         with self.cells.lock:
@@ -5327,7 +5358,8 @@ class Handler(BaseHTTPRequestHandler):
         reads = {"/api/state": app.api_state, "/api/watch": lambda: app.api_watch(query), "/api/live": app.api_live, "/api/split": app.api_split,
                  "/api/fallback": app.api_fallback, "/api/proxy": app.api_proxy, "/api/services": app.api_services,
                  "/api/history": lambda: app.api_history(query), "/api/account": lambda: app.api_account(query),
-                 "/api/tokens": lambda: app.api_tokens(query), "/api/calls": lambda: app.api_calls(query)}
+                 "/api/tokens": lambda: app.api_tokens(query), "/api/calls": lambda: app.api_calls(query),
+                 "/api/work": lambda: app.api_work(query)}
         if path in reads:
             try:
                 result = reads[path]()
@@ -5642,6 +5674,8 @@ def seed_fake_calls(root: Path, bot_sid: str = "", work_sid: str = "") -> tuple[
             req = {"requestId": "fake-%d-%d" % (n, q), "timestamp": at * 1000, "provider": "openai" + (mark and "-" + mark),
                    "model": model, "servedModel": model, "clientName": client, "responseServiceTier": "default",
                    "conversationId": hashlib.sha256(sid.encode()).hexdigest()[:32], "status": 200}
+            if q % 9 == 4:
+                req["cacheProvenance"] = "unknown"     # 캐시 읽기 수를 재지 못한 요청
             if q % 11 == 10:
                 req["status"] = 429                # 거절된 요청에는 토큰 기록이 없다
             else:

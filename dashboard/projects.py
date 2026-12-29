@@ -105,7 +105,7 @@ class Projects:
             self._bots = bots
             self._places = {path: (repo, name) for path, repo, name in self.db.project_places()}
             self._links = self.db.session_parents()
-            self._cache: dict[tuple, Place] = {}
+            self._cache: dict[tuple, Any] = {}
             # 봇 폴더의 주인이 바뀐 시각들. 두 시각 사이에 바뀐 적이 없으면 어느 폴더든 뜻이 같다(era)
             self._turns = sorted({r[2] for rows in bots.values() for r in rows[:-1]})
             self.rev += 1
@@ -384,8 +384,8 @@ class Projects:
             self._cache[key] = out
             return out
 
-    def _resolve(self, session: str | None, cwd: str | None, at: int | None, folder: str | None,
-                 start: str | None, parent: str | None) -> Place:
+    def _own(self, cwd: str | None, at: int | None, folder: str | None, start: str | None) -> Place:
+        """부른 세션을 따지기 전의 자기 자리."""
         own = self.place(start, at)
         if own["kind"] not in ("bot", "workspace"):
             own = self.place(cwd or start, at)
@@ -393,6 +393,42 @@ class Projects:
         if folder and not cwd and own["kind"] not in ("bot", "workspace") \
                 and (start == self.home or os.path.basename(start or "") != folder):
             own = Place(kind="dir", key="name:" + folder, label=folder)
+        return own
+
+    def work(self, session: str | None, cwd: str | None = None, at: int | None = None, folder: str | None = None,
+             start: str | None = None, parent: str | None = None) -> tuple[Place | None, Place | None, Place]:
+        """메시지 1건을 맡은 작업: (작업공간이나 봇, 띄운 봇, 자기 자리).
+
+        자기 자리가 작업공간도 봇도 아니면 부른 세션을 거슬러 처음 만난 작업공간이나 봇이다. 끝까지 없으면 None.
+        """
+        start = self.starts().get(session or "") or start or cwd
+        key = ("work", session, cwd, folder, start, parent, self.era(at))
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is None:
+                own = self._own(cwd, at, folder, start)
+                line = own if own["kind"] in ("bot", "workspace") else None
+                bot = own if own["kind"] == "bot" else None
+                for sid in () if bot else self._ancestors(parent or self.parent_of(session, start)):
+                    up = self.place(self.start_of(sid), at)
+                    if up["kind"] in ("bot", "workspace"):
+                        line = line or up
+                        if up["kind"] == "bot":
+                            bot = up
+                            break
+                hit = self._cache[key] = (line, bot, own)
+            return hit
+
+    def bot_named(self, name: str) -> Place:
+        """출처표에는 봇의 이름만 있다. 그 이름의 봇(여럿이면 마지막에 본 봇), 없으면 이름만으로 만든 자리."""
+        with self._lock:
+            got = max(((seen, bid, folder) for folder, rows in self._bots.items() for bid, label, seen in rows if label == name),
+                      default=None)
+            return self._bot(got[2], got[0]) if got else Place(kind="bot", key="named:" + name, label=name)
+
+    def _resolve(self, session: str | None, cwd: str | None, at: int | None, folder: str | None,
+                 start: str | None, parent: str | None) -> Place:
+        own = self._own(cwd, at, folder, start)
         out = Place(own, via=None)
         if own["kind"] == "bot":
             return out
