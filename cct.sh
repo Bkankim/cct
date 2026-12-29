@@ -334,7 +334,7 @@ _cct_check() {
   if [ -n "${1-}" ]; then _cct_check_one "$1"; return; fi
   local labels lc rc=0
   labels="$(_cct_labels)"
-  [ -n "$labels" ] || { echo "  (등록된 계정 없음)"; return 0; }
+  [ -n "$labels" ] || { echo "  (등록된 계정 없음)"; return 2; }   # 점검한 계정이 0개면 통과가 아니다
   echo "전체 계정 토큰 점검 (실제 호출, 계정당 ~수초)…"
   # here-string 으로 루프를 현재 셸에서 실행(파이프 서브셸 금지) → rc 보존
   while IFS= read -r lc; do
@@ -1444,6 +1444,9 @@ _cct_usage_json_probe() {  # $1=프리미엄 모델 $2=프리미엄 응답코드
   if [ "${2-}" = "200" ]; then
     denied='null'
     fallback='false'
+  elif [ "${2-}" = "401" ]; then
+    denied='"401"'
+    fallback='false'
   else
     fallback='true'
     case "${2-}" in
@@ -1482,7 +1485,8 @@ _cct_usage_one() (
   fi
   # 1차: 프리미엄 모델 프로브 (Claude Code 에뮬레이션 — 시스템 프롬프트+beta+UA 필수).
   # 성공 응답에만 프리미엄 7d_oi(=7f) 창 헤더가 실려 오고, 에뮬레이션 없이는
-  # 프리미엄 모델이 헤더 없는 429 로 게이트된다. 프로브 비용: 프리미엄 ≤32토큰.
+  # 프리미엄 모델이 헤더 없는 429 로 게이트된다. 프로브 비용: 입력 수십 토큰 + 출력 1토큰
+  # (max_tokens 1 이어도 5h/7d/7d_oi 헤더가 같다. 2026-12-29 실호출 1회).
   # fp 와 동일: Authorization 은 argv 노출 없이 curl stdin(@-)으로만 전달
   pm="${CCT_USAGE_PROBE_MODEL:-claude-fable-5}"
   H="$(
@@ -1492,13 +1496,17 @@ _cct_usage_one() (
         -H "anthropic-beta: claude-code-20250219,oauth-2025-04-20" \
         -H "user-agent: claude-cli/2.1.75 (external, cli)" -H "x-app: cli" \
         -H "content-type: application/json" \
-        -d "{\"model\":\"$pm\",\"max_tokens\":32,\"system\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
+        -d "{\"model\":\"$pm\",\"max_tokens\":1,\"system\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
         2>/dev/null || true
   )"
   denied=""
   phttp="$(printf '%s\n' "$H" | _cct_system awk 'NR==1{print $2}')"
   case "$phttp" in
     200) ;;
+    401)
+      # 토큰이 거부됐다 - 같은 토큰으로 다른 모델을 불러도 결과가 같다(403 은 모델별 권한일 수 있어 폴백한다).
+      denied=401
+      ;;
     *)
       denied="$phttp"
       [ -n "$denied" ] || denied="무응답"
@@ -1523,7 +1531,7 @@ _cct_usage_one() (
         "$1" "$(_cct_usage_json_int "$(_cct_usage_now)")" "$jprobe"
       return 0
     fi
-    printf '  %s 응답실패\n' "$lbl"
+    if [ "$phttp" = 401 ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답실패\n' "$lbl"; fi
     return 0
   fi
   u5="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-utilization"{print $2}' | _cct_system tr -d '\r' || true)"
@@ -1537,6 +1545,17 @@ _cct_usage_one() (
   so="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-7d_oi-status"{print $2}' | _cct_system tr -d '\r' || true)"
   # CCT_USAGE_NOW: 결정적 테스트용 now 고정 (숫자가 아니면 무시)
   now="$(_cct_usage_now)"
+  # 사용률 창을 하나도 못 받았으면(과부하·서버 오류 응답에도 org 헤더는 온다) 잰 것이 없다. ok 로 내면 부르는 쪽이
+  # "거부된 창이 없다"로 읽어 막힘과 알림을 지운다.
+  if [ -z "$u5$r5$s5$u7$r7$s7$uo$ro$so" ]; then
+    if [ "$mode" = json ]; then
+      builtin printf '{"label":"%s","state":"no_response","org":%s,"now":%s,"probe":%s,"windows":null}\n' \
+        "$1" "$(_cct_usage_json_id "$(builtin printf '%.8s' "$org")")" "$(_cct_usage_json_int "$now")" "$jprobe"
+      return 0
+    fi
+    if [ "$phttp" = 401 ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답실패 (사용률 헤더 없음)\n' "$lbl"; fi
+    return 0
+  fi
   # JSON 모드는 여기서 라벨당 한 줄을 조립하고 끝낸다(게이지·ANSI 렌더 생략).
   if [ "$mode" = json ]; then
     builtin printf '{"label":"%s","state":"ok","org":%s,"now":%s,"probe":%s,"windows":{"5h":%s,"7d":%s,"7d_oi":%s}}\n' \
@@ -2858,11 +2877,13 @@ _cct_fb_json_str() {  # $1 JSON 텍스트 $2 키 → 평탄한 "키":"값" 의 �
 # 프로브 결과(cct usage --json 한 줄)로 막힘 만료를 고친다.
 # 거부: 5h·7d·7d_oi 중 status rejected 인 창, 또는 probe.denied 가 "429"(프리미엄 모델만 막힘).
 # 만료: 거부 창 reset 중 가장 늦은 값, 프리미엄만이면 7d reset, 지금보다 과거·없음이면 기본(지금+30분).
-# 거부가 전혀 없을 때만 막힘을 지운다. 프로브가 응답을 못 받았으면 손대지 않는다.
+# 거부가 없다고 실제로 잰 때만 막힘을 지운다: 프리미엄 프로브가 200 이고 7d 창 상태가 보일 때다(5h 는 없는 요금제가
+# 있어 요구하지 않는다). 응답을 못 받았거나 창 일부만 왔으면 손대지 않는다 - 못 잰 것은 거부가 없다는 뜻이 아니다.
+# 그때도 막힘은 기본 만료(30분)로 풀린다.
 # 같은 지문이고 막힘 줄의 기록 ID 가 이 프로브를 띄운 기록과 같을 때만 반영한다. 같은 초에 다른 429 가
 # 막힘을 다시 적었으면(기록 ID 가 다름) 그 429 의 프로브가 반영하고, 이 프로브의 결과는 버린다.
 _cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록 ID $4 JSON
-  local label="$1" fp="$2" rec="$3" json="$4" now w r s until="" rejected=0 premium=0 line lfp lrec lid r7=""
+  local label="$1" fp="$2" rec="$3" json="$4" now w r s until="" rejected=0 premium=0 seen=0 denied line lfp lrec lid r7=""
   [ "$(_cct_fb_json_str "$json" state)" = "ok" ] || return 0
   now="$(_cct_fb_now)"
   for w in 5h 7d 7d_oi; do
@@ -2870,13 +2891,21 @@ _cct_fb_probe_apply() {  # $1 라벨 $2 지문 $3 기록 ID $4 JSON
     s="${r#* }"
     r="${r%% *}"
     case "$r" in ''|*[!0-9]*) r="" ;; esac
-    [ "$w" != 7d ] || r7="$r"
+    if [ "$w" = 7d ]; then
+      r7="$r"
+      case "$s" in ''|null) ;; *) seen=1 ;; esac
+    fi
     if [ "$s" = rejected ]; then
       rejected=1
       if [ -n "$r" ] && { [ -z "$until" ] || [ "$r" -gt "$until" ]; }; then until="$r"; fi
     fi
   done
-  [ "$(_cct_fb_json_str "$json" denied)" != "429" ] || premium=1
+  denied="$(_cct_fb_json_str "$json" denied)"
+  [ "$denied" != "429" ] || premium=1
+  if [ "$rejected" -eq 0 ] && [ "$premium" -eq 0 ] && { [ -n "$denied" ] || [ "$seen" -eq 0 ]; }; then
+    _cct_fb_debug "probe $label unknown denied=${denied:-no} keep"
+    return 0
+  fi
   _cct_fb_lock || return 0
   line="$(_cct_fb_blocked_line "$label")"
   lrec="$(builtin printf '%s\n' "$line" | _cct_system awk -F '\t' '{ print $4 }')"
@@ -3403,11 +3432,12 @@ _cct_px_port() {  # 설정의 "port": <숫자> (없거나 이상하면 8781)
 
 _cct_px_url() { builtin printf 'http://127.0.0.1:%s' "$(_cct_px_port)"; }
 
-# healthz: HTTP 200 이고 본문에 "ok": true 가 있을 때만 0. 전역 라벨을 _cct_px_hlabel 에 남긴다.
+# healthz: HTTP 200 이고 본문에 "ok": true 가 있을 때만 0. 전역 라벨을 _cct_px_hlabel 에, 상태 epoch·version·
+# 아직 적용하지 않은 연결된 기기 수를 _cct_px_hepoch·_cct_px_hver·_cct_px_hpend 에 남긴다.
 # 시험은 cct.sh 를 source 한 뒤 이 함수를 다시 정의해 바꾼다.
 _cct_px_healthz() {
   local tmp code body
-  _cct_px_hlabel=""
+  _cct_px_hlabel="" _cct_px_hepoch="" _cct_px_hver="" _cct_px_hpend=""
   tmp="$(_cct_system mktemp "${TMPDIR:-/tmp}/cct-px.XXXXXX" 2>/dev/null)" || return 1
   code="$(_cct_system curl -s -m 1 -o "$tmp" -w '%{http_code}' "$(_cct_px_url)/_cct/healthz" 2>/dev/null)"
   body="$(_cct_system head -c 4096 "$tmp" 2>/dev/null)"
@@ -3415,7 +3445,29 @@ _cct_px_healthz() {
   [ "$code" = "200" ] || return 1
   case "$body" in '{"ok": true'*|'{"ok":true'*) ;; *) return 1 ;; esac
   _cct_px_hlabel="$(builtin printf '%s' "$body" | _cct_system sed -n 's/.*"label"[[:space:]]*:[[:space:]]*"\([a-z0-9_]*\)".*/\1/p')"
+  _cct_px_hepoch="$(builtin printf '%s' "$body" | _cct_system sed -n 's/.*"epoch"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p')"
+  _cct_px_hver="$(builtin printf '%s' "$body" | _cct_system sed -n 's/.*"version"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')"
+  _cct_px_hpend="$(builtin printf '%s' "$body" | _cct_system sed -n 's/.*"pending"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')"
   return 0
+}
+
+# 전환을 상태 파일에 쓴 뒤 프록시가 그 version 을 적용할 때까지 기다린다. "전환했다"고 답한 뒤 시작한 요청이
+# 옛 계정으로 가지 않게 하는 것이다(프록시는 상태 파일을 뒤늦게 읽는다). 잠금 밖에서 부르고, 기다림에는 끝이 있다.
+# rc 0 이 기기와 연결된 기기 모두 적용 / 1 프록시 응답 없음 / 2 이 기기가 시간 안에 적용 못 함 / 3 다른 기기가 남음
+_cct_px_wait_applied() {  # $1 epoch $2 version
+  local end tries=0
+  end=$(( $(_cct_system date +%s) + 5 ))
+  while :; do
+    _cct_px_healthz || return 1
+    if [ "$_cct_px_hepoch" = "$1" ] && [ "${_cct_px_hver:-0}" -ge "$2" ]; then
+      [ "${_cct_px_hpend:-0}" != 0 ] || return 0
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -ge 60 ] || [ "$(_cct_system date +%s)" -ge "$end" ]; then break; fi
+    _cct_system sleep 0.05 2>/dev/null || _cct_system sleep 1
+  done
+  if [ "$_cct_px_hepoch" = "$1" ] && [ "${_cct_px_hver:-0}" -ge "$2" ]; then return 3; fi
+  return 2
 }
 
 _cct_px_ready() {
@@ -3670,14 +3722,22 @@ _cct_px_switch() (  # $1 라벨
 $(_cct_fb_live_runs)
 CCT_PX_RUNS
   _cct_fb_unlock
+  applied=""   # 빈 값 = 프록시 설정 없음(기다리지 않음)
+  [ ! -f "$(_cct_px_config)" ] || { applied=0; _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver" || applied=$?; }
   if [ "$same" = 1 ]; then
     echo "이미 전역 계정이 '$label'"
   else
     echo "✓ 전역 계정 → $label (v$_cct_px_ver) - 프록시를 거치는 런타임은 다음 요청부터"
   fi
   [ "$marked" = 0 ] || echo "✓ 프록시 밖 실행 중 세션 ${marked}개 → $label (다음 요청 한 번 뒤부터)"
-  if [ -f "$(_cct_px_config)" ] && ! _cct_px_healthz; then
-    echo "⚠️  프록시가 응답하지 않음 - 다시 뜨면 이 계정으로 돈다. 그 사이 새 cct 실행은 직결로 이 계정을 쓴다"
+  case "$applied" in
+    ''|0) ;;
+    1) echo "⚠️  프록시가 응답하지 않음 - 다시 뜨면 이 계정으로 돈다. 그 사이 새 cct 실행은 직결로 이 계정을 쓴다" ;;
+    3) echo "⚠️  다른 기기 ${_cct_px_hpend}대가 아직 적용 전 - 이 기기는 바뀌었다 (cct proxy state 로 확인)" ;;
+    *) echo "⚠️  프록시가 아직 적용하지 않음 - 곧 바뀌지만 그 전 요청은 옛 계정으로 갈 수 있다 (cct proxy state 로 확인)" ;;
+  esac
+  if [ -n "$applied" ] && [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
+    echo "⚠️  그 뒤 다른 전환이 이겨 지금 전역 계정은 '$_cct_px_hlabel'"
   fi
   exit 0
 )
