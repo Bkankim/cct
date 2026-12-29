@@ -286,4 +286,3 @@ cct 호출 방식(고정):
 - 커밋 규칙 `~/.claude/docs/commit-lore.md`
 - Tailscale CLI `/Applications/Tailscale.app/Contents/MacOS/Tailscale`
 - 현재 launchd 목업 잡 `~/Library/LaunchAgents/com.bkan.cct-dash-mockup.plist`
-

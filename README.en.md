@@ -277,6 +277,7 @@ zsh -n cct.sh
 bash tests/cct_test.sh all                     # all shell behavior
 uv run --with pytest pytest dashboard/tests -q # dashboard server and screen
 uv run --with pytest pytest tests/proxy_test.py -q   # local proxy (fake upstream, loopback only)
+uv run --with pytest pytest tests/repo_test.py -q    # repo rules (docs and lists agree, nothing private)
 ```
 
 On 2026-12-07 on macOS, 1,391 of 1,392 shell checks, all 171 dashboard tests, and all 19 proxy tests passed (the one failure is an existing `runtime` check in an environment whose login shell config changes PATH). Windows Task Scheduler registration is checked on real machines only, not in CI.<br>

@@ -277,6 +277,7 @@ zsh -n cct.sh
 bash tests/cct_test.sh all                     # 셸 동작 전체
 uv run --with pytest pytest dashboard/tests -q # 대시보드 서버·화면
 uv run --with pytest pytest tests/proxy_test.py -q   # 로컬 프록시(가짜 upstream, 루프백만)
+uv run --with pytest pytest tests/repo_test.py -q    # 리포 규칙(문서·목록 일치, 공개 금지 항목)
 ```
 
 2026-12-07 macOS에서 셸 시험 1,392건 중 1,391건, 대시보드 시험 171건, 프록시 시험 19건이 통과했다(실패 1건은 로그인 셸 설정이 PATH를 바꾸는 환경의 기존 `runtime` 묶음 시험이다). Windows 작업 스케줄러 등록은 CI가 아니라 실기기로만 확인한다.<br>
