@@ -3514,14 +3514,15 @@ _cct_px_set_label() {  # $1 라벨(빈 값 허용) $2 사유
 # by: 전환을 시킨 쪽 - dashboard(CCT_SWITCH_BY), claude 세션 안의 명령이면 session, 프록시의 429 보고면 proxy, 그 밖은 cli.
 # 기록에 실패해도 전환은 그대로 간다.
 _cct_px_history_add() {  # 잠금 안. $1 전 라벨 $2 새 라벨 $3 사유 $4 version
-  local f by sid=""
+  local f by sid="" prev=""
   f="$(_cct_fb_dir)/switches.jsonl"
   [ ! -L "$f" ] || return 0
-  [ ! -e "$f" ] || [ -r "$f" ] || return 0      # 못 읽으면 앞의 이력을 지우게 된다 - 쓰지 않는다
+  # 앞의 이력을 다 읽은 뒤에만 다시 쓴다. 못 읽었는데 쓰면 이력을 지우게 된다.
+  if [ -e "$f" ]; then prev="$(_cct_system tail -n 999 "$f" 2>/dev/null)" || return 0; fi
   case "${CLAUDE_CODE_SESSION_ID:-}" in *[!0-9A-Za-z-]*|"") ;; *) sid="$CLAUDE_CODE_SESSION_ID" ;; esac
   if [ "$3" = rate_limit ]; then by=proxy; sid=""
   else case "${CCT_SWITCH_BY:-}" in dashboard) by=dashboard; sid="" ;; *) if [ -n "$sid" ]; then by=session; else by=cli; fi ;; esac; fi
-  { [ ! -f "$f" ] || _cct_system tail -n 999 "$f"
+  { [ -z "$prev" ] || builtin printf '%s\n' "$prev"
     builtin printf '{"ts":%s,"from":"%s","to":"%s","reason":"%s","by":"%s","session":"%s","version":%s}\n' \
       "$(_cct_fb_now)" "$1" "$2" "$3" "$by" "$sid" "$4"
   } 2>/dev/null | _cct_fb_write "$f" || :
