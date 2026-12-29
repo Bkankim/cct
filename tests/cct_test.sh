@@ -4532,6 +4532,12 @@ test_proxy(){
   awk 'BEGIN{for(i=0;i<1005;i++) print "{\"old\":" i "}"}' > "$d/switches.jsonl"
   pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
   chk "이력은 1000줄까지" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
+  if [ "$(id -u)" != 0 ]; then
+    chmod 200 "$d/switches.jsonl"
+    pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
+    chmod 600 "$d/switches.jsonl"
+    chk "이력을 못 읽으면 덮어쓰지 않음" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
+  fi
   rm -f "$d/switches.jsonl"; ln -s "$sb/elsewhere" "$d/switches.jsonl"
   pxc 'cct proxy use alpha' >/dev/null
   chk "링크면 따라가 쓰지 않음" "no" "$([ -e "$sb/elsewhere" ] && echo yes || echo no)"

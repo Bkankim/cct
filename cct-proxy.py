@@ -1405,7 +1405,14 @@ def serve(cfg: dict, cfg_path: Path, standby: bool = False) -> int:
     def wait_ready() -> None:                         # 쓸 계정을 받을 때까지(원격은 마스터가 있어야 한다)
         while not state.ok() and not stop.wait(0.1):
             pass
-    if standby:
+    if not standby:
+        # 교대 중이면 임시가 포트를 받고 있다. 계정을 받기 전에 끼어들면 임시가 처리할 요청에 503 을 낸다.
+        temp = standby_pid(cfg_path)
+        while temp and alive(temp) and not state.ok() and not stop.wait(0.1):
+            pass
+        if stop.is_set():
+            return 0
+    else:
         wait_ready()                                  # 계정 없이 포트를 열면 옛 프로세스가 처리할 요청을 나눠 받아 503 을 낸다
         if stop.is_set():
             return 1
@@ -1423,6 +1430,7 @@ def serve(cfg: dict, cfg_path: Path, standby: bool = False) -> int:
     wait_ready()                                      # 서비스도 쓸 계정을 받은 뒤에야 준비됐다고 적는다
     if standby and not stop.is_set():
         try:
+            write_private(standby_file(cfg_path), str(os.getpid()))
             print("ready", flush=True)
         except OSError:                               # 부른 쪽이 먼저 죽었다
             stop.set()
@@ -1439,7 +1447,22 @@ def serve(cfg: dict, cfg_path: Path, standby: bool = False) -> int:
             if run and (run != before or time.monotonic() - t0 > DRAIN_MAX + 60) and alive(run["pid"]):
                 break
     drain(px, servers)
+    if standby and standby_pid(cfg_path, own=True) == os.getpid():
+        standby_file(cfg_path).unlink(missing_ok=True)
     return 0
+
+
+def standby_file(cfg_path: Path) -> Path:
+    return Path(f"{cfg_path}.standby")
+
+
+def standby_pid(cfg_path: Path, own: bool = False) -> int | None:
+    """교대용 임시 프로세스의 pid. 없으면 None."""
+    try:
+        pid = int(standby_file(cfg_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return pid if own or real_pid(pid) else None
 
 
 def read_run(cfg_path: Path) -> dict | None:
@@ -1524,8 +1547,10 @@ def restart(args: argparse.Namespace) -> int:
     if (run.get("pid"), run.get("started")) != (old["pid"], old.get("started")):
         print("❌ 응답한 프로세스가 서비스의 것이 아님(앞선 교대가 아직 안 끝났거나 아직 준비 전) - 잠시 뒤 다시", file=sys.stderr)
         return 1
-    log = expand("~/Library/Logs/cct-proxy.log")
-    with open(log if log.exists() else os.devnull, "ab") as err:
+    log = expand("~/Library/Logs/cct-proxy.log")      # 맥의 서비스 로그. 없으면(리눅스) 설정 옆에 따로 남긴다
+    if not log.exists():
+        log = Path(f"{path}.standby.log")
+    with open(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as err:
         temp = subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--standby", "--config", str(path)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True)
     assert temp.stdout is not None
@@ -1536,7 +1561,7 @@ def restart(args: argparse.Namespace) -> int:
         if not ready:                     # 기다리다 Ctrl-C 를 받아도 임시를 남기지 않는다
             temp.kill()
     if not ready:
-        print("❌ 임시 프로세스가 뜨지 않음 - 옛 프로세스는 그대로 둠", file=sys.stderr)
+        print(f"❌ 임시 프로세스가 준비되지 않음 - 옛 프로세스는 그대로 둠. 이유는 {log}", file=sys.stderr)
         return 1
     print(f"임시 pid={temp.pid} 준비됨. 옛 pid={old['pid']} 에 종료 요청 - 하던 요청이 끝나기를 기다림", flush=True)
     os.kill(old["pid"], signal.SIGTERM)

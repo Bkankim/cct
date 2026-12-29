@@ -3517,6 +3517,7 @@ _cct_px_history_add() {  # 잠금 안. $1 전 라벨 $2 새 라벨 $3 사유 $4 
   local f by sid=""
   f="$(_cct_fb_dir)/switches.jsonl"
   [ ! -L "$f" ] || return 0
+  [ ! -e "$f" ] || [ -r "$f" ] || return 0      # 못 읽으면 앞의 이력을 지우게 된다 - 쓰지 않는다
   case "${CLAUDE_CODE_SESSION_ID:-}" in *[!0-9A-Za-z-]*|"") ;; *) sid="$CLAUDE_CODE_SESSION_ID" ;; esac
   if [ "$3" = rate_limit ]; then by=proxy; sid=""
   else case "${CCT_SWITCH_BY:-}" in dashboard) by=dashboard; sid="" ;; *) if [ -n "$sid" ]; then by=session; else by=cli; fi ;; esac; fi

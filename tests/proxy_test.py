@@ -1027,6 +1027,9 @@ def test_restart_keeps_streams_and_accepts_new_requests(env, up):
     assert rs.returncode == 0 and "교대 끝" in out, out
     wait_until(lambda: revived and health(m["port"])["pid"] == revived[0].pid)
     assert n > 20 and revived[0].pid != old["pid"]
+    side = Path(f"{m['cfg']}.standby.log")                                    # 맥의 서비스 로그가 없는 기기
+    assert "(교대용 임시)" in side.read_text() and side.stat().st_mode & 0o777 == 0o600
+    wait_until(lambda: not Path(f"{m['cfg']}.standby").exists())
     err = errf.read_text()
     assert "진행 중 1건을 기다림" in err and "끊긴 요청 0건" in err
 
@@ -1063,6 +1066,7 @@ def test_restart_killed_midway_or_run_twice_cuts_nothing(env, up):
     assert got["r"].status == 200 and b"message_delta" in got["data"]
     assert "(교대용 임시)" in temp_log.read_text()
     # 새 서비스가 뜨면 임시는 부른 쪽 없이도 내려간다
+    assert not Path(f"{m['cfg']}.standby.log").exists()                       # 서비스 로그가 있으면 거기에 적는다
     wait_until(lambda: " 종료 pid=" in temp_log.read_text() and revived and health(m["port"])["pid"] == revived[0].pid,
                timeout=20)
 
@@ -1081,6 +1085,21 @@ def test_standby_without_an_account_never_opens_the_port(env):
     finally:
         p.terminate()
         assert p.wait(5) == 1
+
+
+def test_service_waits_for_an_account_while_a_standby_holds_the_port(env):
+    port = free_port()
+    cfg = env.write_cfg("lost.json", {"port": port, "master": f"http://127.0.0.1:{free_port()}", "device": "win-a",
+                                      "client_key": "k" * 43})
+    temp = subprocess.Popen(["sleep", "30"])                                  # 포트를 받고 있는 임시
+    Path(f"{cfg}.standby").write_text(str(temp.pid))
+    env.start(cfg)
+    time.sleep(1.5)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+    temp.kill()
+    temp.wait()
+    assert wait_until(lambda: json.loads(call(port, path="/_cct/healthz", method="GET")[1]))["ok"] is False   # 임시가 없으면 평소대로 연다
 
 
 def test_restart_refuses_a_proxy_that_cannot_drain(env, tmp_path, capsys, monkeypatch):
