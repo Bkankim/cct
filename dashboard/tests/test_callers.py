@@ -209,6 +209,38 @@ def test_other_file_fills_a_cut_line(w):
     assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0) and w.calls.agy.tick() == 0
 
 
+def test_other_file_that_is_also_short(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    spare = f.with_name("transcript.jsonl")
+    whole = spare.read_text()
+    f.write_text(f.read_text()[:-30])
+    spare.write_text("".join(whole.splitlines(keepends=True)[:-1]))
+    os.utime(f, (NOW - DAY, NOW - DAY))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (1, 1) and w.calls.agy.tick() == 0
+    spare.write_text(whole)
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
+
+
+def test_nothing_is_made_in_the_agy_folder(w):
+    w.talk(1, {})
+    (w.root / "conversation_summaries.db").unlink()
+    before = sorted(w.root.rglob("*"))
+    w.read()
+    assert sorted(w.root.rglob("*")) == before and w.agy()["source"]["sessions_ok"] is False
+
+
+def test_old_agy_call_is_still_matched(w):
+    """며칠 꺼져 있다 켜도 잇는다. 대화를 열지 않은 실행은 하루 뒤 그만 찾는다."""
+    at = NOW - 9 * DAY
+    w.talk(1, {}, at=at)
+    w.shim(at - 2, BOT_SID, 102, "agy", conv=1)
+    w.shim(at + 500, BOT_SID, 103, "agy")
+    w.read()
+    assert w.who.of(digest(CID % 1)[:32]) == (BOT_SID, "실측")
+    assert w.db.read("SELECT conv FROM call_runs WHERE pid = 103") == [("",)]
+
 def test_start_time_that_comes_late(w):
     """첫 줄이 쓰이는 도중에 읽었어도, 나중에 대화가 열린 시각을 안다."""
     f = w.talk(1, {}, at=T, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
@@ -438,6 +470,7 @@ def test_agy_log_written_late(w):
     ([(-2, BOT_SID)], [0, 1], "추정"),                        # 기록 없는 호출이 섞였다
     ([(-2, BOT_SID), (17, BOT_SID)], [0, 1], "추정"),          # 둘째 기록보다 대화 둘이 먼저다
     ([(-2, BOT_SID), (3, BOT_SID)], [0, 5], "실측"),
+    ([(1, BOT_SID)], [0], None),                             # 대화가 먼저 열렸다
     ([(-2, "")], [0], None),                                 # 터미널에서 부른 것
     ([(-90, BOT_SID)], [0], None),
     ([(5, BOT_SID)], [0], None)])

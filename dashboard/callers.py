@@ -163,8 +163,7 @@ class Callers:
 
     def _read_agy_logs(self) -> int:
         """껍데기가 부른 agy 의 대화 번호. 로그 파일은 실행마다 하나이고 앞쪽에 프로세스 번호가 있다."""
-        open_runs = self.db.read("SELECT uniq, at, pid FROM call_runs WHERE tool = ? AND pid IS NOT NULL AND conv IS NULL"
-                                 " AND at > ?", (AGY, int(time.time()) - 7 * 86400))
+        open_runs = self.db.read("SELECT uniq, at, pid FROM call_runs WHERE tool = ? AND pid IS NOT NULL AND conv IS NULL", (AGY,))
         if self.agy_logs is None or not open_runs:
             return 0
         files = []
@@ -178,9 +177,9 @@ class Callers:
             return 1
         found, lost = [], 0
         for uniq, at, pid in open_runs:
-            for began, f in files:
-                if not -2 <= began - at <= AGY_LOG_NEAR:
-                    continue
+            near = [f for began, f in files if -2 <= began - at <= AGY_LOG_NEAR]
+            missed = lost
+            for f in near:
                 try:
                     if not stat.S_ISREG(f.lstat().st_mode):
                         continue
@@ -193,7 +192,10 @@ class Callers:
                     ids = set(re.findall(rb"(?:Created conversation |conversationID=\"?)([0-9a-f]{8}-[0-9a-f-]{27})", text))
                     if len(ids) == 1:
                         found.append((_sha(ids.pop().decode())[:32], uniq))
-                    break
+                        break
+            else:
+                if missed == lost and at < time.time() - 86400:
+                    found.append(("", uniq))       # 대화를 열지 않은 실행이다(목록 보기 등) - 다시 찾지 않는다
         if found:
             with self.db.write() as conn:
                 conn.executemany("UPDATE call_runs SET conv = ? WHERE uniq = ?", found)
@@ -290,7 +292,7 @@ class Callers:
                 exact.setdefault(conv, set()).add(sid)
         for tool in (CODEX, AGY):
             shim = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is not None]
-            every = [(at, sid) for at, sid, t, _pid, _c in runs if t == tool]
+            asked = [(at, sid) for at, sid, t, pid, _c in runs if t == tool and pid is None]
             begun = sorted(at for _c, t, at in convs if t == tool)
 
             def between(rows: list, a: float, b: float) -> list:
@@ -302,16 +304,17 @@ class Callers:
                 # 빈 세션은 Claude 밖(터미널 등)에서 부른 것이다. 누구인지는 몰라도 후보 하나로 친다
                 sids, grade = exact.get(conv), "실측"
                 if sids is None:
-                    sids, grade = {sid for _at, sid in between(every, at - CMD_NEAR, at + 1)}, "추정"
-                    near = between(shim, at - RUN_NEAR, at + 1) if tool == CODEX else []
+                    # 명령의 시각은 1초쯤 늦게 적히기도 한다. 껍데기는 도구보다 늘 먼저 적는다
+                    sids = {sid for _at, sid in between(asked, at - CMD_NEAR, at + 1) + between(shim, at - CMD_NEAR, at)}
+                    grade, near = "추정", between(shim, at - RUN_NEAR, at) if tool == CODEX else []
                     if near and len(sids) == 1:
                         a, b = near[0][0] - 1, near[-1][0] + RUN_NEAR
                         group = between(shim, a, b)
                         # 그 사이에 다른 세션의 호출이 없고 대화가 그때까지의 껍데기 기록보다 많은 적이 없을 때만 실측이다. 껍데기를 거치지
                         # 않은 호출이 섞여 대화가 더 많으면 어느 것이 그 기록의 것인지 모른다
                         opened = begun[bisect_left(begun, a):bisect_right(begun, b)]
-                        if {sid for _at, sid in between(every, a, b)} == sids \
-                                and all(n < bisect_right(group, (t0 + 1, "\uffff")) for n, t0 in enumerate(opened)):
+                        if {sid for _at, sid in between(asked, a, b) + group} == sids \
+                                and all(n < bisect_right(group, (t0, "\uffff")) for n, t0 in enumerate(opened)):
                             grade = "실측"
                 if len(sids) == 1 and "" not in sids:
                     who[conv] = (next(iter(sids)), grade)

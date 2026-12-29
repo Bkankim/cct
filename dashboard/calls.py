@@ -273,40 +273,46 @@ class AgyLog:
             conv, folder = digest(name)[:32], self.root / "brain" / name / ".system_generated" / "logs"
             try:
                 # 두 파일에 같은 응답이 겹쳐 적히고, chunks 는 그것을 100KB 마다 자른 조각이다. 온전한 쪽 하나만 읽는다
-                f, spare = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
-                try:
-                    st = f.lstat()
-                except FileNotFoundError:
-                    f = spare
-                    st = f.lstat()
-                sig = (st.st_ino, st.st_size, st.st_mtime_ns)
-                if self._seen.get(name) == sig:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    raise PermissionError("링크는 따라가지 않는다")
+                full, spare = (self._stat(folder / n) for n in ("transcript_full.jsonl", "transcript.jsonl"))
+                sig = (full, spare)
+                if not (full or spare) or self._seen.get(name) == sig:
+                    continue                       # 기록을 아직 남기지 않았거나 그대로다
                 if left <= 0:
                     break
-                with open(f, "rb") as fh:
-                    lines, size, start, whole = self._read(f, fh, conv, f != spare and spare.is_file() and not spare.is_symlink())
+                f, other = folder / ("transcript_full.jsonl" if full else "transcript.jsonl"), folder / "transcript.jsonl"
+                lines, size, start, whole = self._read(f, conv, bool(full and spare))
                 if whole is None:                  # 마지막 줄이 쓰다 만 채로 남았다. 같은 응답이 다른 파일에는 온전할 수 있다
-                    with open(spare, "rb") as fh:
-                        more, extra, _start, whole = self._read(spare, fh, conv)
+                    more, extra, _start, whole = self._read(other, conv)
+                    if other.read_bytes().count(b"\n") <= f.read_bytes().count(b"\n"):
+                        self._read(f, conv)        # 거기에도 없다 - 못 읽은 줄로 센다
                     lines, size = lines + more, size + extra
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
                     self._seen[name] = sig
                 if conv not in self._homes or start is not None and conv in self._undated:
                     born[name] = start
-            except FileNotFoundError:
-                continue                           # 기록을 아직 남기지 않은 대화
             except OSError:
                 lost += 1
         self._folders(born, names)
         self.state, self.read_at = "unreadable" if lost else "ok" if left > 0 else "reading", int(time.time())
         return count
 
-    def _read(self, path: Path, fh: Any, conv: str, spare: bool = False) -> tuple[int, int, int | None, bool | None]:
+    @staticmethod
+    def _stat(path: Path) -> tuple | None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("링크는 따라가지 않는다")
+        return st.st_ino, st.st_size, st.st_mtime_ns
+
+    def _read(self, path: Path, conv: str, spare: bool = False) -> tuple[int, int, int | None, bool | None]:
         """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나). spare 가 있는데 마지막 줄이 잘려 못 읽었으면 None."""
+        with open(path, "rb") as fh:
+            return self._read_open(path, fh, conv, spare)
+
+    def _read_open(self, path: Path, fh: Any, conv: str, spare: bool) -> tuple[int, int, int | None, bool | None]:
         key, st = _key(path), os.fstat(fh.fileno())
         ino, pos, tail = (self.db.read("SELECT ino, pos, tail FROM call_files WHERE path = ?", (key,)) or [(0, 0, "")])[0]
         if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
@@ -362,7 +368,7 @@ class AgyLog:
                 sig = tuple((st.st_ino, st.st_size, st.st_mtime_ns) for st in (os.stat(x) for x in (f, wal) if x.exists()))
                 if sig != self._db_sig or born:
                     # WAL 방식의 DB 는 곁 파일이 없으면 읽기 전용으로 열리지 않는다. 그때는 쓰는 이가 없으므로 그대로 읽는다
-                    conn = sqlite3.connect(f.absolute().as_uri() + ("?mode=ro" if wal.exists() else "?immutable=1"), uri=True, timeout=1)
+                    conn = sqlite3.connect(f.absolute().as_uri() + ("?mode=ro" if wal.exists() else "?mode=ro&immutable=1"), uri=True, timeout=1)
                     ok = True
                     try:
                         for cid, uris in conn.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries"):

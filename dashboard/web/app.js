@@ -1586,7 +1586,8 @@ function pcSub(r){
 function pcCallers(){
   var g = PC.grades, all = GRADES.reduce(function(t, k){ return t+g[k]; }, 0);
   return (all ? '<p>부른 곳: '+GRADES.map(function(k){ return k+' '+g[k].toLocaleString('en-US')+'건'; }).join(', ')+'. ' : '<p>')
-    + '실측은 폴더나 호출 기록(cct-call)으로 이은 것이고, 추정은 대화가 열리기 전 1분 안에 이 도구를 부른 세션이 하나뿐인 것입니다. 후보가 없거나 여럿이면 모름으로 두고 봇을 적지 않습니다.'
+    + '실측은 폴더나 Orca 의 파견 기록, '+(pcAgy(PC_ID) ? '호출 기록(cct-call)의 프로세스 번호로 이은 것이고'
+        : '호출 기록(cct-call)으로 이은 것입니다. 호출 기록은 그 뒤 20초 안에 열린 대화이고 그 사이에 다른 세션의 호출이 없을 때만 씁니다')+(pcAgy(PC_ID) ? ', ' : '. ')+'추정은 대화가 열리기 전 1분 안에 이 도구를 부른 세션이 하나뿐인 것입니다. 후보가 없거나 여럿이면 모름으로 두고 봇을 적지 않습니다.'
     + (PC.callers_ok ? '' : ' <span class="bad">부른 세션의 기록 일부를 읽지 못했습니다.</span>')+'</p>';
 }
 function pcHtml(card){
