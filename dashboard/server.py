@@ -559,7 +559,8 @@ class DashDB:
                     if col not in pcols:
                         self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
                 self.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
-                log.info("프록시 기록 표에 새 칸 - 로그를 처음부터 다시 읽는다")
+                if self.conn.execute("SELECT 1 FROM proxy_requests LIMIT 1").fetchone():     # 새로 만든 DB 면 할 말이 없다
+                    log.info("프록시 기록 표에 새 칸 - 로그를 처음부터 다시 읽는다")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_label_at ON proxy_requests(label, at)")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
@@ -1948,7 +1949,8 @@ class TokenScanner:
             # 지우고 다시 만들면 Claude Code 가 이미 지운 로그의 이력이 영구히 사라진다(이 DB 가 그 이력의 유일한 저장소).
             # 다시 읽을 때 기존 행의 빈 칸(at·session·project)은 채운다(add_entries). 로그가 이미 지워진 행은
             # 빈 칸으로 남지만 지우는 것보다 낫다.
-            log.info("단가표나 집계 형식이 바뀜 - 비용을 다시 계산하고 기록을 처음부터 다시 읽는다")
+            if db.meta_get("pricing_version"):
+                log.info("단가표나 집계 형식이 바뀜 - 비용을 다시 계산하고 기록을 처음부터 다시 읽는다")
             db.recost_entries()
             db.meta_set("pricing_version", pricing_version())
             self.scanned_at = None

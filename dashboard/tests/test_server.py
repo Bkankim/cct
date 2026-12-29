@@ -3354,6 +3354,20 @@ def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, t
     assert {e["err"]: e["n"] for e in errs} == {"overloaded_error": 2, "connect:gaierror": 1, "http_404": 1, "http_400": 1}
 
 
+def test_rebuild_is_logged_for_an_old_db_only(tmp_path, caplog):
+    caplog.set_level("INFO", logger=srv.log.name)
+    db = srv.DashDB(tmp_path / "d.sqlite3")
+    srv.TokenScanner(db, tmp_path / "none")
+    assert caplog.records == []                                                  # 처음 만드는 DB
+    db.proxy_add([srv.proxy_row({"ts": 1, "label": "main", "rid": "a1"})])
+    db.meta_set("pricing_version", "old")
+    with db.conn:
+        db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN err")
+    db.close()
+    srv.TokenScanner(srv.DashDB(tmp_path / "d.sqlite3"), tmp_path / "none")
+    assert [r.getMessage().split(" - ")[0] for r in caplog.records] == ["프록시 기록 표에 새 칸", "단가표나 집계 형식이 바뀜"]
+
+
 def test_source_commit_is_short_hash_or_dash(monkeypatch):
     assert srv.source_commit() == "-" or 7 <= len(srv.source_commit()) <= 40
 
