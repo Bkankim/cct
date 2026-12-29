@@ -320,9 +320,10 @@ def test_old_row_without_path_keeps_its_folder_name(home):
     assert p.resolve("s", h + "/w/x", 1, folder="blog", start=h)["label"] == "w/x"            # 경로를 알면 경로
 
 
-@pytest.mark.parametrize("given", [".orca", "sub/../.orca", "../home/.orca"])
+@pytest.mark.parametrize("given", [".orca", "sub/../.orca", "../home/.orca", "../link/../.orca"])
 def test_relative_orca_dir(home, monkeypatch, given):
     (home / "sub").mkdir()
+    (home.parent / "link").symlink_to(home / "sub")
     d = add_bot(home, "bot-1", BOT_A, "helper")
     orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
     monkeypatch.chdir(home)

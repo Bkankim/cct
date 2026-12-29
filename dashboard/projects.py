@@ -58,7 +58,9 @@ class Projects:
                  sessions_file: str | Path | None = None):
         self.db = db
         self.home = str(Path(home).expanduser() if home else Path.home()).rstrip("/")
-        self.orca = Path(os.path.abspath(Path(orca_dir).expanduser())) if orca_dir else None
+        self.orca = Path(orca_dir).expanduser().absolute() if orca_dir else None
+        if self.orca is not None and ".." in self.orca.parts:
+            self.orca = self.orca.resolve()        # 세션 cwd 와 비교할 경로 - 글자로만 지우면 링크를 잘못 푼다
         self.bots_root = str(self.orca / "bots") if self.orca else self.home + "/.orca/bots"
         self.sessions_file = Path(sessions_file).expanduser() if sessions_file else None
         self._lock = threading.RLock()
