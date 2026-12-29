@@ -155,6 +155,9 @@ def test_higher_header_logged_late_still_counts(app, proxied):
     app.state.observe("main", ok(**{"5h": window(0.6, reset)}), now - 5)
     late = {**ok(**{"5h": window(0.8, reset)}), "source": "proxy"}
     assert app.state.observe("main", late, now - 20, partial=True) is None and shown() == 0.6
+    # 직접 조회 뒤에 새 헤더가 한 번 더 왔어도 마찬가지다
+    app.state.observe("main", {**ok(**{"5h": window(0.61, reset)}), "source": "proxy"}, now - 3, partial=True)
+    assert app.state.observe("main", late, now - 20, partial=True) is None and shown() == 0.61
 
 
 def test_statusline_updates_the_window_it_knows_better(app, tmp_path):

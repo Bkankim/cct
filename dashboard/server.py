@@ -3044,7 +3044,7 @@ class State:
                         return more != 0             # 같은 초면 나중에 온 것. 값까지 같으면 바뀐 것이 없다
                     # 함께 떠 있던 요청 가운데 먼저 잰 높은 값이 늦게 적히기도 한다. 같은 창에서 사용률은 줄지 않으므로
                     # 높은 쪽이 맞다(proxy_latest 와 같은 규칙). 직접 조회한 값은 더 옛 헤더가 덮지 못한다.
-                    return w["at"] > had or (more > 0 and had > whole and had - w["at"] <= UTIL_SETTLE_SEC
+                    return w["at"] > had or (more > 0 and w["at"] >= whole and had - w["at"] <= UTIL_SETTLE_SEC
                                              and w.get("reset") == was.get("reset"))
                 new = {k: w for k, w in new.items() if wins(k, w)}
                 if not new:
