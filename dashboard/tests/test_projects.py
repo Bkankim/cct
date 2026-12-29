@@ -1,0 +1,269 @@
+"""프로젝트 이름(projects.py) 시험. 봇·리포 이름은 모두 지어낸 중립 값이다."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from test_server import app, client, entry, iso, make_jsonl, pricing, scan_into, srv, wait_scan, write_sessions  # noqa: F401
+from test_web import run_mode
+
+pj = srv.pj
+BOT_A = "00000000-0000-4000-8000-00000000000a"
+BOT_B = "00000000-0000-4000-8000-00000000000b"
+S_BOT = "10000000-0000-4000-8000-000000000001"
+S_WORK = "10000000-0000-4000-8000-000000000002"
+S_CHILD = "10000000-0000-4000-8000-000000000003"
+O_BOT = "20000000-0000-4000-8000-000000000001"
+O_WORK = "20000000-0000-4000-8000-000000000002"
+
+
+@pytest.fixture
+def home(tmp_path):
+    h = tmp_path / "home"
+    (h / ".orca" / "bots").mkdir(parents=True)
+    return h
+
+
+def add_bot(home: Path, folder: str, bid: str, name: str) -> Path:
+    d = home / ".orca" / "bots" / folder
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "bot.json").write_text(json.dumps({"id": bid, "name": name}), encoding="utf-8")
+    return d
+
+
+def orca_dbs(home: Path, sessions: dict[str, list[str]], pairs: list[tuple[str, str]]) -> None:
+    """Orca 두 DB 의 필요한 칸만 흉내 낸다. sessions: Orca id -> Claude 세션 id 들, pairs: (워커, 띄운 쪽)."""
+    c = sqlite3.connect(home / ".orca" / "agent-session-domain.db")
+    c.execute("CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)")
+    for oid, sids in sessions.items():
+        chain = [{"handle": {"provider": "claude", "sessionId": s}} for s in sids]
+        c.execute("INSERT INTO agent_session_records VALUES (?, ?)", (oid, json.dumps({"providerHandleChain": chain})))
+    c.commit(); c.close()
+    c = sqlite3.connect(home / ".orca" / "orchestration.db")
+    c.execute("CREATE TABLE dispatch_contexts (assignee_orca_session_id TEXT, creator_orca_session_id TEXT, created_at TEXT)")
+    c.executemany("INSERT INTO dispatch_contexts VALUES (?, ?, '2026-01-01')", pairs)
+    c.commit(); c.close()
+
+
+def make(home: Path, db=None, orca=True, sessions=None):
+    p = pj.Projects(db or srv.DashDB(), home=home, orca_dir=home / ".orca" if orca else None, sessions_file=sessions)
+    p.refresh()
+    return p
+
+
+def test_bot_name_rename_delete_and_folder_reuse(home):
+    d = add_bot(home, "bot-1", BOT_A, "old name")
+    p = make(home)
+    first = p.resolve("s", str(d))
+    assert (first["label"], first["key"], first["via"]) == ("old name", "bot:" + BOT_A, None)
+    add_bot(home, "bot-1", BOT_A, "new name")            # 이름 변경: 같은 키, 과거분도 새 이름
+    p.refresh()
+    again = p.resolve("s", str(d / "memory"))
+    assert (again["label"], again["key"]) == ("new name", first["key"])
+    seen = p.db.project_bots()[0][3]
+    (d / "bot.json").unlink()
+    d.rmdir()                                            # 지워짐: DB 에 남긴 이름으로
+    p = make(home, p.db)
+    assert p.resolve("s", str(d))["label"] == "new name (지워짐)"
+    assert p.resolve("s", str(home / ".orca/bots/never-seen"))["label"] == "never-seen (지워짐)"
+    p.db.conn.execute("UPDATE project_bots SET seen = ?", (seen - 1000,))
+    add_bot(home, "bot-1", BOT_B, "other bot")           # 같은 폴더를 다른 봇이 이어 씀
+    p.refresh()
+    assert p.resolve("s", str(d), at=seen - 2000)["label"] == "new name (지워짐)"
+    assert p.resolve("s", str(d), at=seen + 5)["label"] == "other bot"
+
+
+def test_workspace_subfolders_join_and_same_name_repos_split(home):
+    ws = home / "orca" / "workspaces"
+    (home / ".orca" / "orca-usage-worktree-history.json").write_text(json.dumps({"schemaVersion": 1, "worktrees": [
+        ["r1::" + str(ws / "shop" / "otter"), "Fix\n checkout "], ["r2::" + str(ws / "blog" / "otter"), "otter"],
+        ["bad"], None]}), encoding="utf-8")
+    p = make(home)
+    shop = [p.resolve("s%d" % i, str(ws / "shop" / "otter" / sub)) for i, sub in enumerate(("", "src", "src/deep"))]
+    assert {(x["key"], x["label"], x["task"]) for x in shop} == {
+        ("dir:" + str(ws / "shop" / "otter"), "shop / otter", "Fix checkout")}      # 폴더가 없어도(지워짐) 풀린다
+    blog = p.resolve("t", str(ws / "blog" / "otter"))
+    assert blog["label"] == "blog / otter" and blog["key"] != shop[0]["key"] and blog["task"] is None
+
+
+def test_git_repo_root_worktree_and_removed_folder(home):
+    main = home / "code" / "shop"
+    (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+    (main / "src").mkdir()
+    side = home / "code" / "shop-wt"
+    side.mkdir()
+    (side / ".git").write_text("gitdir: %s/.git/worktrees/wt\n" % main, encoding="utf-8")
+    p = make(home)
+    a, b = p.resolve("s", str(main)), p.resolve("s", str(main / "src"))
+    assert a["key"] == b["key"] and a["label"] == "shop"
+    assert p.resolve("s", str(side))["label"] == "shop / shop-wt"
+    (side / ".git").unlink()
+    side.rmdir()
+    assert make(home, p.db).resolve("s", str(side))["label"] == "shop / shop-wt"
+    assert p.resolve("s", str(home / "notes" / "2026" / "jan"))["label"] == "2026/jan"
+    assert p.resolve("s", str(home))["label"] == "~"
+    assert p.resolve("s", None)["label"] == pj.NO_FOLDER
+    assert p.resolve("s", None, folder="legacy")["label"] == "legacy"
+
+
+def test_session_that_leaves_bot_folder_stays_with_bot(home, tmp_path):
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    sessions = tmp_path / "sessions.jsonl"
+    write_sessions(sessions, [{"ts": 1, "session_id": S_BOT, "label": "main", "cwd": str(d)},
+                              {"ts": 9, "session_id": S_BOT, "label": "main", "cwd": "/elsewhere"},
+                              {"ts": 1, "session_id": "home-one", "label": "main", "cwd": str(home)}])
+    p = make(home, sessions=sessions)
+    assert p.resolve(S_BOT, "/srv/other")["label"] == "helper"
+    assert p.resolve("home-one", str(home / "a" / "b"))["label"] == "a/b"     # 홈에서 연 세션은 메시지마다의 폴더
+
+
+def test_worker_and_headless_child_reach_the_bot(home, tmp_path):
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    ws = home / "orca" / "workspaces" / "shop" / "otter"
+    sessions = tmp_path / "sessions.jsonl"
+    write_sessions(sessions, [{"ts": 1, "session_id": S_BOT, "label": "main", "cwd": str(d)},
+                              {"ts": 1, "session_id": S_WORK, "label": "main", "cwd": str(ws)}])
+    orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT), (O_BOT, O_BOT)])
+    p = make(home, sessions=sessions)
+    work = p.resolve(S_WORK, str(ws))
+    assert (work["label"], work["via"]) == ("shop / otter", "helper")
+    # Claude 임시 폴더 경로에 든 세션 id 로 띄운 세션을 찾는다
+    tmp = "/private/tmp/claude-501/-home-x/%s/scratchpad/run"
+    assert p.resolve(S_CHILD, tmp % S_BOT)["label"] == "helper, " + pj.HEADLESS
+    child = p.resolve(S_CHILD, tmp % S_WORK)
+    assert (child["label"], child["via"]) == ("shop / otter, " + pj.HEADLESS, "helper")
+    assert p.resolve(S_CHILD, "/tmp/x")["label"] == pj.TEMP_LABEL
+    # 서로 부모인 기록이 있어도 끝난다
+    p.db.session_links_put([(S_BOT, S_WORK, "orca"), (S_WORK, S_BOT, "orca")])
+    p.reload()
+    assert p.resolve(S_CHILD, "/tmp/x", parent=S_WORK)["via"] == "helper"
+
+
+def test_coordinator_id_in_brief_links_worker_when_dispatch_is_gone(home, tmp_path):
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    brief = {"type": "user", "sessionId": S_WORK, "message": {
+        "content": "Your coordinator's Orca session ID is: orca_session_id:%s\nsecret body" % O_BOT}}
+    f = tmp_path / "w.jsonl"
+    make_jsonl(f, [brief, entry("2026-09-16T01:00:00Z", "m", sessionId=S_WORK, cwd="/x/y")])
+    meta: dict = {}
+    assert len(srv.parse_claude_jsonl(f, [], meta)) == 1
+    db = srv.DashDB()
+    db.add_session_meta(meta)
+    assert db.session_parents() == {S_WORK: "orca:" + O_BOT}
+    sessions = tmp_path / "sessions.jsonl"
+    write_sessions(sessions, [{"ts": 1, "session_id": S_BOT, "label": "main", "cwd": str(d)}])
+    orca_dbs(home, {O_BOT: [S_BOT]}, [])
+    p = make(home, db, sessions=sessions)
+    assert db.session_parents() == {S_WORK: S_BOT}
+    assert p.resolve(S_WORK, "/x/y")["via"] == "helper"
+    db.add_session_meta(meta)                           # 다시 스캔해도 찾은 값을 되돌리지 않는다
+    assert db.session_parents() == {S_WORK: S_BOT}
+    stored = [json.dumps(r) for t in ("session_meta", "session_links") for r in db.conn.execute("SELECT * FROM " + t)]
+    assert stored and not [r for r in stored if "secret" in r]
+
+
+@pytest.mark.parametrize("broken", ["absent", "garbage", "other-schema"])
+def test_without_usable_orca_names_come_from_paths(home, broken):
+    if broken == "absent":
+        p = make(home / "no-orca-here")
+    else:
+        add_bot(home, "bot-1", BOT_A, "helper")
+        for name in ("orca-usage-worktree-history.json", "orchestration.db", "agent-session-domain.db"):
+            f = home / ".orca" / name
+            if broken == "garbage" or name.endswith("json"):
+                f.write_text("[]" if broken == "other-schema" else "not json", encoding="utf-8")
+            else:
+                sqlite3.connect(f).execute("CREATE TABLE x (y)").connection.close()
+        p = make(home)
+        assert p.resolve("s", str(home / ".orca/bots/bot-1"))["label"] == "helper"
+    assert p.resolve("s", p.home + "/orca/workspaces/shop/otter")["label"] == "shop / otter"
+    assert p.resolve("s", p.home + "/x/y")["label"] == "x/y"
+
+
+def test_distinct_labels_adds_parent_only_when_ambiguous():
+    rows = [{"project": "app", "key": "dir:/a/app", "hint": "~/a"}, {"project": "app", "key": "dir:/b/app", "hint": "~/b"},
+            {"project": "solo", "key": "dir:/a/solo", "hint": "~/a"}]
+    pj.distinct_labels(rows)
+    assert [r["project"] for r in rows] == ["app (~/a)", "app (~/b)", "solo"]
+
+
+def old_schema_db(path: Path, rows: list[tuple]) -> None:
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE tokens_entries (uniq TEXT PRIMARY KEY, date TEXT NOT NULL, model TEXT NOT NULL, input INTEGER,"
+              " output INTEGER, cache_5m INTEGER, cache_1h INTEGER, cache_read INTEGER, cost REAL, at INTEGER,"
+              " session TEXT, project TEXT, rid TEXT)")
+    c.executemany("INSERT INTO tokens_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    c.commit(); c.close()
+
+
+def test_rescan_fills_full_path_and_keeps_totals(tmp_path, pricing):
+    t = srv.now_i() - 3600
+    root = tmp_path / "projects"
+    make_jsonl(root / "a" / "s1.jsonl", [
+        entry(iso(t), "claude-known-1", mid="a", rid="1", sessionId="s1", cwd="/w/shop/src"),
+        entry(iso(t), "claude-known-1", mid="b", rid="2", sessionId="s-copy", cwd="/w/copied")])
+    path = tmp_path / "old.sqlite3"
+    cost = (100 * 3.0 + 50 * 15.0) / 1e6
+    old_schema_db(path, [
+        ("a:1", "2026-09-16", "claude-known-1", 100, 50, 0, 0, 0, cost, t, "s1", "src", "1"),
+        ("b:2", "2026-09-16", "claude-known-1", 100, 50, 0, 0, 0, cost, t, "s2", "orig", "2"),    # 다른 세션이 원본
+        ("c:3", "2026-09-16", "claude-known-1", 100, 50, 0, 0, 0, cost, t, "s3", "gone", "3")])   # 로그가 지워짐
+    db = srv.DashDB(path)
+    total = "SELECT COUNT(*), SUM(input), SUM(output), ROUND(SUM(cost), 9) FROM tokens_entries"
+    before = db.conn.execute(total).fetchone()
+    assert before[0] == 3
+    scanner = srv.TokenScanner(db, root)
+    scanner.kick(force=True)
+    wait_scan(scanner)
+    assert scanner.error is None
+    assert db.conn.execute(total).fetchone() == before
+    assert db.conn.execute("SELECT uniq, session, project, cwd FROM tokens_entries ORDER BY uniq").fetchall() == [
+        ("a:1", "s1", "src", "/w/shop/src"), ("b:2", "s2", "orig", None), ("c:3", "s3", "gone", None)]
+
+
+def test_account_projects_show_names_and_keep_totals(client, app, home, tmp_path, pricing):
+    t0 = srv.now_i() - 3600
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    ws = home / "orca" / "workspaces"
+    (home / ".orca" / "orca-usage-worktree-history.json").write_text(json.dumps(
+        {"worktrees": [["r::" + str(ws / "shop" / "otter"), "Fix checkout"]]}), encoding="utf-8")
+    orca_dbs(home, {O_BOT: [S_BOT], O_WORK: [S_WORK]}, [(O_WORK, O_BOT)])
+    root = tmp_path / "projects"
+    make_jsonl(root / "p" / "x.jsonl", [
+        entry(iso(t0 + 1), "claude-known-1", mid="a", rid="1", sessionId=S_BOT, cwd=str(d)),
+        entry(iso(t0 + 2), "claude-known-1", mid="b", rid="2", sessionId=S_WORK, cwd=str(ws / "shop" / "otter")),
+        entry(iso(t0 + 3), "claude-known-1", mid="c", rid="3", sessionId=S_WORK, cwd=str(ws / "shop" / "otter" / "src")),
+        entry(iso(t0 + 4), "claude-known-1", mid="d", rid="4", sessionId=S_CHILD, cwd=str(ws / "blog" / "otter"))])
+    sessions = tmp_path / "s.jsonl"
+    write_sessions(sessions, [{"ts": t0, "session_id": s, "label": "main"} for s in (S_BOT, S_WORK, S_CHILD)])
+    app.sessions_file = sessions
+    app.projects = pj.Projects(app.db, home=home, orca_dir=home / ".orca", sessions_file=sessions)
+    app.scanner = srv.TokenScanner(app.db, root, projects=app.projects)
+    app.scanner.kick(force=True)
+    wait_scan(app.scanner)
+    assert app.scanner.error is None
+    app.db.proxy_add([srv.proxy_row({"ts": t0 + 5, "label": "main", "device": "pc", "rid": "9", "client": "cc:sdk-cli",
+                                     "model": "claude-known-1", "in": 100, "out": 50, "status": 200})])
+    code, body = client.get("/api/account?label=main&days=7")
+    assert code == 200
+    rows = {p["project"]: p for p in body["projects"]}
+    assert {k: v["requests"] for k, v in rows.items()} == {
+        "helper": 1, "shop / otter": 2, "blog / otter": 1, pj.NO_LOG + " · Claude CLI -p": 1}
+    assert rows["shop / otter"]["task"] == "Fix checkout" and rows["shop / otter"]["bots"] == ["helper"]
+    assert sum(p["cost"] for p in body["projects"]) == pytest.approx(body["summary"]["cost"]) and body["summary"]["cost"] > 0
+    assert str(home) not in json.dumps(body, ensure_ascii=False)           # 전체 경로는 응답에 없다
+    ses = {s["session"]: s for s in body["sessions"]}
+    assert (ses[S_WORK]["project"], ses[S_WORK]["task"], ses[S_WORK]["bot"]) == ("shop / otter", "Fix checkout", "helper")
+
+
+def test_projects_table_escapes_and_folds(tmp_path):
+    rows = [{"project": "p%d" % i, "cost": 100.0 - i, "task": None, "bots": []} for i in range(10)]
+    rows[0].update(project="<b>x", task="<i>t", bots=["helper"])
+    out = run_mode(tmp_path, {"projects": rows}, "projects")
+    assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t · 띄운 봇 helper" in out["short"] and "<b>x" not in out["short"]
+    assert "p7" in out["short"] and "p8" not in out["short"] and "나머지 2개 펼치기" in out["short"]
+    assert "p9" in out["all"] and "접기" in out["all"]
