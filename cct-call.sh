@@ -30,7 +30,7 @@ fi
   mkdir -p "$(dirname "$log")" || exit 0
   [ ! -e "$log" ] || chmod 600 "$log" || exit 0     # 남의 파일이면 남도 읽는다
   # 앞의 기록이 쓰다 끊겼으면 줄을 바꾸고 적는다
-  [ ! -s "$log" ] || [ -z "$(tail -c 1 "$log")" ] || printf '\n' >> "$log"
+  [ ! -s "$log" ] || [ "$(tail -c 1 "$log" | wc -l)" -ne 0 ] || printf '\n' >> "$log"
   printf '{"at":%s,"session":"%s","pid":%s,"tool":"%s"}\n' "$at" "$sid" "$$" "$tool" >> "$log"
 ) < /dev/null > /dev/null 2>&1
 

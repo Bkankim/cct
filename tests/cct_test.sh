@@ -4931,6 +4931,9 @@ SH
   printf '{"at":12' > "$log"; cx 껍데기 exec </dev/null >/dev/null 2>&1
   chk "껍데기: 끊긴 줄 뒤에는 새 줄에 적는다" "yes" "$(tail -1 "$log" | grep -q '^{"at":.*}$' && [ "$(wc -l < "$log" | tr -d ' ')" = 2 ] && echo yes || echo no)"
 
+  printf '\000' > "$log"; cx 껍데기 exec </dev/null >/dev/null 2>&1
+  chk "껍데기: NUL 로 끝난 줄 뒤에도 새 줄에 적는다" "2" "$(wc -l < "$log" | tr -d ' ')"
+
   # 신호: 적힌 번호가 도구 자신의 번호이고, 그 번호로 보낸 신호를 도구가 받는다
   cx 껍데기 wait > "$sb/wait.out" 2>&1 & pid=$!
   for _ in $(seq 100); do grep -q '^pid' "$sb/wait.out" 2>/dev/null && break; sleep 0.05; done

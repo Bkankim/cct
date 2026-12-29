@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -229,6 +230,25 @@ def test_other_file_fills_a_broken_line(w):
     f.write_text("".join([*lines[:2], "{broken\n", lines[3]]))
     w.calls.tick()
     assert (nums(w.agy()["summary"])[::3], w.agy()["source"]["bad_lines"]) == ((3, 170), 0)
+
+
+def test_other_file_fills_bad_tokens_and_an_empty_file(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    lines = f.read_text().splitlines(keepends=True)
+    f.write_text(lines[0] + json.dumps({**json.loads(lines[1]), "input_tokens": -1}) + "\n" + lines[2])
+    (w.talk(2, {}) / "transcript_full.jsonl").write_text("")
+    w.calls.tick()
+    view = w.agy()
+    assert (view["summary"]["requests"], view["summary"]["unread"], view["source"]["bad_lines"]) == (3, 0, 0)
+
+
+def test_broken_line_added_today_to_an_old_talk(w):
+    f = w.talk(1, {}, at=NOW - 20 * DAY, files=("transcript_full.jsonl",)) / "transcript_full.jsonl"
+    w.calls.tick()
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write("{broken\n")
+    w.calls.tick()
+    assert w.agy()["source"]["bad_lines"] == 1
 
 
 def test_repaired_file_forgets_the_broken_line(w):
@@ -537,6 +557,16 @@ def test_two_candidates_are_unknown(w):
     gpt(w, "a", T)
     w.bash(T - 40, BOT_SID, "codex exec x")
     w.bash(T - 10, HOME_SID, "codex exec y")
+    w.read()
+    assert callers(w.view(ca.UNKNOWN)) == {"shop / otter": []}
+
+
+def test_two_candidates_without_a_call_number(w):
+    gpt(w, "a", T)
+    for sid in (BOT_SID, HOME_SID):
+        w.bash(T - 5, sid, "codex exec x")
+        f = w.claude / (sid + ".jsonl")
+        f.write_text(re.sub(r'"id": "use-\d+", ', "", f.read_text()))
     w.read()
     assert callers(w.view(ca.UNKNOWN)) == {"shop / otter": []}
 

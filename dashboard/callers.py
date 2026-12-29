@@ -239,10 +239,10 @@ class Callers:
                 at, sid = int(datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()), d["sessionId"]
                 if not SID_RE.match(sid):
                     return []
-                for c in d["message"]["content"]:
+                for n, c in enumerate(d["message"]["content"]):
                     if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash":
                         cmd = str(c["input"].get("command"))
-                        rows += [("cmd:%s:%s" % (tool, _sha(str(c.get("id")))), at, sid, tool, None)
+                        rows += [("cmd:%s:%s" % (tool, _sha(str(c.get("id") or (sid, d["timestamp"], n)))), at, sid, tool, None)
                                  for tool, p in rx.items() if p.search(cmd)]
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 pass                               # 형식이 다른 줄 - 그 호출은 모름으로 남는다

@@ -197,6 +197,7 @@ def _response(raw: bytes) -> tuple | None:
         return None
 
 
+USED = ROW.index("used")
 AGY_TOKENS = ("input_tokens", "cache_read_tokens", "output_tokens")
 
 
@@ -279,7 +280,9 @@ class AgyLog:
                     continue                       # 기록을 아직 남기지 않았거나 그대로다
                 if left <= 0:
                     break
-                f, other = folder / ("transcript_full.jsonl" if full else "transcript.jsonl"), folder / "transcript.jsonl"
+                f, other = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
+                if not (full and full[1]):         # 없거나 비어 있다
+                    f, other = (other, f) if spare else (f, other)
                 lines, size, start, whole = self._read(f, conv, other if full and spare else None)
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
@@ -330,7 +333,8 @@ class AgyLog:
         except (ValueError, KeyError, TypeError, RecursionError):
             first = None
         fh.seek(pos)
-        begin, count, rows, last, whole = pos, 0, [], int(first or st.st_mtime), True
+        # 못 읽은 줄의 시각: 앞줄의 시각이고, 이어 읽는 첫 줄이면 방금 적힌 줄이라 파일을 고친 시각이다
+        begin, count, rows, last, whole = pos, 0, [], int(fresh and first or st.st_mtime), True
         for raw in fh:
             # 쓰는 중인 마지막 줄은 다음에 읽는다. 오래 그대로면 쓰다 죽은 줄이라, 읽어 보고 안 되면 못 읽은 줄로 센다.
             # 그래도 자리는 넘기지 않는다. 뒤늦게 이어 적히면 그 줄을 처음부터 다시 읽는다
@@ -339,13 +343,17 @@ class AgyLog:
                 whole = False
                 break
             count += 1
+            row, odd = None, False
             try:
                 row = parse_agy(raw, conv)
+                odd = row is not None and row[USED] == "bad"
             except (ValueError, RecursionError):
+                odd = True
+            if odd:
                 try:
-                    row = self._twin(path, pos, other, conv)
+                    row = self._twin(path, pos, other, conv) or row
                 except (ValueError, RecursionError):
-                    row = ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
+                    row = row or ("bad:" + digest("%s %d" % (key, pos)), "?" + AGY, last, "", conv, "", "", "", "bad", 0, 0, 0, 0)
                     log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
             pos += 0 if half else len(raw)
             if row:
