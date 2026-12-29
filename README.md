@@ -179,7 +179,7 @@ cct proxy state                    # 전역 계정·버전·기기별 적용 상
 
 ## 대시보드 (선택)
 
-`dashboard/`에 지갑 상태를 한 화면에서 보는 로컬 웹 대시보드가 있다. 계정별 5h/7d/7f 사용률과 리셋 시각, GPT·Grok·Antigravity 구독 사용량, GPT 요청의 프로젝트별·모델별 API 환산, 로컬 토큰·비용 집계를 보여주고, `cct doctor` 진단은 문제가 있을 때만 보인다. 빌드 도구·외부 리소스 없이 바닐라 HTML/CSS/JS와 표준 라이브러리 파이썬 서버로만 돈다.
+`dashboard/`에 지갑 상태를 한 화면에서 보는 로컬 웹 대시보드가 있다. 계정별 5h/7d/7f 사용률과 리셋 시각, GPT·Grok·Antigravity 구독 사용량, GPT·Antigravity 요청의 프로젝트별·모델별 API 환산과 부른 봇, 로컬 토큰·비용 집계를 보여주고, `cct doctor` 진단은 문제가 있을 때만 보인다. 빌드 도구·외부 리소스 없이 바닐라 HTML/CSS/JS와 표준 라이브러리 파이썬 서버로만 돈다.
 
 ```sh
 uv run --script dashboard/server.py --port 8790          # 실지갑
@@ -272,7 +272,7 @@ cct는 OAuth refresh 서비스, 오케스트레이터, 로드밸런서, GUI가 �
 셸 시험은 `mktemp`로 만든 임시 HOME과 가짜 `claude`로 돌고, 대시보드 시험은 픽스처 모드로만 돌아 실계정 호출이 0회다.
 
 ```sh
-shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
+shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh cct-call.sh
 zsh -n cct.sh
 bash tests/cct_test.sh all                     # 셸 동작 전체
 uv run --with pytest pytest dashboard/tests -q # 대시보드 서버·화면

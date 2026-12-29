@@ -217,7 +217,9 @@ class Projects:
                 continue
             for link in links if isinstance(links, list) else []:
                 handle = link.get("handle") if isinstance(link, dict) else None
-                sid = handle.get("sessionId") if isinstance(handle, dict) else None
+                # 도구마다 칸 이름이 다르다: Claude, codex, Antigravity
+                sid = next((handle[k] for k in ("sessionId", "threadId", "nativeId") if handle.get(k)), None) \
+                    if isinstance(handle, dict) else None
                 if isinstance(sid, str) and UUID_RE.match(sid):
                     natives.setdefault(oid, []).append(sid)
         rows = []

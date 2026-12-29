@@ -65,7 +65,7 @@ jobs:
       - name: Start shellcheck in the background
         run: |
           nohup bash -c '
-            shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
+            shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh cct-call.sh
             echo "$?" > "$RUNNER_TEMP/shellcheck.rc"
           ' > "$RUNNER_TEMP/shellcheck.log" 2>&1 &
 
@@ -75,6 +75,7 @@ jobs:
           for f in cct.sh install.sh tests/cct_test.sh cct-session-hook.sh; do bash -n "$f"; done
           sh -n cct-token.sh
           sh -n cct-fallback.sh
+          sh -n cct-call.sh
           zsh -n cct.sh
           # 체크아웃 직후에는 바뀐 것이 없으므로 빈 트리와 견줘 모든 파일을 본다
           git diff --check "$(git hash-object -t tree /dev/null)" HEAD

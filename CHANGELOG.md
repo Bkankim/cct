@@ -2,6 +2,19 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: the same detail page for Antigravity, and who called codex and agy.** The Antigravity card now opens tables
+  by project and by model for 24 hours, 7 days and 30 days, read from the agy conversation files on this machine. An
+  answer that is written to several files is counted once. Costs are API-equivalent at Google's published Standard
+  prices; a model without a price shows "단가 없음".
+  - Workspace and repo rows on the GPT and Antigravity pages show the bot that started them, like the Claude pages do.
+    A caller that was only matched by time is marked "(추정)"; when there is no candidate or more than one, the bot is
+    left out. The foot of the page counts measured, estimated and unknown requests.
+  - New optional wrapper `cct-call.sh`: `cct-call.sh codex exec ...` records the time, the calling Claude session, the
+    process id and the tool name in a private file, then becomes the tool with `exec`. Arguments and prompts are never
+    recorded, and a failed record does not stop the command. The installer does not install it.
+  - The line under the per-project title that listed where the tokens were matched is gone from these pages.
+  - New file `dashboard/callers.py` (keep it next to `server.py`), new options `--agy-dir`, `--call-log` and
+    `--call-words`; `--no-tokens` turns all of it off. The first start reads the Claude transcripts once in the background.
 - **Dashboard: refresh shows new values sooner, and asks less.** Times are from the press to the new value on screen
   (median, real browser, upstream replaced by a stand-in with measured response times).
   - A full refresh of ten accounts: 4,028 ms to 1,462 ms, and each account appears as soon as it answers. One account:

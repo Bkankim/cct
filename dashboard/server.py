@@ -147,7 +147,7 @@ log = logging.getLogger("cct-dash")
 
 
 def _load_sibling(name: str, filename: str):
-    """옆 파일(providers.py, projects.py, cells.py, published.py, calls.py)을 파일 경로로 로드한다.
+    """옆 파일(providers.py, projects.py, cells.py, published.py, calls.py, callers.py)을 파일 경로로 로드한다.
 
     server.py 자체가 importlib 로 로드되는 테스트 환경에서도 sys.path 에
     의존하지 않도록 같은 방식으로 옆 파일을 읽는다. 이미 로드돼 있으면 재사용.
@@ -169,6 +169,7 @@ pj = _load_sibling("cct_dash_projects", "projects.py")
 cl = _load_sibling("cct_dash_cells", "cells.py")
 pb = _load_sibling("cct_dash_published", "published.py")
 ca = _load_sibling("cct_dash_calls", "calls.py")
+wh = _load_sibling("cct_dash_callers", "callers.py")
 
 
 def mask(text: str) -> str:
@@ -3336,7 +3337,7 @@ class App:
                  proxy_log: str | Path | None = None, proxy_config_path: str | Path | None = None,
                  device_names: DeviceNames | None = None, agy=None, projects=None,
                  codex_log: str | Path | None = None, codex_dir: str | Path | None = None,
-                 codex_db: "DashDB | None" = None):
+                 codex_db: "DashDB | None" = None, agy_dir: str | Path | None = None, callers: Any = None):
         self.cct = cct
         self.device_names = device_names or DeviceNames()   # 기기 이름 -> 짧은 별칭(없으면 그대로)
         # 로컬 프록시 요청 로그(있으면 메시지 단위 계정 귀속과 라이브 사용률의 기준)
@@ -3368,9 +3369,10 @@ class App:
         self._callers: tuple[tuple | None, dict, dict] = (None, {}, {})      # _caller_namer 의 기억
         self.cells = cl.Cells(self.db, self._marks_view, label_at, origin_at, proxy_cost, proxy_weight,
                               SVC_ORIGIN_RE.match)
-        # GPT 요청 기록(opencodex)과 codex 세션 기록 - 카드 상세의 프로젝트별, 모델별 표
+        # GPT 요청 기록(opencodex)과 codex 세션 기록, agy 대화 기록 - 카드 상세의 프로젝트별, 모델별 표
         self.calls = ca.CallLog(codex_db or self.db, cl, pj, codex_log, codex_dir,
-                                cards=providers.gpt_accounts if providers is not None else list)
+                                cards=providers.gpt_accounts if providers is not None else list,
+                                agy_dir=agy_dir, callers=callers)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
         self.web_dir = Path(web_dir).expanduser()
@@ -3447,7 +3449,7 @@ class App:
             try:
                 self.calls.tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
-                log.warning("GPT 요청 기록 반영 실패: %s", type(exc).__name__)
+                log.warning("호출 기록 반영 실패: %s", type(exc).__name__)
             try:
                 self._passive_tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
@@ -4442,7 +4444,7 @@ class App:
     def api_calls(self, query: dict) -> tuple[int, dict]:
         """구독 프로바이더 호출 기록. provider 가 없으면 카드마다의 합계, 있으면 그 카드의 프로젝트별, 모델별 표."""
         pid = (query.get("provider") or [None])[0]
-        if pid is not None and pid not in (*pv.GPT_SLOTS, ca.UNKNOWN):
+        if pid is not None and pid not in (*pv.GPT_SLOTS, ca.UNKNOWN, ca.AGY):
             return self._err(400, "bad_provider", "호출 기록이 없는 프로바이더입니다")
         try:
             days = int((query.get("days") or ["7"])[0])
@@ -5598,13 +5600,36 @@ FAKE_CALLS = [("/work/.orca/bots/bot-1", "openai", "", "orca_desktop", "gpt-6.3-
               (None, "openai", "", "codex_exec", "gpt-6.3-astra", 14)]
 
 
-def seed_fake_calls(root: Path) -> tuple[Path, Path]:
-    """픽스처 모드의 GPT 요청 기록과 codex 세션 기록(결정적 수식만, 실측 아님). 실제 형식으로 써서 같은 길로 읽는다."""
+# 픽스처 모드의 agy 대화: 폴더, 모델, 응답 수
+FAKE_AGY = [("/work/orca/workspaces/api-server/otter", "gemini-4-neon-high", 34),
+            ("/work/.orca/bots/bot-1", "gemini-4-neon-high", 18),
+            ("/tmp/review", "gemini-4-carbon-high", 9),
+            ("/tmp/review", "gemini-4-neon-medium", 12),
+            ("/work/blog", "gemini-example-preview", 5)]
+
+
+def seed_fake_calls(root: Path, bot_sid: str = "", work_sid: str = "") -> tuple[Path, ...]:
+    """픽스처 모드의 GPT 요청 기록, codex 세션 기록, agy 기록, 부른 기록(결정적 수식만, 실측 아님). 실제 형식으로 써서 같은 길로 읽는다.
+
+    bot_sid, work_sid: 부른 것으로 적을 세션(봇의 세션과 작업공간의 세션). 하나는 껍데기 기록으로(실측), 하나는 명령으로(추정) 적는다.
+    """
     now, requests = now_i(), []
+    runs: list[dict] = []
+    commands: list[dict] = []
+
+    def called(tool: str, at: int, n: int) -> None:
+        """n 번째 대화를 누가 불렀나. 셋에 하나는 껍데기, 하나는 명령, 나머지는 모른다."""
+        if n % 3 == 0 and bot_sid:
+            runs.append({"at": at - 1, "session": bot_sid, "pid": 40_000 + n, "tool": tool})
+        elif n % 3 == 1 and work_sid:
+            commands.append({"timestamp": iso(at - 2), "sessionId": work_sid, "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "id": "fake-%s-%d" % (tool, n), "input": {"command": tool + " exec -p"}}]}})
     sessions = root / "sessions"
     sessions.mkdir(parents=True, exist_ok=True)
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
     for n, (cwd, slot, mark, client, model, count) in enumerate(FAKE_CALLS):
+        if client == "codex_exec":
+            called("codex", now - 9 * 86400 + n * 1800, n)
         sid = "00000000-0000-4000-9000-%012d" % n
         start, gap = now - 9 * 86400 + n * 1800, 9 * 86400 // count
         meta = {"id": sid, "session_id": sid, "cwd": cwd, "timestamp": iso(start), "creator_account_id": "fake-" + slot}
@@ -5633,7 +5658,35 @@ def seed_fake_calls(root: Path) -> tuple[Path, Path]:
             (sessions / ("rollout-%d.jsonl" % n)).write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
     usage = root / "usage.jsonl"
     usage.write_text("".join(json.dumps(x) + "\n" for x in sorted(requests, key=lambda x: x["timestamp"])), encoding="utf-8")
-    return usage, sessions
+    agy = root / "agy"
+    (agy / "log").mkdir(parents=True, exist_ok=True)
+    folders = []
+    for n, (cwd, model, count) in enumerate(FAKE_AGY):
+        cid, start = "00000000-0000-4000-a000-%012d" % n, now - 6 * 86400 + n * 5400
+        called("agy", start, n + 3)
+        if n % 3 == 0:
+            (agy / "log" / time.strftime("cli-%Y%m%d_%H%M%S.log", time.localtime(start - 1))).write_text(
+                "Starting language server process with pid %d\nCreated conversation %s\n" % (40_003 + n, cid), encoding="utf-8")
+        lines = [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": iso(start)}]
+        lines += [{"step_index": q + 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(at), "model": model,
+                   "input_tokens": 1_800 + (q * 7 + n) % 9 * 900, "cache_read_tokens": 30_000 + q % 12 * 6_000,
+                   "output_tokens": 400 + (q * 5 + n) % 6 * 210}
+                  for q in range(count) if (at := start + 20 + q * (5 * 86400 // count)) < now - 60]
+        logs = agy / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "transcript_full.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        folders.append((cid, json.dumps(["file://" + cwd])))
+    (agy / "conversation_summaries.db").unlink(missing_ok=True)
+    conn = sqlite3.connect(agy / "conversation_summaries.db")
+    with conn:
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+        conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", folders)
+    conn.close()
+    claude = root / "claude"
+    claude.mkdir(exist_ok=True)
+    (claude / "fake.jsonl").write_text("".join(json.dumps(x) + "\n" for x in commands), encoding="utf-8")
+    (root / "calls.jsonl").write_text("".join(json.dumps(x) + "\n" for x in runs), encoding="utf-8")
+    return usage, sessions, agy, root / "calls.jsonl", agy / "log", claude
 
 
 def seed_fake_db(db: DashDB, cct: "FakeCct") -> None:
@@ -5717,8 +5770,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="opencodex 요청 기록 - GPT 카드의 상세가 읽기만 한다 (기본 ~/.opencodex/usage.jsonl, 없으면 건너뜀)")
     p.add_argument("--codex-dir", default="~/.codex/sessions",
                    help="codex 세션 기록 폴더 - 폴더와 토큰 수만 읽는다 (기본 ~/.codex/sessions, 없으면 건너뜀)")
+    p.add_argument("--agy-dir", default="~/.gemini/antigravity-cli",
+                   help="agy 데이터 폴더 - 대화 기록의 토큰, 폴더, 실행 로그의 번호만 읽는다 (기본 ~/.gemini/antigravity-cli, 없으면 건너뜀)")
+    p.add_argument("--call-log", default="~/.local/state/cct/calls.jsonl",
+                   help="cct-call.sh 의 기록 - codex 와 agy 를 부른 세션 (기본 ~/.local/state/cct/calls.jsonl, 없으면 건너뜀)")
+    p.add_argument("--call-words", default="~/.claude/cct-call-words.json",
+                   help='codex 나 agy 를 대신 부르는 명령 이름 표 - {"codex": ["my-review"]} (기본 ~/.claude/cct-call-words.json, 없으면 건너뜀)')
     p.add_argument("--no-tokens", action="store_true",
-                   help="JSONL 토큰 스캔과 GPT 요청 기록 읽기 비활성화")
+                   help="JSONL 토큰 스캔과 GPT, agy 요청 기록 읽기 비활성화")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
                    help="cct.sh 경로 (기본 ~/.claude/cct.sh)")
     p.add_argument("--live-file", default=None,
@@ -5789,7 +5848,10 @@ def main(argv: list[str] | None = None) -> int:
         scanner = None                   # 픽스처 모드는 실로그를 읽지 않는다
         notifier = None                  # 알림도 이력에만 남긴다
         projects = fake_projects(db, fake_sessions)
-        fake_calls = seed_fake_calls(fake_sessions.with_name("cct-codex.fake"))
+        # 부른 세션은 첫 봇의 세션과 작업공간의 세션으로 적는다
+        starts = {c: s for s, c in projects.starts().items()}
+        fake_calls = seed_fake_calls(fake_sessions.with_name("cct-codex.fake"), starts.get(FAKE_TASKS[0][0], ""),
+                                     starts.get(FAKE_PLACES[0][0], ""))
         providers = agy = None
         if not args.no_providers:
             providers, agy = pv.FakeProviderManager(fixtures), pv.FakeAgyUsage(fixtures)
@@ -5805,6 +5867,7 @@ def main(argv: list[str] | None = None) -> int:
             store = pv.ProviderStore(args.providers_file)
             providers = pv.ProviderManager(store)
             agy = pv.AgyUsage(store, exe=os.path.abspath(os.path.expanduser(args.agy)) if args.agy else None)
+    calls_db = DashDB() if args.fake else db           # 픽스처의 요청은 메모리에만 둔다. --db-file 에 실제 기록이 있어도 섞이지 않는다
     app = App(
         cct=cct,
         state=state,
@@ -5829,7 +5892,10 @@ def main(argv: list[str] | None = None) -> int:
         projects=projects,
         codex_log=None if args.no_tokens else fake_calls[0] if args.fake else args.codex_log,
         codex_dir=None if args.no_tokens else fake_calls[1] if args.fake else args.codex_dir,
-        codex_db=DashDB() if args.fake else None,      # 픽스처의 요청은 메모리에만 둔다. --db-file 에 실제 기록이 있어도 섞이지 않는다
+        codex_db=calls_db if args.fake else None,
+        agy_dir=None if args.no_tokens else fake_calls[2] if args.fake else args.agy_dir,
+        callers=None if args.no_tokens else wh.Callers(calls_db, *fake_calls[3:]) if args.fake else wh.Callers(
+            db, args.call_log, Path(args.agy_dir) / "log", args.projects_dir, args.call_words),
     )
     httpd = make_server(args.bind, args.port, app)
     state.log_add("server start %s:%d%s" % (args.bind, app.port,
