@@ -37,7 +37,7 @@ uv run --script server.py --bind 127.0.0.1 --port 8790
 
 의존성은 없다. Python 3.12 이상이면 표준 라이브러리만으로 돈다.
 
-주요 옵션: `--bind`(기본 127.0.0.1) `--port`(기본 8790) `--web-dir` `--state-file` `--db-file` `--projects-dir` `--orca-dir`(기본 `~/.orca`, 없으면 건너뜀) `--no-tokens` `--cct` `--agy` `--live-file` `--fake` `--fixtures` `--fake-delay` `--log-level`.
+주요 옵션: `--bind`(기본 127.0.0.1) `--port`(기본 8790) `--web-dir` `--state-file` `--db-file` `--projects-dir` `--orca-dir`(기본 `~/.orca`, 없으면 건너뜀) `--sources-dir`(기본 `~/.local/share/cct-attribution`, 없으면 건너뜀) `--no-tokens` `--cct` `--agy` `--live-file` `--fake` `--fixtures` `--fake-delay` `--log-level`.
 
 ## 상시 실행과 테일넷 공개
 
@@ -175,7 +175,7 @@ Google Antigravity 구독 사용량은 설치된 `agy` CLI 의 `agy usage --json
 - 토큰은 stdin 으로만 cct 에 전달한다. argv·로그·응답·예외 메시지에 남지 않는다. 저장과 로깅 전에 `sk-ant-` 패턴을 마스킹한다.
 - statusline 캐시에서는 화이트리스트한 필드만 읽는다. 경로와 세션 식별자는 내보내지 않는다.
 - 상태 파일은 `~/.claude/cct-dash-state.json` (mode 600). 공개 리포 안에는 상태를 두지 않는다.
-- 히스토리·토큰 DB 는 `~/.claude/cct-dash-data.sqlite3` (mode 600). JSONL 에서는 날짜·모델·토큰 수만 뽑고 메시지 본문·경로·세션 ID 는 저장도 노출도 하지 않는다.
+- 히스토리·토큰 DB 는 `~/.claude/cct-dash-data.sqlite3` (mode 600). JSONL 에서는 시각·모델·토큰 수·세션 ID·폴더 경로·세션 제목과 브랜치를 뽑고, 메시지 본문은 저장하지 않는다. 폴더 전체 경로와 부모 세션 ID 는 DB 에만 두고 응답에 싣지 않는다.
 - 프로바이더 토큰은 `~/.claude/cct-dash-providers.json` (mode 600). access·refresh 값은 `/api/state` 응답·실행 로그·예외 메시지 어디에도 싣지 않고, 화면에는 이메일·플랜·사용률만 나간다.
 
 ## 테스트

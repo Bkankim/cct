@@ -306,7 +306,7 @@ def test_failed_orca_reader_is_logged_and_the_others_still_run(home, monkeypatch
     monkeypatch.setattr(pj.Projects, "_read_worktrees", lambda self: 1 / 0)
     p = make(home)
     assert p.db.session_parents() == {S_WORK: S_BOT} and p.place(str(home / ".orca/bots/bot-1"))["label"] == "helper"
-    assert [r.getMessage() for r in caplog.records] == ["Orca 자료 읽기 실패(<lambda>): ZeroDivisionError"]
+    assert [r.getMessage() for r in caplog.records] == ["바깥 자료 읽기 실패(<lambda>): ZeroDivisionError"]
 
 
 def test_old_row_without_path_keeps_its_folder_name(home):
@@ -330,3 +330,139 @@ def test_relative_orca_dir(home, monkeypatch, given):
     p = pj.Projects(srv.DashDB(), home=home, orca_dir=given)
     p.refresh()
     assert p.place(str(d))["label"] == "helper" and p.db.session_parents() == {S_WORK: S_BOT}
+
+
+# ---------------------------------------------------------------- 대화 기록에 없는 프록시 요청
+
+def px_line(rid: str, at: int, **kw) -> dict:
+    return {"ts": at, "label": "main", "device": "mac", "status": 200, "dur_ms": 900, "mode": "swap", "path": "/v1/messages",
+            "rid": rid, "model": "claude-known-1", "in": 100, "out": 50, "client": "cc:sdk-cli", **kw}
+
+
+def write_lines(path: Path, lines: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines), encoding="utf-8")
+    return path
+
+
+def src_line(rid: str, source: str, name: str, grade: str, bot=None, bot_grade=None, **kw) -> dict:
+    return {"key": "r:" + rid, "source": source, "source_name": name, "grade": grade, "bot": bot, "bot_grade": bot_grade, **kw}
+
+
+def test_requests_without_transcript_reach_session_bot_or_source(client, app, home, tmp_path, pricing):
+    t0 = srv.now_i() - 3600
+    d = add_bot(home, "bot-1", BOT_A, "helper")
+    root = tmp_path / "projects"
+    make_jsonl(root / "a.jsonl", [entry(iso(t0), "claude-known-1", mid="a", rid="1", sessionId=S_BOT, cwd=str(d))])
+    sessions = tmp_path / "sessions.jsonl"
+    write_sessions(sessions, [{"ts": t0, "session_id": S_BOT, "label": "main", "cwd": str(d)}])
+    log = write_lines(tmp_path / "px.jsonl", [
+        px_line("aux", t0 + 1, sid=S_BOT, client="cc:orca"),                  # 봇 세션의 보조 호출
+        px_line("kid1", t0 + 2, sid=S_CHILD, parent=S_BOT),                   # 봇이 띄운, 기록 없는 claude -p
+        px_line("kid2", t0 + 3, sid=S_WORK, parent=S_CHILD),                  # 그 자식이 다시 띄운 것
+        px_line("old1", t0 + 4), px_line("old2", t0 + 5), px_line("old3", t0 + 6), px_line("both", t0 + 7, sid=S_BOT),
+        px_line("bare", t0 + 8, client="cc-compat"), px_line("lost", t0 + 9, sid=S_CHILD[:-1] + "9")])
+    table = tmp_path / "sources" / "2026-01-01" / "attribution.jsonl"
+    table.parent.mkdir(parents=True)
+    write_lines(table, [src_line("old1", "eval", "answer check", "실측", "helper", "추정", session="secret-x"),
+                        src_line("old2", "eval", "answer check", "추정", "helper", "추정"),
+                        src_line("old3", "tidy", "notes", "실측"), src_line("both", "eval", "answer check", "추정"),
+                        src_line("not-here", "eval", "answer check", "실측"),
+                        src_line("bad1", "eval", "x", "확실"), src_line("bad2", "Bad Source!", "x", "실측"), {"key": 1}])
+    before = table.read_bytes()
+    app.projects = make(home, app.db, sessions=sessions)
+    app.projects.sources_dir = tmp_path / "sources"
+    app.sessions_file, app.proxy_log = sessions, log
+    app.scanner = srv.TokenScanner(app.db, root, projects=app.projects)
+    app.scanner.kick(force=True)
+    wait_scan(app.scanner)
+    assert app.scanner.error is None and app.db.conn.execute("SELECT COUNT(*) FROM request_sources").fetchone() == (5,)
+    app._proxy_tick()
+    st, body = client.get("/api/account?label=main&days=7")
+    assert st == 200
+    rows = {p["project"]: p for p in body["projects"]}
+    assert {k: (v["requests"], {g: round(c, 9) for g, c in v["grades"].items()}) for k, v in rows.items()} == {
+        "helper": (3, {}), "helper, " + pj.HEADLESS: (2, {}),
+        "answer check": (2, {"실측": ONE, "추정": ONE}), "notes": (1, {"실측": ONE}),
+        pj.NO_LOG + " · Claude 호환(gjc 등)": (1, {"모름": ONE}), pj.NO_LOG + " · Claude CLI -p": (1, {"모름": ONE})}
+    # 출처가 실측이어도 봇의 등급은 추정으로 따로 간다
+    assert [(c["bot"], c["grade"]) for c in rows["answer check"]["callers"]] == [("helper", "추정")]
+    assert body["summary"]["requests"] == 10 == sum(p["requests"] for p in body["projects"])
+    ses = {s["session"]: s for s in body["sessions"]}
+    assert ses[S_BOT]["requests"] == 3 and S_CHILD not in ses                 # 짧은 호출은 줄을 늘리지 않는다
+    st, one = client.get("/api/account?label=main&days=7&session=" + S_BOT)
+    assert [r["at"] for r in one["requests"]] == [t0, t0 + 1, t0 + 7]         # 세션 표의 요청 수와 같다
+    text = json.dumps(body, ensure_ascii=False)
+    assert str(home) not in text and "secret-x" not in text and S_CHILD not in text
+    assert table.read_bytes() == before and sorted(p.name for p in table.parent.iterdir()) == ["attribution.jsonl"]
+
+
+ONE = round((100 * 3.0 + 50 * 15.0) / 1e6, 9)
+
+
+def test_source_table_is_read_once_replaced_when_changed_and_kept_when_gone(home, tmp_path, monkeypatch):
+    f = tmp_path / "s" / "one" / "attribution.jsonl"
+    f.parent.mkdir(parents=True)
+    write_lines(f, [src_line("a", "eval", "check", "실측"), src_line("b", "eval", "check", "추정")])
+    p = pj.Projects(srv.DashDB(), home=home, sources_dir=tmp_path / "s")
+    stored = lambda: p.db.conn.execute("SELECT uniq, grade FROM request_sources ORDER BY uniq").fetchall()
+    p.refresh()
+    assert stored() == [("r:a", "실측"), ("r:b", "추정")]
+    calls = []
+    real = p.db.request_sources_put
+    monkeypatch.setattr(p.db, "request_sources_put", lambda *a: (calls.append(a), real(*a)))
+    p.refresh()
+    assert calls == []                                                        # 안 바뀐 파일은 다시 읽지 않는다
+    write_lines(f, [src_line("b", "eval", "check", "실측"), src_line("cc", "eval", "check", "모름")])
+    p.refresh()
+    assert len(calls) == 1 and stored() == [("r:b", "실측"), ("r:cc", "모름")]
+    f.unlink()
+    p.refresh()
+    assert stored() == [("r:b", "실측"), ("r:cc", "모름")]
+
+
+def test_old_log_lines_and_old_db_still_work(tmp_path):
+    """다른 기기의 옛 프록시는 sid·parent 없이 적는다. 옛 DB 는 칸을 더하고 로그를 다시 읽어 채운다."""
+    old = [px_line("x1", 100), px_line("x2", 101, dur_ms=None, client=None, device="pc-1")]
+    for line in old:
+        assert srv.proxy_row(line)[-2:] == (None, None)
+    path = tmp_path / "db.sqlite3"
+    db = srv.DashDB(path)
+    log = write_lines(tmp_path / "px.jsonl", old)
+    assert srv.proxy_ingest(db, log) == 2
+    with db.conn:
+        for col in ("sid", "parent"):
+            db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN " + col)
+    db.close()
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(px_line("x3", 102, sid=S_CHILD, parent=S_BOT)) + "\n")
+        fh.write(json.dumps(px_line("x4", 103, sid="../etc", parent=5)) + "\n")
+    db = srv.DashDB(path)
+    srv.proxy_ingest(db, log)
+    assert db.conn.execute("SELECT rid, device, sid, parent FROM proxy_requests ORDER BY rid").fetchall() == [
+        ("x1", "mac", None, None), ("x2", "pc-1", None, None), ("x3", "mac", S_CHILD, S_BOT), ("x4", "mac", None, None)]
+    assert db.session_parents() == {S_CHILD: S_BOT}
+
+
+def test_dispatch_record_wins_over_proxy_parent():
+    db = srv.DashDB()
+    db.session_links_put([(S_WORK, S_BOT, "orca"), (S_CHILD, "orca:" + O_BOT, "prompt")])
+    db.links_changed = False
+    db.session_links_put([(S_WORK, S_CHILD, "proxy"), (S_WORK, S_BOT, "orca")])
+    assert db.session_parents()[S_WORK] == S_BOT and not db.links_changed     # 같은 값이면 이름 캐시를 비우지 않는다
+    db.session_links_put([(S_CHILD, S_BOT, "proxy")])
+    assert db.session_parents()[S_CHILD] == S_BOT and db.links_changed
+
+
+def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
+    rows = [{"project": "answer check", "cost": 5.0, "bots": [], "grades": {"추정": 2.0, "실측": 3.0},
+             "callers": [{"bot": "helper", "grade": "추정", "cost": 5.0}]},
+            {"project": "notes", "cost": 1.0, "bots": [], "grades": {"실측": 1.0},
+             "callers": [{"bot": b, "grade": g, "cost": 1.0} for b, g in
+                         (("a", "실측"), ("b", "실측"), ("b", "추정"), ("c", "모름"), ("d", "실측"))]},
+            {"project": "x", "cost": 4.0, "bots": [], "grades": {"모름": 4.0}, "callers": []},
+            {"project": "plain", "cost": 9.0, "bots": [], "grades": {}, "callers": []}]
+    out = run_mode(tmp_path, {"projects": rows}, "projects")["all"]
+    assert "대화 기록에 없는 요청 $10.00의 출처: 실측 $4.00 · 추정 $2.00 · 모름 $4.00" in out
+    assert "실측 $3.00 · 추정 $2.00 · 부른 봇 helper(추정)" in out
+    assert "실측 $1.00 · 부른 봇 a, b(일부 추정), c(추정) 외 1" in out
+    assert "대화 기록에 없는 요청" not in run_mode(tmp_path, {"projects": rows[3:]}, "projects")["all"]

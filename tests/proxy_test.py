@@ -804,6 +804,59 @@ def test_log_records_client_kind_not_raw_ua(env, up):
     line = wait_until(lambda: read_log(env.tmp / "mac-log.jsonl"))[-1]
     raw = (env.tmp / "mac-log.jsonl").read_text()
     assert line["client"] == "cc:orca"
-    assert "9.9.9" not in raw and "sess-secret-1" not in raw
+    assert "9.9.9" not in raw and "sess-secret-1" not in raw and "sid" not in line      # UUID 모양이 아닌 값은 버린다
     assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "Bad Value!"}).get("client") is None
     assert cp.RequestLog.clean({"ts": 1, "label": "a", "client": "cc:orca"})["client"] == "cc:orca"
+
+
+SID = "10000000-0000-4000-8000-000000000001"
+PARENT = "10000000-0000-4000-8000-000000000002"
+
+
+def test_split_parent_table():
+    sp = cp.split_parent
+    assert sp(f"/_cct/from/{PARENT}/v1/messages?beta=true") == ("/v1/messages?beta=true", PARENT)
+    assert sp(f"/_cct/from/{PARENT}/_cct/pass/v1/messages") == ("/_cct/pass/v1/messages", PARENT)
+    assert sp("/v1/messages") == ("/v1/messages", None)
+    for bad in (f"/_cct/from/{PARENT}", "/_cct/from/x/v1/messages", "/_cct/from/", f"/_cct/from/{PARENT.upper()[:-1]}G/v1"):
+        assert sp(bad) == (bad, None)
+
+
+def test_session_and_parent_are_logged_and_never_sent_upstream(env, up):
+    m = env.master(up)
+    assert "from" in health(m["port"])["caps"]
+    mine = {"x-claude-code-session-id": SID, "User-Agent": "claude-cli/9.9.9 (external, sdk-cli)",
+            "X-Custom": "user value"}
+    r, _ = call(m["port"], path=f"/_cct/from/{PARENT}/v1/messages?beta=true", headers=mine)
+    assert r.status == 200
+    call(m["port"], headers=mine)                                             # 부모 표시가 없는 요청
+    call(m["port"], path=f"/_cct/from/{SID}/v1/messages", headers=mine)       # 자기 자신은 부모가 아니다
+    r, _ = call(m["port"], path=f"/_cct/from/{PARENT}/_cct/pass/v1/messages", headers=mine)
+    assert r.status == 200
+    log = wait_until(lambda: (lambda x: x if len(x) == 4 else None)(read_log(env.tmp / "mac-log.jsonl")))
+    assert [(x.get("sid"), x.get("parent"), x["path"], x["mode"]) for x in log] == [
+        (SID, PARENT, "/v1/messages", "swap"), (SID, None, "/v1/messages", "swap"),
+        (SID, None, "/v1/messages", "swap"), (SID, PARENT, "/v1/messages", "pass")]
+    assert [x["path"] for x in up.requests] == ["/v1/messages?beta=true"] * 2 + ["/v1/messages"] * 2
+    for rec in up.requests:                                                   # 부모는 경로, 헤더, 본문 어디에도 없다
+        assert PARENT not in json.dumps([rec["path"], rec["headers"]]) and PARENT.encode() not in rec["body"]
+        assert "_cct" not in rec["path"] and rec["headers"]["X-Custom"] == "user value"
+
+
+def test_malformed_parent_path_is_404_and_not_forwarded(env, up):
+    m = env.master(up)
+    for bad in ("/_cct/from/nope/v1/messages", f"/_cct/from/{PARENT}"):
+        assert call(m["port"], path=bad)[0].status == 404
+    assert up.requests == []
+    r, data = call(m["port"], path=f"/_cct/from/{PARENT}/_cct/healthz", method="GET")
+    assert r.status == 200 and json.loads(data)["ok"]                         # 상태 확인도 같은 base URL 로 된다
+
+
+def test_remote_ships_session_and_parent(env, up):
+    m = env.master(up)
+    w = env.remote(up, m["mport"], "win-a")
+    call(w["port"], path=f"/_cct/from/{PARENT}/v1/messages", headers={"x-claude-code-session-id": SID})
+    got = wait_until(lambda: [x for x in read_log(env.tmp / "mac-log.jsonl") if x["device"] == "win-a"], timeout=20)
+    assert (got[0]["sid"], got[0]["parent"]) == (SID, PARENT)
+    clean = cp.RequestLog.clean({"ts": 1, "label": "a", "sid": "x", "parent": "../../etc"})
+    assert clean == {"ts": 1, "label": "a"}

@@ -37,6 +37,10 @@ GONE = " (지워짐)"
 TEMP_LABEL = "임시 폴더"
 NO_FOLDER = "폴더 기록 없음"
 NO_LOG = "대화 기록 없음"
+GRADES = ("실측", "추정", "모름")        # 출처표의 근거 등급
+GRADE_UNKNOWN = GRADES[2]
+SOURCE_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+REQUEST_RE = re.compile(r"^[rn]:[A-Za-z0-9_-]{1,80}$")
 
 
 def clean_name(raw: Any) -> str | None:
@@ -47,6 +51,23 @@ def clean_name(raw: Any) -> str | None:
     return " ".join(name.split())[:NAME_MAX] or None
 
 
+def _source_row(line: str) -> tuple | None:
+    """출처표 한 줄 -> (uniq, source, name, grade, bot, bot_grade). 형식이 어긋나면 None."""
+    try:
+        d = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    uniq, source, name, grade = d.get("key"), d.get("source"), clean_name(d.get("source_name")), d.get("grade")
+    if not (isinstance(uniq, str) and REQUEST_RE.match(uniq) and isinstance(source, str) and SOURCE_RE.match(source)
+            and name and grade in GRADES):
+        return None
+    bot = clean_name(d.get("bot"))
+    bot_grade = d.get("bot_grade") if d.get("bot_grade") in GRADES else GRADE_UNKNOWN
+    return uniq, source, name, grade, bot, bot_grade if bot else None
+
+
 class Place(dict):
     """한 폴더의 뜻: kind(bot|workspace|repo|dir|temp|none), key(묶음 키), label(표시), task, hint(겹칠 때 덧붙임)."""
 
@@ -55,8 +76,9 @@ class Projects:
     """DashDB 의 표(bots, places, session_links)를 읽고 채우며 이름을 푼다."""
 
     def __init__(self, db: Any, home: str | Path | None = None, orca_dir: str | Path | None = None,
-                 sessions_file: str | Path | None = None):
+                 sessions_file: str | Path | None = None, sources_dir: str | Path | None = None):
         self.db = db
+        self.sources_dir = Path(sources_dir).expanduser() if sources_dir else None
         self.home = str(Path(home).expanduser() if home else Path.home()).rstrip("/")
         self.orca = Path(orca_dir).expanduser().absolute() if orca_dir else None
         if self.orca is not None and ".." in self.orca.parts:
@@ -84,16 +106,42 @@ class Projects:
             self._cache: dict[tuple, Place] = {}
 
     def refresh(self) -> None:
-        """Orca 파일을 다시 읽어 DB 에 남긴다. 스캔 스레드에서 부른다."""
+        """Orca 파일과 출처표를 다시 읽어 DB 에 남긴다. 스캔 스레드에서 부른다."""
+        readers = [self._read_sources]
         if self.orca is not None and self.orca.is_dir():
-            for read in (self._read_bots, self._read_worktrees, self._read_dispatches):
-                try:
-                    read()
-                except Exception as exc:       # 남의 파일이라 무엇이 들어 있을지 모른다 - 나머지는 계속 읽는다
-                    log.warning("Orca 자료 읽기 실패(%s): %s", read.__name__.removeprefix("_read_"), type(exc).__name__)
+            readers += [self._read_bots, self._read_worktrees, self._read_dispatches]
+        for read in readers:
+            try:
+                read()
+            except Exception as exc:           # 남의 파일이라 무엇이 들어 있을지 모른다 - 나머지는 계속 읽는다
+                log.warning("바깥 자료 읽기 실패(%s): %s", read.__name__.removeprefix("_read_"), type(exc).__name__)
         with self._lock:
             self._git = {k: v for k, v in self._git.items() if v}     # 못 찾은 폴더는 다시 본다
         self.reload()
+
+    def _read_sources(self) -> None:
+        """대화 기록에 없는 요청의 출처표 <폴더>/<이름>/attribution.jsonl. 바뀐 파일만 다시 읽고, 폴더는 고치지 않는다.
+
+        한 줄에 요청 하나: key(= proxy_requests.uniq), source, source_name, grade, bot, bot_grade. 다른 칸은 보지 않는다.
+        파일이 없어져도 읽어 둔 것은 남는다.
+        """
+        if self.sources_dir is None:
+            return
+        for f in sorted(self.sources_dir.glob("*/attribution.jsonl")):
+            st = f.stat()
+            sig, name = "%d:%d" % (st.st_mtime_ns, st.st_size), f.parent.name
+            if self.db.meta_get("request_sources:" + name) == sig:
+                continue
+            rows, bad = [], 0
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    row = _source_row(line)
+                    if row:
+                        rows.append(row)
+                    else:
+                        bad += 1
+            self.db.request_sources_put(name, rows, ("request_sources:" + name, sig))
+            log.info("출처표 %s: %d줄 적재, %d줄 버림", name, len(rows), bad)
 
     def _read_bots(self) -> None:
         rows, now = [], int(time.time())
