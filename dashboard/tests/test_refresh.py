@@ -93,6 +93,9 @@ def test_failed_probe_keeps_value_measured_after_it_left(app):
     late = {**ok(**{"5h": window(0.5, now + 100)}), "source": "proxy"}
     assert app.state.observe("main", late, now - 1, partial=True) is None
     assert app.state.account("main")["usage"]["state"] == "no_response"
+    # 새 헤더와 함께 왔어도, 고른 값이 실패보다 먼저 잰 것이면 마찬가지다
+    late["windows"]["5h"]["at"] = now - 1
+    assert app.state.observe("main", late, now + 1, partial=True) is None
 
 
 def test_older_header_does_not_revive_a_closed_window(app):
@@ -290,12 +293,22 @@ def test_finished_accounts_show_while_one_is_still_waiting(client, app):
     assert len([c for c in calls_of(app, "usage") if "alt2" in c["args"]]) == 1
 
 
-def test_request_that_chose_before_another_finished_does_not_ask_again(app):
-    # 두 요청이 함께 "물을 계정"으로 골랐고, 한쪽이 다 물은 뒤에야 다른 쪽이 시작한다
-    first, second = app._triage(["main"])[0], app._triage(["main"])[0]
-    assert first == second == ["main"]
-    app._run_refresh(first)
-    assert app._start_refresh(second) == {} and len(calls_of(app, "usage")) == 1
+def test_choosing_and_starting_are_one_step(app):
+    # 물을 계정으로 고른 뒤 멈칫하는 사이 다른 요청이 그 계정을 다 물어도 또 묻지 않는다
+    real, others = app._triage, []
+
+    def triage(labels, direct=False):
+        got = real(labels, direct)
+        if not others:
+            others.append(threading.Thread(target=lambda: [j.result() for j in app._refresh(labels)[0].values()]))
+            others[0].start()
+            others[0].join(0.3)
+        return got
+    app._triage = triage
+    for job in app._refresh(["main"])[0].values():
+        job.result()
+    others[0].join(5)
+    assert until(lambda: not app.refreshing) and len(calls_of(app, "usage")) == 1
 
 
 def test_switch_during_refresh_keeps_both(client, app):

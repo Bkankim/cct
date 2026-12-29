@@ -3030,8 +3030,8 @@ class State:
                 seen[key] = w
             new = {k: {"at": at, **w} if isinstance(w, dict) else w for k, w in (usage.get("windows") or {}).items()}
             if partial:
-                if old and old.get("state") != "ok" and usage_at > at:
-                    return None                      # 그 뒤의 조회가 실패했다 - 더 옛 값이 실패를 가리지 않는다
+                if old and old.get("state") != "ok":     # 실패한 조회보다 먼저 잰 값이 실패를 가리지 않는다
+                    new = {k: w for k, w in new.items() if w["at"] >= usage_at}
                 # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
                 whole = acc.get("full_at", 0 if old.get("source") else usage_at)
                 # 같은 초에 잰 둘은 나중에 온 것을 쓴다. 값까지 같으면 바뀐 것이 없다
@@ -3346,7 +3346,7 @@ class App:
         self._probe_failed: set[str] = set()        # 마지막 프로브가 실패한 라벨
         self.refresh_started_at: int | None = None
         self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
-        self._refresh_lock = threading.Lock()       # _running 을 고칠 때
+        self._refresh_lock = threading.RLock()      # _running 을 고칠 때
         self._proxy_lock = threading.Lock()         # 프록시 기록 적재는 한 번에 하나(읽은 자리를 DB 에 적는다)
         self._pushed_at = 0.0                       # 프록시 값으로 화면을 마지막으로 깨운 시각(단조)
         self._hist_seen: dict[str, tuple] = {}      # 라벨 -> 히스토리에 마지막으로 적은 프록시 값 (시각, 값)
@@ -3431,7 +3431,8 @@ class App:
                 continue
             try:
                 labels = [e["label"] for e in self.snapshot()[2] if e["has_token"]]
-                self._run_refresh(self._triage(labels)[0])     # 방금 재었거나 토큰이 무효인 라벨은 쏘지 않는다
+                for job in self._refresh(labels)[0].values():     # 방금 재었거나 토큰이 무효인 라벨은 쏘지 않는다
+                    job.result()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("자동갱신 실패: %s", type(exc).__name__)
             finally:
@@ -3836,6 +3837,12 @@ class App:
         jobs = self._start_refresh(labels)
         return [label for label, job in jobs.items() if job.result()]
 
+    def _refresh(self, labels: list[str], direct: bool = False) -> tuple[dict[str, Future], tuple]:
+        """물을 계정을 고르고 바로 시작한다. 한 잠금 안이라, 고른 뒤 다른 요청이 먼저 다 물은 계정을 또 묻지 않는다."""
+        with self._refresh_lock:
+            picked = self._triage(labels, direct)
+            return self._start_refresh(picked[0]), picked
+
     def _start_refresh(self, labels: list[str]) -> dict[str, Future]:
         """수집을 뒤에서 시작만 하고 바로 돌아온다. 이미 도는 라벨은 빼고, 시작한 라벨을 돌려준다.
 
@@ -3843,9 +3850,7 @@ class App:
         결과나 다음 갱신을 막지 않는다. 화면은 state 의 refreshing_labels 로 어느 카드가 도는 중인지 본다.
         """
         with self._refresh_lock:
-            # 고른 뒤 여기 오기까지 다른 요청이 같은 계정을 다 물었을 수 있다 - 쉬는 시간도 잠금 안에서 다시 본다
-            mine = {label: object() for label in labels if label not in self._running
-                    and time.time() - self._last_probe.get(label, 0.0) >= COOLDOWN_SEC}
+            mine = {label: object() for label in labels if label not in self._running}
             if mine and not self._running:
                 self.refresh_started_at = now_i()
             self._running.update(mine)
@@ -3970,13 +3975,12 @@ class App:
         if not targets:
             return self._err(409, "no_token", "프로브할 계정이 없습니다")
         self._proxy_tick(entries, wait=0.3)           # 방금 끝난 요청의 헤더까지 읽고 판단한다
-        ask, cool, live, held = self._triage(targets, direct=not body.get("all"))
+        jobs, (ask, cool, live, held) = self._refresh(targets, direct=not body.get("all"))
         if not (ask or live or held):
             return self._err(429, "too_soon",
                              "최근 %d초 안에 프로브했습니다 (%s)" % (COOLDOWN_SEC, ", ".join(cool)))
-        started = bool(self._start_refresh(ask))
         # done: 물을 것이 없어 이 응답의 값이 곧 결과다. started 가 거짓이고 done 도 아니면 이미 도는 갱신과 겹친 것이다
-        return self._ok({"started": started, "done": not ask, "refreshing": self.refreshing,
+        return self._ok({"started": bool(jobs), "done": not ask, "refreshing": self.refreshing,
                          "targets": ask, "skipped": cool, "live": live, "held": held}, snap)
 
     def api_check(self, body: dict) -> tuple[int, dict]:
