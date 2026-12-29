@@ -342,7 +342,7 @@ def test_split_legend_leaves_out_zero_percent(tmp_path):
     bar, legend = some.split('class="split-lg"')
     assert "laptop 1% 미만" in bar and "그 외 1% 미만" in bar     # 막대에는 남는다
     assert "mac <b>12%</b>" in legend and "laptop" not in legend and "그 외" not in legend
-    assert "laptop <b>1% 미만</b>" in none and "mac <b>" not in none     # 전부 작으면 가장 큰 것 하나
+    assert "laptop 1% 미만" in none and "split-lg" not in none     # 전부 작으면 범례가 없다
     assert "<b>0%</b>" not in some + none
 
 
@@ -411,6 +411,8 @@ def test_gpt_card_with_other_windows(tmp_path):
     assert "해당 없음 (주간 한도만)" in five and "%</span>" not in five and "37%" in seven
     month = body({"30d": {"used_pct": 12, "reset_at": reset}})
     assert "30d" in month and "12%" in month and "5h" not in month and "7d" not in month
+    both = body({"1d": {"used_pct": 5, "reset_at": reset}, "7d": {"used_pct": 37, "reset_at": reset}})
+    assert "1d" in both and "7d" in both and "주간 한도만" not in both     # 다른 한도가 함께 있다
 
 
 def test_external_estimate_spreads_over_buckets(tmp_path):

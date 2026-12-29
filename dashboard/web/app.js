@@ -595,10 +595,10 @@ function provCard(p){
   var body, gpt = provKind(p)==='openai';
   if(gpt){
     var others = Object.keys(w).filter(function(k){ return k!=='5h' && k!=='7d'; });   // 처음 보는 길이의 창도 그 이름으로 보인다
-    var known = w['5h'] || w['7d'] || !others.length;
-    body = (!known ? '' : (w['5h'] || !w['7d'] ? metric('5h', provWin(w['5h']), false, 'p:'+p.id+':5h') : naMetric('5h', '해당 없음 (주간 한도만)', false))
-                        + metric('7d', provWin(w['7d']), true, 'p:'+p.id+':7d'))
-         + others.map(function(k){ return metric(esc(k), provWin(w[k]), true, 'p:'+p.id+':'+k); }).join('');
+    body = others.map(function(k){ return metric(esc(k), provWin(w[k]), true, 'p:'+p.id+':'+k); }).join('');
+    if(w['7d'] || !others.length) body = metric('7d', provWin(w['7d']), true, 'p:'+p.id+':7d') + body;
+    if(w['5h'] || !others.length) body = (w['5h'] || !w['7d'] ? metric('5h', provWin(w['5h']), false, 'p:'+p.id+':5h')
+                                                              : naMetric('5h', '해당 없음 (주간 한도만)', false)) + body;
   } else {
     body = metric('wk', provWin(w['weekly']), true, 'p:'+p.id+':wk');
     if(u && u.products && u.products.length){
@@ -1581,14 +1581,12 @@ function splitBar(parts, other, peak, cls, x){
   var segs = rows.map(function(r){
     return '<i class="'+(r.ext ? 'ext' : '')+'" style="width:'+Math.min(100, r.v)+'%;'+segStyle(r)+'" title="'+esc(name(r))+' '+num(r)+'"></i>';
   }).join('');
-  // 반올림해 0% 인 몫은 막대에만 남긴다. 전부 그렇다면 가장 큰 하나는 적는다
-  var big = rows.filter(function(r){ return Math.round(r.v) > 0; });
-  if(!big.length) big = [rows.reduce(function(a, b){ return b.v > a.v ? b : a; })];
-  var legend = big.map(function(r){
-    return '<span><i class="'+(r.ext ? 'ext' : '')+'" style="'+segStyle(r)+'"></i>'+esc(name(r))+' <b>'+num(r)+'</b></span>';
+  // 반올림해 0% 인 몫은 막대(툴팁)에만 남긴다
+  var legend = rows.filter(function(r){ return Math.round(r.v) > 0; }).map(function(r){
+    return '<span><i class="'+(r.ext ? 'ext' : '')+'" style="'+segStyle(r)+'"></i>'+esc(name(r))+' <b>'+Math.round(r.v)+'%</b></span>';
   }).join('');
   if((other === null || other === undefined) && !rows.some(function(r){ return r.unknown; })) legend += '<span class="dim" title="세션 기록(훅) 시작 전 구간이거나, 1%당 토큰을 잡을 끝난 창이 아직 없음(7일 창은 첫 주)">그 외 미상</span>';
-  return '<div class="split '+(cls||'')+'"><div class="split-bar">'+segs+'</div><div class="split-lg">'+legend+'</div></div>';
+  return '<div class="split '+(cls||'')+'"><div class="split-bar">'+segs+'</div>'+(legend ? '<div class="split-lg">'+legend+'</div>' : '')+'</div>';
 }
 // 외부 서비스 계정 지정(cct svc-ls, 오프라인). 서비스마다 상단 버튼 하나. 토큰은 오지 않는다.
 var SVC = [];
