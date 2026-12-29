@@ -13,6 +13,9 @@
   - What could not be read is shown as "못 읽음", and requests without a token count as "토큰 기록 없음", not as zero.
   - New file `dashboard/calls.py` (keep it next to `server.py`), new options `--codex-log` and `--codex-dir`;
     `--no-tokens` turns this off too.
+- **Dashboard: the per-project panel starts with the bars.** The line under its title that added up requests with no
+  transcript by evidence grade is gone. The small text under each bar (calling bot, task name, amounts per grade)
+  and the server responses are unchanged.
 - **Dashboard: much faster, and it says when a value is old.** Usage is folded into 15-minute cells in memory and only
   the cells a write touched are read again; finished responses are kept and answered with 304 while nothing changed.
   Measured on one machine with 480k transcript rows and 315k proxy rows (median): the largest account detail went from 2,771 ms to
