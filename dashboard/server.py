@@ -4449,7 +4449,8 @@ class App:
         raw = (query.get("top") or [""])[0]
         if not raw:
             return 0
-        return int(raw) if re.fullmatch("[0-9]{1,4}", raw) and 1 <= int(raw) <= 1000 else None
+        n = raw.lstrip("0")                    # 아주 긴 숫자는 int() 가 예외를 낸다
+        return int(n) if re.fullmatch("[0-9]{1,4}", n) and int(n) <= 1000 else None
 
     def api_calls(self, query: dict) -> tuple[int, dict]:
         """구독 프로바이더 호출 기록. provider 가 없으면 카드마다의 합계, 있으면 그 카드의 프로젝트별, 모델별 표."""

@@ -186,6 +186,22 @@ def test_calls_follow_the_session_that_made_them(w):
     assert bot["agy"]["cost"] > 0 and not bot["guessed"] and v["unknown"]["agy"]["cost"] == pytest.approx(2 * bot["agy"]["cost"])
 
 
+def test_a_caller_in_a_plain_folder_is_not_unknown(w):
+    """작업공간도 봇도 아닌 폴더의 세션이 불렀으면 모름이 아니라 "작업공간과 봇 밖"이다. 시각으로 이었으면 추정이다."""
+    c = Claude(w)
+    child = c.proxied(sid="h1", parent=HOME_SID)
+    w.hooks.write_text(w.hooks.read_text() + json.dumps({"session_id": HOME_SID + "x", "cwd": "/work/notes"}) + "\n")
+    t0 = NOW - 5 * HOUR
+    w.shim(t0, HOME_SID, 77, tool="agy", conv=1)              # 실측
+    w.talk(1, {}, at=t0 + 2)
+    w.talk(2, {}, at=t0 + 3000)
+    w.bash(t0 + 2995, HOME_SID + "x", "agy -p hi")            # 추정
+    v = check_sums(opened(w), 7)
+    r = row(v, "out")
+    assert r["claude"]["cost"] == pytest.approx(child) and v["unknown"] is None
+    assert r["agy"]["cost"] > 0 and r["guessed"] == r["agy"]["guessed"] == pytest.approx(r["agy"]["cost"] / 2)
+
+
 def test_models_without_a_price_show_tokens_only(w):
     c = Claude(w)
     c.said(WORK_SID, "/work/orca/workspaces/shop/otter", None, model="claude-odd-1", tokens=700)
@@ -249,7 +265,7 @@ def test_top_cuts_lines_but_not_totals(w):
     full, cut = work(a), work(a, top=3)
     assert cut["rows"] == full["rows"][:3] and len(full["rows"]) == cut["rows_total"] == 8
     assert (cut["total"], cut["unknown"]) == (full["total"], full["unknown"]) and full["total"]["cost"] == 136.0
-    assert {a.api_work(q)[0] for q in ({"top": ["0"]}, {"top": ["²"]}, {"top": ["9" * 5000]}, {"days": ["x"]})} == {400}
+    assert {a.api_work(q)[0] for q in ({"top": ["0"]}, {"top": ["²"]}, {"top": ["9" * 5000]}, {"top": ["1001"]}, {"days": ["x"]})} == {400}
 
 
 # ---------------------------------------------------------------- 임의의 기록: 세로 합, 바뀐 곳만 고친 값

@@ -402,8 +402,8 @@ class Projects:
         return own
 
     def work(self, session: str | None, cwd: str | None = None, at: int | None = None, folder: str | None = None,
-             start: str | None = None, parent: str | None = None) -> tuple[Place | None, Place | None, Place]:
-        """메시지 1건을 맡은 작업: (작업공간이나 봇, 띄운 봇, 자기 자리).
+             start: str | None = None, parent: str | None = None) -> tuple[Place | None, Place | None, Place, bool]:
+        """메시지 1건을 맡은 작업: (작업공간이나 봇, 띄운 봇, 자기 자리, 자기나 부른 세션의 폴더를 하나라도 아는가).
 
         자기 자리가 작업공간도 봇도 아니면 부른 세션을 거슬러 처음 만난 작업공간이나 봇이다. 끝까지 없으면 None.
         """
@@ -414,15 +414,16 @@ class Projects:
             if hit is None:
                 own = self._own(cwd, at, folder, start)
                 line = own if own["kind"] in ("bot", "workspace") else None
-                bot = own if own["kind"] == "bot" else None
+                bot, known = own if own["kind"] == "bot" else None, own["kind"] not in ("temp", "none")
                 for sid in () if bot else self._ancestors(parent or self.parent_of(session, start)):
                     up = self.place(self.start_of(sid), at)
+                    known = known or up["kind"] not in ("temp", "none")
                     if up["kind"] in ("bot", "workspace"):
                         line = line or up
                         if up["kind"] == "bot":
                             bot = up
                             break
-                hit = self._cache[key] = (line, bot, own)
+                hit = self._cache[key] = (line, bot, own, known)
             return hit
 
     def bot_named(self, name: str, at: int | None = None) -> Place:

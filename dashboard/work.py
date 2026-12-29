@@ -6,7 +6,7 @@
 줄은 넷 중 하나다.
 - work: 작업공간. 자기 폴더가 작업공간이거나, 부른 세션을 거슬러 올라가 처음 만난 곳이 작업공간이다
 - bot: 봇이 작업공간 밖에서 쓴 것. 봇마다 하나다
-- out: 폴더나 서비스는 알지만 작업공간도 봇도 아닌 것. 하나로 모은다
+- out: 자기나 부른 세션의 폴더, 서비스는 알지만 작업공간도 봇도 아닌 것. 하나로 모은다
 - unknown: 폴더도 부른 이도 모르는 것. 나눠 넣지 않고 따로 한 줄로 낸다
 """
 
@@ -23,7 +23,7 @@ def _spot(line: dict | None, bot: dict | None, grade: str = MEASURED, guessed: b
     """(줄: 종류, 키, 작업 이름, 자리), (봇: 키, 이름, 덧붙임) | None, 봇의 등급, 이 줄에 넣은 근거가 추정인가."""
     who = (bot["key"], bot["label"], bot.get("hint")) if bot else None
     if line is None:
-        return (OUT if known else UNKNOWN, "", None, None), None, None, False
+        return (OUT if known else UNKNOWN, "", None, None), None, None, guessed and known
     if line["kind"] == "bot":
         return (BOT, line["key"], None, None), who, grade, guessed
     return (WORK, line["key"], line.get("task"), line["label"]), who, grade, guessed
@@ -40,25 +40,24 @@ class Works:
     def _claude(self, key: Any, at: int) -> tuple:
         projects, first = self.projects, self.cells.first_cwd
         if key.call is None:
-            line, bot, own = projects.work(key.session, key.cwd, at, folder=key.project, start=first(key.session))
-            return _spot(line, bot, known=own["kind"] in ("repo", "dir") or key.origin[0] == "svc")
+            line, bot, _own, known = projects.work(key.session, key.cwd, at, folder=key.project, start=first(key.session))
+            return _spot(line, bot, known=known or key.origin[0] == "svc")
         sid, parent, source, _name, _grade, name, grade = key.call
-        line, bot, own = projects.work(sid, None, at, start=first(sid), parent=parent)
+        line, bot, _own, known = projects.work(sid, None, at, start=first(sid), parent=parent)
         if bot is None and source and name and grade in (MEASURED, GUESSED):
             bot = projects.bot_named(name, at)                     # 출처표는 봇까지만 안다. 어느 작업인지는 적혀 있지 않다
             return _spot(line or bot, bot, grade, line is None and grade == GUESSED)
-        return _spot(line, bot, known=own["kind"] in ("repo", "dir"))
+        return _spot(line, bot, known=known)
 
     def _call(self, conv: str, at: int) -> tuple:
         sid, cwd, who = self.calls.where(conv)
-        line, bot, own = self.projects.work(sid, cwd, at, start=cwd)
-        known = own["kind"] in ("repo", "dir")
+        line, bot, own, known = self.projects.work(sid, cwd, at, start=cwd)
         if who is None or own["kind"] == "bot" or sid and self.projects.parent_of(sid, cwd):
             return _spot(line, bot, known=known)               # 폴더나 Orca 의 기록이 말해 준다
         parent, grade = who
-        up, bot, _own = self.projects.work(sid, cwd, at, start=cwd, parent=parent)
+        up, bot, _own, near = self.projects.work(sid, cwd, at, start=cwd, parent=parent)
         # 폴더가 작업공간이면 금액의 자리는 실측이고, 띄운 봇만 부른 세션의 등급을 따른다
-        return _spot(line or up, bot, grade, line is None and grade == GUESSED, known)
+        return _spot(line or up, bot, grade, grade == GUESSED and line is None and (up is not None or not known), near)
 
     # -- 모으기
     def _split(self, usage: Any, since: int, until: int, spot: Callable[[int, int], tuple]) -> Iterable[tuple]:
