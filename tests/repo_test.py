@@ -20,7 +20,6 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-TEXT_SUFFIXES = {".md", ".sh", ".py", ".js", ".css", ".html", ".json", ".ndjson", ".txt", ".yml", ".plist"}
 CI = ".github/workflows/test.yml"
 
 
@@ -29,16 +28,17 @@ def read(root: Path, name: str) -> str:
 
 
 def tracked(root: Path) -> list[str]:
-    """git 이 아는 파일과 아직 더하지 않은 새 파일(무시 목록 제외). 사본(.git 없음)은 있는 파일 전부."""
+    """git 이 추적하는 파일. 사본(.git 없음)은 있는 파일 전부. -z 가 없으면 한글 이름이 따옴표로 묶여 빠진다."""
     if (root / ".git").exists():
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-co", "--exclude-standard"],
-                             capture_output=True, text=True, check=True).stdout.splitlines()
-        return [n for n in out if (root / n).is_file()]
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True).stdout
+        return [n for n in out.split("\0") if n and (root / n).is_file()]
     return [str(p.relative_to(root)) for p in sorted(root.rglob("*")) if p.is_file()]
 
 
 def texts(root: Path) -> list[tuple[str, str]]:
-    return [(n, read(root, n)) for n in tracked(root) if Path(n).suffix in TEXT_SUFFIXES]
+    """글 파일 전부. 확장자로 고르지 않고 이진 파일(널 바이트)만 뺀다."""
+    raw = [(n, (root / n).read_bytes()) for n in tracked(root)]
+    return [(n, b.decode("utf-8", "replace")) for n, b in raw if b"\0" not in b]
 
 
 def code_blocks(text: str) -> list[list[str]]:
@@ -55,7 +55,7 @@ def code_blocks(text: str) -> list[list[str]]:
 def check_claude_md(root: Path) -> list[str]:
     """지침의 실물은 AGENTS.md 하나이고 CLAUDE.md 는 그것을 임포트하는 한 줄이다."""
     body = read(root, "CLAUDE.md").strip()
-    return [] if body == "@AGENTS.md" else ["CLAUDE.md: " + body[:80]]
+    return [] if body == "@AGENTS.md" else ["CLAUDE.md 가 임포트 한 줄이 아니다"]
 
 
 def check_reserved_labels(root: Path) -> list[str]:
@@ -90,7 +90,7 @@ def check_stdlib_only(root: Path) -> list[str]:
 
 def check_no_external_resources(root: Path) -> list[str]:
     """화면은 바깥 주소에서 아무것도 불러오지 않는다(글꼴, 스크립트, 그림, 요청)."""
-    load = re.compile(r"""(?:<(?:script|link|img|iframe|source)\b[^>]*?(?:src|href)=["']?|url\(\s*["']?|@import\s+["']?"""
+    load = re.compile(r"""(?:<(?:script|link|img|iframe|source)\b[^>]*?(?:src|href)\s*=\s*["']?|url\(\s*["']?|@import\s+["']?"""
                       r"""|(?:fetch|import|EventSource|WebSocket)\(\s*["'`])\s*((?:https?:|wss?:)?//[^"'`)\s>]+)""", re.I)
     return ["%s: %s" % (n, m) for n, t in texts(root) if n.startswith("dashboard/web/") for m in load.findall(t)]
 
@@ -142,7 +142,8 @@ def check_commands_match_ci(root: Path) -> list[str]:
     """AGENTS.md 의 확인 명령을 CI 가 모두 돌리고, README 의 시험 절에도 있다. shellcheck 는 .sh 를 빠짐없이 본다."""
     guide = read(root, "AGENTS.md").split("## 확인 명령", 1)[1].split("\n## ", 1)[0]
     commands = re.findall(r"^- `(.+)`", guide, re.M)
-    ci, readme = read(root, CI), read(root, "README.md").split("\n## 시험", 1)[1].split("\n## ", 1)[0]
+    ci = "\n".join(ln for ln in read(root, CI).splitlines() if not ln.lstrip().startswith("#"))
+    readme = read(root, "README.md").split("\n## 시험", 1)[1].split("\n## ", 1)[0]
     out = ["CI 에 없음: " + c for c in commands if c not in ci]
     out += ["README 에 없음: " + c for c in commands if c not in readme]
     checked = set(" ".join(re.findall(r"^\s*(?:- run: |run: )?shellcheck (.+)$", ci, re.M)).split())
@@ -203,6 +204,7 @@ BREAKS = [
     ("guide_targets", "AGENTS.md", "`docs/proxy-plan.md`", "`docs/gone.md`"),
     ("guide_targets", "AGENTS.md", "\n## README 길잡이", "\n- `cct.sh` 65행\n\n## README 길잡이"),
     ("commands_match_ci", CI, "zsh -n cct.sh", "true"),
+    ("commands_match_ci", CI, "zsh -n cct.sh", "# zsh -n cct.sh"),
     ("commands_match_ci", CI, " cct-fallback.sh", ""),
     ("commands_match_ci", "README.md", "uv run --with pytest pytest dashboard/tests -q", "pytest dashboard"),
     ("no_real_token", "docs/fallback-spike.md", "\n", "\n" + TOKEN + "\n"),
@@ -231,6 +233,18 @@ def test_breaking_it_is_caught(copy, name, path, old, new):
         assert CHECKS[name](copy) != []
     finally:
         (copy / path).write_text(before, encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", ["docs/메모.md", "sample.env", "이름만"])
+def test_private_text_is_found_in_any_tracked_file(tmp_path, name):
+    """실제 리포처럼 git 목록으로 읽을 때도 이름과 확장자 때문에 빠지는 파일이 없다."""
+    (tmp_path / name).parent.mkdir(exist_ok=True)
+    (tmp_path / name).write_text(TOKEN + "\n" + HOME_PATH + "\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assert check_no_real_token(tmp_path) == []            # 추적하지 않는 로컬 파일은 보지 않는다
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    assert check_no_real_token(tmp_path) == [name + ":1"]
+    assert check_no_personal_trace(tmp_path) == [name + ":2"]
 
 
 @pytest.mark.parametrize("folder", ["tests", "dashboard/tests"])
