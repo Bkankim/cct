@@ -15,6 +15,16 @@
   pressed during another job waits up to 10 s, then is dropped with a notice. The session list loads its first 10
   rows and shows the count and cost of the rest. A hidden tab stops polling. New files `dashboard/cells.py` and
   `dashboard/published.py` (keep them next to `server.py`).
+- **Dashboard: labels that match the numbers, and a detail page you can read on a phone.**
+  - A GPT account with only a weekly limit now shows it as 7d. Before, the first window was always called 5h. Windows
+    are named by the length the response reports; a stored value is corrected at the next usage check.
+  - Accounts measured by the 7-day window no longer say 5h in the analysis section, and their window table shows the end date.
+  - One name for one thing: "그 외" (was also "바깥"), and "7일 프리미엄 (7f)" (was also "7일 Opus"). The collapsed
+    hidden-accounts line counts "토큰 무효" and "조회 실패" separately.
+  - On narrow screens each row of the window and session tables is stacked, so end times, session ids and costs are no
+    longer cut off. Titles, the subscription form and the chart buttons no longer break or leave their card.
+  - Shares that round to 0% stay in the bar but not in its legend, large amounts have thousands separators, a card says
+    why `강제 전환` is off, and four accounts are laid out two by two.
 - **Dashboard: a session started from a bot folder that two bots used in turn now always names the bot of that time.**
   Before, the name depended on which request was looked up first. Costs were not affected.
 - **Less wasted usage, and no missing readings treated as good.**

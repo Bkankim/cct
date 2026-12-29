@@ -92,6 +92,17 @@ def test_parse_openai_usage_real_shape():
     assert out["windows"]["7d"] == {"used_pct": 24, "reset_at": 1789808235}
 
 
+def test_parse_openai_usage_names_windows_by_length():
+    def names(primary, secondary=None):
+        win = lambda sec: None if sec is None else {"used_percent": 7, "reset_at": 1, **({"limit_window_seconds": sec} if sec else {})}
+        return list(pv.parse_openai_usage({"rate_limit": {"primary_window": win(primary),
+                                                          "secondary_window": win(secondary)}})["windows"])
+    assert names(604800) == ["7d"]                 # 주간 한도만 있는 계정은 첫 창이 7d 다
+    assert names(18000, 604800) == ["5h", "7d"]
+    assert names(2592000) == ["30d"] and names(10800) == ["3h"]
+    assert names(0, 0) == ["5h", "7d"]             # 길이가 없으면 자리로 정한다
+
+
 def test_parse_openai_usage_rejects_empty():
     with pytest.raises(pv.ProviderError):
         pv.parse_openai_usage({"rate_limit": {}})

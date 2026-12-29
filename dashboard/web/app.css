@@ -35,6 +35,7 @@ h1,h2,h3{margin:0;font-weight:600}
 .btn{font:500 12px/1 var(--font);color:var(--fg-2);background:var(--surface-3);border:1px solid var(--line);border-radius:var(--r-ctl);height:28px;padding:0 12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:var(--t);transition-property:background-color,border-color,color}
 .btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong);color:var(--fg)}
 .btn:disabled{opacity:.42;cursor:not-allowed}
+.ac-act .btn[data-needs-write]:disabled{opacity:.65}   /* 옆에 이유를 적으므로 글자는 읽히게 둔다 */
 .btn.sm{height:26px;padding:0 10px;font-size:11.5px}
 .btn.icon{width:28px;padding:0}
 .btn.sm.icon{width:26px}
@@ -296,7 +297,8 @@ svg.draw{animation:draw .9s var(--ease) both}
 .logblock>summary:hover{background:var(--surface-2)}
 .logblock>summary::before{content:"\25B8";font-size:10px;color:var(--fg-dim);transition:transform var(--t)}
 .logblock[open]>summary::before{transform:rotate(90deg)}
-.logblock>summary .hint{margin-left:auto;font-weight:400}
+.logblock>summary .lt{flex:none}   /* 제목은 끊지 않고 힌트가 줄을 바꾼다 */
+.logblock>summary .hint{margin-left:auto;min-width:0;text-align:right;font-weight:400}
 .probe-info{margin:0;padding:2px 18px 8px}
 .probe-info b{font:500 11.5px/1.4 var(--mono);color:var(--fg-2)}
 .loglist{margin:0;padding:2px 0 10px;list-style:none;max-height:280px;overflow:auto;font:400 11.5px/1.4 var(--mono)}
@@ -340,6 +342,9 @@ body.write .acct.add{display:flex}
 /* ── 프로바이더(GPT·Grok·agy) 타일 - 계정 타일과 같은 골격, 온보딩만 전용 레이아웃 ── */
 /* 넓으면 한 줄, 좁아지면 줄인다. 310px 은 [창][사용률][바][리셋] 한 줄이 잘리지 않는 폭이다.
    네 칸은 3+1 로 갈리지 않게 4 → 2 → 1 열로, 다섯 칸부터는 한 줄 세 칸까지만 놓는다. */
+@media (min-width:1101px){   /* 계정이 네 개면 3+1 대신 2+2. 편집 모드는 등록 카드가 다섯째라 3+2 그대로 둔다 */
+  body:not(.write) #cards:has(>.acct:not(.add):nth-child(4)):not(:has(>.acct:not(.add):nth-child(5)))>.acct{grid-column:span 3}
+}
 #providers{--prov-min:310px;grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--prov-min)),1fr))}
 #providers>*{grid-column:auto}
 #providers>.empty{grid-column:1/-1}
@@ -413,7 +418,8 @@ tr.dt-sub td{background:var(--bg);padding:0}
 .tip{position:fixed;pointer-events:none;background:var(--surface-3);border:1px solid var(--line-strong);border-radius:8px;padding:7px 9px;font-size:11.5px;color:var(--fg);white-space:nowrap;z-index:20}
 .app[hidden],.tip[hidden]{display:none}
 .dt-empty{fill:var(--fg-dim);font-size:11.5px}
-.dt-plan{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;color:var(--fg-dim)}
+.dt-plan{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;color:var(--fg-dim)}
+.dt-plan span{white-space:nowrap}
 .dt-plan input{width:76px;height:26px}
 .dt-tile .d b{color:var(--fg);font-weight:600}
 
@@ -450,6 +456,20 @@ tr.dt-sub td{background:var(--bg);padding:0}
   .tok-table .cx{display:table-cell}
   .tok-table td.tm{max-width:32vw}
   .tok-table th,.tok-table td{padding-left:5px;padding-right:5px}
+  /* 상세의 구간·세션 표는 줄 하나를 묶음 하나로 쌓는다 - 열이 7개·11개라 옆으로 밀면 시각과 값을 같이 못 본다 */
+  .dt-table,.dt-table>tbody{display:block}
+  .dt-table>thead{display:none}
+  .dt-table>tbody>tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 10px;padding:10px 0;border-top:1px solid var(--line)}
+  .dt-table>tbody>tr:first-child{border-top:0}
+  .dt-table>tbody>tr>td{display:block;min-width:0;max-width:none;padding:0;border:0;text-align:left;white-space:normal;overflow-wrap:anywhere}
+  .dt-table>tbody>tr>td[data-k]::before{content:attr(data-k);display:block;font:400 10.5px/1.5 var(--font);color:var(--fg-dim)}
+  .dt-table>tbody>tr>:is(.tm,.dt-org,.dt-task,.dt-wsplit,[colspan]){grid-column:1/-1}
+  .dt-table>tbody>tr>td.tm{max-width:none}   /* 위 32vw 를 푼다 - 구간 끝 시각과 세션 ID 가 잘린다 */
+  .dt-table>tbody>tr>.dt-wsplit{order:1}
+  .dt-table>tbody>tr>td .dt-mix{width:100%;max-width:110px}
+  .dt-table>tbody>tr.dt-more>td{text-align:center}
+  .dt-req{padding-left:8px}
+  .panel>:is(.dt-filters,.dt-legend){padding-left:14px;padding-right:14px}
 }
 @media (max-width:380px){
   .m{grid-template-columns:28px 34px minmax(0,1fr) 116px;column-gap:6px}
@@ -509,10 +529,13 @@ body.write .write-hint{display:none}
 .dt-task .tm{white-space:normal;overflow-wrap:anywhere}
 .dt-task b{font-weight:600;color:var(--fg);white-space:normal;line-height:1.35}
 .dt-titles{margin-left:auto;font-size:12px;color:var(--fg-2)}
-.dt-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:2px 0 0;font-size:12px;color:var(--fg-2)}
+.dt-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:2px 18px 0;font-size:12px;color:var(--fg-2)}
 .legend i.sw.ext{background:repeating-linear-gradient(135deg,var(--warn) 0 2px,transparent 2px 4px)}
 .hidden-strip{display:block;background:transparent;box-shadow:inset 0 0 0 1px var(--line-soft);padding:10px 16px;font-size:12.5px;color:var(--fg-dim)}
-.hidden-strip summary{cursor:pointer;color:var(--fg-2)}
+.hidden-strip summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px;color:var(--fg-2)}
+.hidden-strip summary::-webkit-details-marker{display:none}
+.hidden-strip summary::before{content:"\25B8";font-size:10px;line-height:1;color:var(--fg-dim);transition:transform var(--t)}
+.hidden-strip[open] summary::before{transform:rotate(90deg)}
 .hidden-strip ul{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
 .hidden-strip li{display:inline-flex;align-items:center;gap:8px;padding:4px 6px 4px 10px;border-radius:var(--r-sm);background:var(--surface-2)}
 .hidden-strip li a{color:var(--fg);text-decoration:none}

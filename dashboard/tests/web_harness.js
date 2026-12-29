@@ -95,6 +95,11 @@ if(process.argv[4] === 'projects'){
   process.stdout.write(JSON.stringify({ short: T.projectsHtml(state, false), all: T.projectsHtml(state, true) }));
   process.exit(0);
 }
+// 계정 상세 조각과 금액 표기: state = {dets: [상세 응답, ...], usd: [값, ...]}
+if(process.argv[4] === 'detail'){
+  process.stdout.write(JSON.stringify({ dets: state.dets.map(d => T.detailHtml(d)), usd: state.usd.map(v => T.usd(v)) }));
+  process.exit(0);
+}
 // 비용 숫자: state = {cases: [[tok, tok30], ...], now}
 if(process.argv[4] === 'cost'){
   process.stdout.write(JSON.stringify(state.cases.map(c => T.costNums(c[0], c[1], state.now))));
