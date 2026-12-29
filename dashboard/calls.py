@@ -401,12 +401,17 @@ class AgyLog:
             fh.seek(0)
             done = sum(1 for raw in fh)
             with open(other, "rb") as more:
-                for raw in islice(more, done, None):
+                for n, raw in enumerate(islice(more, done, None), done):
                     try:
                         row = parse_agy(raw, conv)
-                        rows += [row] if row else []
                     except (ValueError, RecursionError):
-                        break                      # 쓰는 중이다. 주 파일에 적히면 그때 읽거나 센다
+                        if not raw.endswith(b"\n"):
+                            break                  # 쓰는 중이다. 주 파일에 적히면 그때 읽거나 센다
+                        uniq = "bad:" + digest("%s +%d" % (key, n))
+                        row = (uniq, "?" + AGY, told.get(uniq, last), "", conv, "", "", "", "bad", 0, 0, 0, 0)
+                    if row:
+                        rows.append(row)
+                        last = row[2]
         with self.db.write() as conn:
             # 이번에 다시 읽은 줄의 옛 실패 표시를 지운다: 처음부터 읽었으면 전부, 아니면 전에 잘려 있던 첫 줄
             old = (conv, "?" + AGY, fresh, "bad:" + digest("%s %d" % (key, begin)))

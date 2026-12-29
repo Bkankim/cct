@@ -646,6 +646,18 @@ def test_larger_main_file_that_misses_the_last_line(w):
     assert w.agy()["summary"]["requests"] == 2
 
 
+def test_broken_line_in_the_rest_of_the_other_file(w):
+    f = w.talk(1, {}, {}, {}) / "transcript_full.jsonl"
+    lines = f.read_text().splitlines(keepends=True)
+    f.write_text("".join(lines[:2]))
+    f.with_name("transcript.jsonl").write_text("".join([*lines[:2], "{broken\n", lines[3]]))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 1)
+    f.write_text("".join(lines))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 0)
+
+
 def test_links_are_not_followed(w):
     """이름 표와 폴더 목록이 다른 파일을 가리키는 링크면 열지 않는다."""
     w.talk(1, {}, cwd="/work/.orca/bots/helper")
