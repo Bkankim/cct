@@ -506,7 +506,7 @@ def test_second_gpt_slot_renders_by_kind(tmp_path):
     card = out["openai-2"]
     assert "p:openai-2:5h" in card and "p:openai-2:7d" in card   # 종류(openai)로 5h·7d 창
     assert "p-openai" in card                                   # 로고도 종류 기준
-    assert '<span class="lbl">GPT 2</span>' in card
+    assert re.search(r'<a class="lbl" href="#/provider/openai-2"[^>]*>GPT 2</a>', card)
     assert 'data-p="openai-2" data-n="GPT 2"' in card            # 해제 확인창에 칸 이름
     pending = render_providers(tmp_path, [
         {"id": "openai-2", "kind": "openai", "name": "GPT 2", "vendor": "OpenAI",
