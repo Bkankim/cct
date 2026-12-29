@@ -598,6 +598,16 @@ def test_build_env_is_clean(monkeypatch):
     assert cct.build_env({"CCT_STICKY": "1"})["CCT_STICKY"] == "1"
 
 
+@pytest.mark.parametrize("bind", ["0.0.0.0", "::", ""])
+def test_refuses_to_bind_every_interface(bind, capsys, monkeypatch):
+    # 바깥 노출은 tailscale serve 가 맡는다. 거부가 사라지면 서버를 띄우지 않고 여기서 멈춘다.
+    def started(*_args, **_kwargs):
+        raise AssertionError("서버를 띄우려 했다")
+    monkeypatch.setattr(srv, "FakeCct", started)
+    assert srv.main(["--fake", "--bind", bind, "--port", "0"]) == 2
+    assert "127.0.0.1" in capsys.readouterr().err
+
+
 def test_base_env_passes_only_default_label(monkeypatch):
     # 기본 라벨이 main 이 아닌 설치에서 doctor 가 늘 "default: unresolved label" 로 실패하지 않게 한다
     for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CCT_SKIP_PERMS"):
@@ -2082,12 +2092,9 @@ def test_statusline_older_than_last_probe_is_ignored_and_dated_by_mtime(app, tmp
     assert [h[0] for h in app.db.label_history("main", now - 8000)] == [now - 7200]
 
 
-def test_fallback_is_reserved_label():
-    # cct fallback 서브커맨드와 겹치는 라벨은 서버도 거부한다(cct.sh·app.js 와 같은 목록).
-    assert srv.valid_label("fallback") is False
-    assert "fallback" in srv.RESERVED
-    app_js = (HERE.parent / "web" / "app.js").read_text(encoding="utf-8")
-    assert "'fallback'" in app_js.split("var RESERVED", 1)[1].split(";", 1)[0]
+def test_reserved_names_are_not_labels():
+    # 목록이 cct.sh·app.js 와 같은지는 tests/repo_test.py 가 본다. 여기서는 서버가 그 목록으로 거부하는지만 본다.
+    assert srv.RESERVED and not [name for name in srv.RESERVED if srv.valid_label(name)]
 
 
 # ---------------------------------------------------------------- 폴백
@@ -2627,11 +2634,6 @@ def test_proxy_api_state_and_use(client, app):
     app.fake_cct.proxy_installed = False
     code, body = client.get("/api/proxy")
     assert code == 200 and body["installed"] is False
-
-
-def test_proxy_reserved_label():
-    assert "proxy" in srv.RESERVED
-    assert "'proxy'" in (HERE.parent / "web" / "app.js").read_text(encoding="utf-8")
 
 
 def test_proxy_reattributes_messages_by_request_id(client, app, tmp_path, pricing):

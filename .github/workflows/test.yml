@@ -14,10 +14,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.os }}
+  static:
+    # shellcheck 는 시험 파일이 cct.sh 를 읽는 자리마다 cct.sh 를 다시 분석해 macOS 에서 8분이 걸린다. 시험과 나란히 돌린다.
+    name: static ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -63,14 +64,53 @@ jobs:
       - name: Run static checks
         run: |
           shellcheck cct.sh install.sh tests/cct_test.sh cct-token.sh cct-session-hook.sh cct-fallback.sh
-          bash -n cct.sh install.sh tests/cct_test.sh cct-session-hook.sh
+          # bash -n 은 첫 파일만 읽는다(나머지는 인자로 본다)
+          for f in cct.sh install.sh tests/cct_test.sh cct-session-hook.sh; do bash -n "$f"; done
           sh -n cct-token.sh
           sh -n cct-fallback.sh
           zsh -n cct.sh
-          git diff --check
+          # 체크아웃 직후에는 바뀐 것이 없으므로 빈 트리와 견줘 모든 파일을 본다
+          git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+
+      - name: Install missing shell tools
+        run: |
+          if ! command -v zsh >/dev/null 2>&1; then
+            case "$(uname -s)" in
+              Darwin)
+                brew install zsh
+                ;;
+              Linux)
+                sudo apt-get update
+                sudo apt-get install --yes zsh
+                ;;
+            esac
+          fi
 
       - name: Set up uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Run repository rule tests
+        run: uv run --with pytest pytest tests/repo_test.py -q
 
       - name: Run proxy tests
         run: uv run --with pytest pytest tests/proxy_test.py -q
