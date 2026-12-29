@@ -483,7 +483,6 @@ def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
             {"project": "x", "cost": 4.0, "bots": [], "grades": {"모름": 4.0}, "callers": []},
             {"project": "plain", "cost": 9.0, "bots": [], "grades": {}, "callers": []}]
     out = run_mode(tmp_path, {"projects": rows}, "projects")["all"]
-    assert "대화 기록에 없는 요청 $10.00의 출처: 실측 $4.00 · 추정 $2.00 · 모름 $4.00" in out
+    assert "대화 기록에 없는 요청" not in out                    # 패널 위 합계 줄은 두지 않는다
     assert "실측 $3.00 · 추정 $2.00 · 부른 봇 helper(추정)" in out
     assert "실측 $1.00 · 부른 봇 a, b(일부 추정), c(모름) 외 1" in out
-    assert "대화 기록에 없는 요청" not in run_mode(tmp_path, {"projects": rows[3:]}, "projects")["all"]

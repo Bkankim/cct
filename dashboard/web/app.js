@@ -2098,10 +2098,8 @@ function projSub(r){
   return [r.task].concat((r.bots || []).length ? ['띄운 봇 '+r.bots.join(', ')] : []).filter(Boolean).join(' · ');
 }
 function detProjects(){
-  var all = DET.projects, rest = all.length - HB_SHOW, sum = {}, cost = 0;
-  all.forEach(function(r){ Object.keys(r.grades || {}).forEach(function(g){ sum[g] = (sum[g] || 0) + r.grades[g]; cost += r.grades[g]; }); });
-  return (cost ? '<p class="hint">대화 기록에 없는 요청 '+usd(cost)+'의 출처: '+gradeTxt(sum)+'</p>' : '')
-    + hbars(all, function(r){ return r.project; }, function(){ return 'var(--bar)'; }, projSub, DET_MORE.proj ? all.length : HB_SHOW)
+  var all = DET.projects, rest = all.length - HB_SHOW;
+  return hbars(all, function(r){ return r.project; }, function(){ return 'var(--bar)'; }, projSub, DET_MORE.proj ? all.length : HB_SHOW)
     + (rest > 0 ? '<button class="btn sm ghost" type="button" data-more="proj">'
         + (DET_MORE.proj ? '접기' : '나머지 '+rest+'개 펼치기 ('+usd(all.slice(HB_SHOW).reduce(function(t, r){ return t+r.cost; }, 0))+')')+'</button>' : '');
 }
