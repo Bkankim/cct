@@ -320,6 +320,24 @@ def test_corrected_request_moves_and_loses_its_old_link(w):
     assert requests(w) == {"openai": 0, "openai-2": 0, ca.UNKNOWN: 1}
 
 
+def test_corrected_model_keeps_its_link(w):
+    linked(w, ("a", "openai", W1, None))
+    w.write(dict(w.line(sid="a"), requestId="req-1", servedModel="gpt-6.1-terra"))
+    w.calls.ingest()
+    assert requests(w)["openai"] == 1 and w.view()["models"][0]["model"] == "gpt-6.1-terra"
+
+
+def test_corrected_tokens_look_for_their_answer_again(w):
+    w.write(w.line(sid="a", i=900))
+    w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.read()
+    assert requests(w)["openai"] == 0
+    w.write(dict(w.line(sid="a"), requestId="req-1"))
+    w.calls.ingest()
+    w.calls.read_sessions()
+    assert requests(w)["openai"] == 1
+
+
 def test_reread_touches_only_what_changed(w):
     old = [w.line(at=NOW - n * HOUR) for n in range(1, 30)]
     w.write(*old)
@@ -400,7 +418,9 @@ def test_label_carries_to_requests_without_a_session(w):
 def test_session_maker_ties_past_weeks(w):
     """카드가 본 적 없는 지난 창도, 그 창에서 세션을 만든 계정이 카드의 계정이면 잇는다."""
     linked(w, ("a", "openai", W3, "acct-one"))
-    assert requests(w)["openai"] == 1
+    assert requests(w)["openai"] == 0                      # 세션 하나로는 만든 직후에 계정을 바꿨는지 모른다
+    linked(w, ("b", "openai", W3, "acct-one"))
+    assert requests(w)["openai"] == 2
 
 
 def test_card_remembers_windows_it_saw(w):
@@ -547,6 +567,19 @@ def test_replaced_session_file_drops_what_it_said(w):
     assert w.view("openai-2")["projects"][0]["project"] == "helper bot"
 
 
+def test_session_file_rewritten_in_place(w):
+    """번호와 크기가 그대로여도 내용이 바뀌면 다시 읽는다."""
+    w.write(w.line(sid="a"))
+    f = w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    w.read()
+    old, ino = f.read_text(), f.stat().st_ino
+    f.write_text(old.replace(str(W1), str(W2)))
+    assert (f.stat().st_ino, f.stat().st_size) == (ino, len(old))
+    w.calls.read_sessions()
+    w.calls.read_sessions()
+    assert requests(w) == {"openai": 0, "openai-2": 1, ca.UNKNOWN: 0}
+
+
 def test_half_written_answer_waits(w):
     w.write(w.line(sid="a"))
     f = w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
@@ -590,6 +623,10 @@ def test_odd_session_files_are_skipped(w):
     (w.sessions / "0.jsonl").write_text("{broken\n" + '{"payload": {"type": "token_count"}}\n')
     (w.sessions / "1.jsonl").write_text('{"payload": 3}\n"token_count"\n')
     (w.sessions / "2.jsonl").write_text('{"half')
+    deep = '{"token_count":' + "[" * 200_000 + "\n"
+    (w.sessions / "3.jsonl").write_text(deep)
+    f = w.sessions / "a.jsonl"
+    f.write_text(deep.join(f.read_text().splitlines(keepends=True)))
     w.read()
     assert w.calls.sessions_ok and w.view()["projects"][0]["project"] == "helper bot"
 
@@ -600,6 +637,7 @@ def test_nothing_private_is_stored_or_sent(w):
     w.write(w.line(sid="x", clientName="someone@example.com", model="someone@example.com"))
     w.write(w.line(sid="sess-private", prompt="PRIVATE words", email="someone@example.com", accountEmail="someone@example.com"))
     f = w.session("sess-private", "/work/orca/workspaces/shop/otter", [(NOW - HOUR + 30, 1000, 400, 50, W1)], "acct-one")
+    w.session("other", "/work/Drive-someone@example.com/docs")
     with open(f, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": "message", "payload": {"text": 'PRIVATE "token_count" words'}}) + "\n")
     w.read()
@@ -728,6 +766,12 @@ def test_card_line(w, tmp_path):
     cards = html(tmp_path, cards=[[empty, card], [full, card], [full, dict(card, id="openai-2")], [None, card],
                                   [part, card], [none, card], [odd, card], [early, card]])["cards"]
     assert "7일 API 환산 읽는 중" in text(cards.pop())
+    lost = json.loads(json.dumps(full))
+    lost["source"]["state"] = "unreadable"
+    two = dict(card, id="openai-2")
+    odd = text(" / ".join(html(tmp_path, cards=[[lost, two], [full, card, True], [full, two, True], [None, card, True]])["cards"]))
+    assert re.findall(r"7일 API 환산 (.+?) (?:갱신|/)", odd.replace("(갱신 실패)", "(실패)")) == [
+        "못 읽음", "$0.01 (실패)", "이어진 기록 없음 (실패)", "못 읽음"]
     assert "$0.01 (못 읽은 것 있음)" in text(cards[4])
     assert all("7일 API 환산 못 읽음" in text(c) for c in cards[5:])
     assert "7일 API 환산 못 읽음" in text(cards[0])

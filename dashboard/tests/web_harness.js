@@ -69,7 +69,7 @@ if(process.argv[4] === 'providers'){
 // GPT 상세와 카드의 한 줄: state = {pages: [{id, data, err, card, all}, ...], cards: [[합계 응답, 카드], ...]}
 if(process.argv[4] === 'calls'){
   process.stdout.write(JSON.stringify({ pages: (state.pages || []).map(p => T.callsHtml(p)),
-                                        cards: (state.cards || []).map(c => T.callsCard(c[0], c[1])) }));
+                                        cards: (state.cards || []).map(c => T.callsCard(c[0], c[1], c[2])) }));
   process.exit(0);
 }
 // 쓰기 버튼 동기화 모드: 진행 중(aria-busy) 버튼은 다시 켜지 않아야 한다

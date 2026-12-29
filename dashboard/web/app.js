@@ -1511,14 +1511,13 @@ el('sel-notify').addEventListener('change', function(){
 // ── GPT 상세 (#/provider/<카드>) ─────────────────────────────────────
 // 서버가 읽은 opencodex 요청 기록(/api/calls)을 프로젝트별, 모델별로 보인다. 다른 프로바이더 기록도 같은 응답 모양이면 같은 화면을 쓴다.
 var PC_UNKNOWN = 'openai-unknown', PC_DAYS = 7, PC_SHOW = 10, PC_CARD_DAYS = 7;
-var PC_ID = null, PC = null, PC_ERR = '', PC_ALL = {}, PC_SUMS = null;   // 연 카드, 그 응답, 오류, 펼친 표, 카드마다의 합계
+var PC_ID = null, PC = null, PC_ERR = '', PC_ALL = {}, PC_SUMS = null, PC_STALE = false;   // 연 카드, 그 응답, 오류, 펼친 표, 카드마다의 합계, 합계를 새로 받지 못함
 function detOpen(){ return !!(DET_LABEL || PC_ID); }
 function pcPath(){ return '/api/calls?provider='+encodeURIComponent(PC_ID)+'&days='+PC_DAYS; }
 function pcTokens(r){ return r.input+r.cache_create+r.cache_read+r.output; }
 function loadCalls(){
-  return api('/api/calls?days='+PC_CARD_DAYS).then(function(r){
-    PC_SUMS = r; if(S && !detOpen()) renderProviders(); else MAIN_OLD = true;
-  }).catch(function(){});                       // 카드의 한 줄만 비어 있다. 이유는 상세에서 보인다
+  return api('/api/calls?days='+PC_CARD_DAYS).then(function(r){ PC_SUMS = r; PC_STALE = false; }, function(){ PC_STALE = true; })
+    .then(function(){ if(S && !detOpen()) renderProviders(); else MAIN_OLD = true; });      // 못 받은 이유는 상세에서 보인다
 }
 function loadPc(){
   var path = pcPath();
@@ -1536,18 +1535,18 @@ function pcTrouble(src){
 }
 // 카드의 한 줄: 최근 7일 API 환산
 function pcCardLine(id){
-  if(!PC_SUMS) return '';
+  if(!PC_SUMS) return PC_STALE ? '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>못 읽음</b></span>' : '';
   var t = PC_SUMS.totals[id], src = PC_SUMS.source, tied = t && PC_SUMS.linked.indexOf(id) >= 0, v;
   if(src.state === 'reading' && !tied) v = '읽는 중';
   else if(!src.since) v = src.state === 'ok' && !src.bad_lines ? '기록 없음' : '못 읽음';
-  else if(!tied) v = '이어진 기록 없음';
+  else if(!tied) v = pcTrouble(src) ? '못 읽음' : '이어진 기록 없음'+(src.bad_lines ? ' (못 읽은 것 있음)' : PC_STALE ? ' (갱신 실패)' : '');
   else v = pcBrief(t, src);
   return '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>'+v+'</b></span>';
 }
 // 카드와 그 아래 한 줄에 적는 금액. 빠진 것이 있으면 온전한 합계처럼 보이지 않게 한다
 function pcBrief(t, src){
   var lost = t.unread || src.bad_lines || pcTrouble(src);
-  return pcTokens(t) || !lost ? pcCost(t)+(lost ? ' (못 읽은 것 있음)' : '') : '못 읽음';
+  return pcTokens(t) || !lost ? pcCost(t)+(lost ? ' (못 읽은 것 있음)' : PC_STALE ? ' (갱신 실패)' : '') : '못 읽음';
 }
 // 금액 칸. 단가를 모르는 토큰은 0원으로 보이지 않게 따로 적는다
 function pcCost(r){
@@ -2408,7 +2407,7 @@ if(window.__cctTest){
   window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.provCard = provCard;
   window.__cctTest.callsHtml = function(c){ PC = c.data; PC_ID = c.id; PC_ERR = c.err || ''; PC_DAYS = c.data ? c.data.days : 7; PC_ALL = c.all || {}; return pcHtml(c.card); };
-  window.__cctTest.callsCard = function(sums, card){ PC_SUMS = sums; return provCard(card); };
+  window.__cctTest.callsCard = function(sums, card, stale){ PC_SUMS = sums; PC_STALE = !!stale; return provCard(card); };
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst;
   window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu;
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;

@@ -31,6 +31,7 @@ log = logging.getLogger("cct-dash.calls")
 GPT = "openai"
 UNKNOWN = GPT + "-unknown"          # 카드로 잇지 못한 요청이 모이는 자리의 id
 GPT_RE = re.compile(r"^(?:openai|chatgpt|openai-multi)(?:-(?:main|(p[0-9a-f]{6})))?$")
+MAIL_RE = re.compile(r"[^\s/@]+@[^\s/@]+\.[A-Za-z]{2,}")      # 메일로 이름을 지은 폴더(클라우드 동기화 등)
 MARK_RE = re.compile(r"^p[0-9a-f]{6}$")
 NAME_RE = re.compile(r"^[\w.:/+ -]{1,80}$")       # 모델, 도구, 등급 이름. 메일처럼 생긴 글은 남기지 않는다
 CHUNK = 32 << 20                    # 한 번에 이어 읽는 양 - 첫 적재가 다른 일을 오래 막지 않게 나눠 읽는다
@@ -38,7 +39,7 @@ TAIL = 8192                         # 읽은 자리 바로 앞의 이만큼이 �
 SESSIONS_GAP = 30                   # 세션 기록을 다시 훑는 최소 간격(초)
 LATE = 900                          # 짝이 될 요청이 아직 없는 응답을 기다리는 한도(초)
 MATCH_BACK = 7200                   # 응답 시각에서 요청 시작까지 거슬러 볼 한도(초)
-FIRST_CALL = 600                    # 세션을 만든 계정으로 볼 첫 요청의 한도(세션 시작부터 초)
+FIRST_CALL = 30                     # 세션을 만든 계정으로 볼 첫 요청의 한도(세션 시작부터 초). 그 뒤에는 계정을 바꿨을 수 있다
 WEEK_MIN = 10080
 
 # API 단가(USD / 1M 토큰): 입력, 출력, 캐시 읽기, 캐시 쓰기(30분), 그리고 긴 문맥(입력이 LONG 을 넘는 요청 전체)의 같은 네 값.
@@ -83,6 +84,12 @@ def price(model: str, tier: str, i: int, cr: int, cw: int, o: int) -> float | No
 
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _tail(fh: Any, pos: int) -> str:
+    """읽은 자리 바로 앞의 지문. 이것이 다르면 다른 내용으로 바뀐 파일이다."""
+    fh.seek(max(0, pos - TAIL))
+    return hashlib.sha256(fh.read(min(pos, TAIL))).hexdigest()
 
 
 def _num(v: Any) -> int:
@@ -167,7 +174,7 @@ def _response(raw: bytes) -> tuple | None:
         if p["type"] != "token_count" or at is None or type(win) is not int or not 0 < win < 1 << 40 or not total:
             return None
         return at, total, _num(u["cached_input_tokens"]), _num(u["output_tokens"]), win
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
@@ -197,7 +204,8 @@ class CallLog:
                     # 대화 -> 시작한 세션과 폴더. root 가 아니면 하위 세션에서 본 것이라 본 세션이 나오면 덮는다
                     "CREATE TABLE IF NOT EXISTS call_sessions (conv TEXT PRIMARY KEY, kind TEXT NOT NULL,"
                     " sid TEXT NOT NULL, cwd TEXT, started INTEGER, creator TEXT, root INTEGER NOT NULL)",
-                    "CREATE TABLE IF NOT EXISTS call_files (path TEXT PRIMARY KEY, ino INTEGER, pos INTEGER, conv TEXT)",
+                    "CREATE TABLE IF NOT EXISTS call_files (path TEXT PRIMARY KEY, ino INTEGER, pos INTEGER, conv TEXT,"
+                    " mtime INTEGER, tail TEXT)",
                     # 카드가 본 주간 창. 창은 매주 바뀌므로 지난 창도 그 계정의 것으로 이으려면 남겨야 한다
                     "CREATE TABLE IF NOT EXISTS call_windows (acct TEXT, win INTEGER, PRIMARY KEY (acct, win))"):
                 conn.execute(sql)
@@ -299,11 +307,7 @@ class CallLog:
         st = os.fstat(fh.fileno())
         ino, size, start = st.st_ino, st.st_size, self._pos["pos"] if self._pos["ino"] == st.st_ino else 0
 
-        def tail(pos: int) -> str:
-            fh.seek(max(0, pos - TAIL))
-            return hashlib.sha256(fh.read(min(pos, TAIL))).hexdigest()
-
-        if start and (start > size or tail(start) != self._pos["tail"]):
+        if start and (start > size or _tail(fh, start) != self._pos["tail"]):
             start = 0                              # 그 자리에서 잘렸거나 다른 내용으로 바뀌었다
         fh.seek(start)
         pos, rows, count, bad = start, [], 0, 0
@@ -321,24 +325,31 @@ class CallLog:
             if row:
                 rows.append(row)
                 last = row[2]                      # 시각을 모르는 줄은 앞줄의 시각에 둔다
-        self._save(rows, {"ino": ino, "pos": pos, "tail": tail(pos)})
+        self._save(rows, {"ino": ino, "pos": pos, "tail": _tail(fh, pos)})
         self.state, self.read_at = "reading" if pos - start > CHUNK else "ok", int(time.time())
         if bad:
             log.warning("GPT 요청 기록 %d줄은 형식이 달라 읽지 못함", bad)
         return count
 
     def _save(self, rows: list[tuple], pos: dict) -> None:
-        """새 줄과 달라진 줄만 쓰고, 그 칸만 다시 읽게 한다. 고쳐진 요청은 전에 이은 창도 버린다."""
+        """새 줄과 달라진 줄만 쓰고, 그 칸만 다시 읽게 한다. 토큰이나 대화가 고쳐진 요청은 전에 이은 창을 버리고 응답을 다시 찾는다."""
         ats: set[int] = set()
+        again: set[str] = set()
+        same = [ROW.index(n) for n in ("kind", "conv", "input", "cache_read", "cache_write", "output")]
         with self.db.write() as conn:
             for row in rows:
-                old = conn.execute("SELECT %s FROM call_log WHERE uniq = ?" % ", ".join(ROW), row[:1]).fetchone()
-                if old != row:
-                    conn.execute("INSERT OR REPLACE INTO call_log (%s) VALUES (%s)" % (
-                        ", ".join(ROW), ", ".join("?" * len(ROW))), row)
+                *old, win = conn.execute("SELECT %s, win FROM call_log WHERE uniq = ?" % ", ".join(ROW), row[:1]).fetchone() or (None,)
+                if tuple(old) != row:
+                    if old and any(old[n] != row[n] for n in same):
+                        win = None
+                        again |= {old[ROW.index("conv")], row[ROW.index("conv")]}
+                    conn.execute("INSERT OR REPLACE INTO call_log (%s, win) VALUES (%s, ?)" % (
+                        ", ".join(ROW), ", ".join("?" * len(ROW))), (*row, win))
                     ats.update((row[2], old[2]) if old else (row[2],))
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('calls_pos', ?)", (json.dumps(pos),))
         self._pos = pos
+        for conv in again - {""}:
+            self._forget(conv)
         if ats:
             self.cells.note(ats)
             if self.sessions_dir is not None:
@@ -369,7 +380,7 @@ class CallLog:
 
         for folder, _dirs, names in os.walk(self.sessions_dir, onerror=blocked):
             files += [Path(folder, n) for n in names if n.endswith(".jsonl")]
-        known = {path: rest for path, *rest in self.db.read("SELECT path, ino, pos, conv FROM call_files")}
+        known = {path: rest for path, *rest in self.db.read("SELECT path, ino, pos, conv, mtime, tail FROM call_files")}
         for f in sorted(files):
             if self._closed:
                 return True
@@ -377,13 +388,13 @@ class CallLog:
                 st = f.lstat()
                 if not stat.S_ISREG(st.st_mode):
                     continue                       # 링크는 따라가지 않는다 - 다른 파일(인증 등)을 가리킬 수 있다
-                ino, pos, conv = known.get(str(f), (0, 0, None))
-                if st.st_mtime < since or (ino == st.st_ino and pos == st.st_size):
+                ino, pos, conv, mtime, tail = known.get(str(f), (0, 0, None, 0, ""))
+                if st.st_mtime < since or (ino, pos, mtime) == (st.st_ino, st.st_size, st.st_mtime_ns):
                     continue
-                if ino != st.st_ino or pos > st.st_size:
-                    self._forget(conv)
-                    pos, conv = 0, None
                 with open(f, "rb") as fh:
+                    if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
+                        self._forget(conv, moved=True)
+                        pos, conv = 0, None
                     self._read_session(f, fh, st, pos, conv)
             except FileNotFoundError:
                 continue
@@ -394,14 +405,15 @@ class CallLog:
             log.warning("codex 세션 기록의 파일이나 폴더 %d개를 열지 못함", lost)
         return not lost
 
-    def _forget(self, conv: str | None) -> None:
-        """읽은 파일이 다른 파일로 바뀌었다. 그 대화에서 얻은 것을 버리고, 같은 대화의 다른 파일도 다음 번에 처음부터 읽는다."""
+    def _forget(self, conv: str | None, moved: bool = False) -> None:
+        """그 대화의 응답에서 얻은 창을 버리고, 세션 기록을 다음 번에 처음부터 읽는다. moved: 파일이 바뀌어 폴더도 버린다."""
         if conv is None:
             return
         with self.db.write() as conn:
             ats = [r[0] for r in conn.execute("SELECT at FROM call_log WHERE conv = ? AND win IS NOT NULL", (conv,))]
             conn.execute("UPDATE call_log SET win = NULL WHERE conv = ?", (conv,))
-            conn.execute("DELETE FROM call_sessions WHERE conv = ?", (conv,))
+            if moved:
+                conn.execute("DELETE FROM call_sessions WHERE conv = ?", (conv,))
             conn.execute("DELETE FROM call_files WHERE conv = ?", (conv,))
         self._behind = True
         self.cells.note(ats)
@@ -424,9 +436,10 @@ class CallLog:
                 conv = digest(root)[:32]
                 cwd, creator, began = p.get("cwd"), p.get("creator_account_id"), _stamp(p.get("timestamp"))
                 digest("%s %s" % (root, cwd))      # 저장할 수 없는 글자가 있으면 ValueError
-                session = (conv, GPT, root, cwd if isinstance(cwd, str) else None, int(began) if began else None,
+                cwd = MAIL_RE.sub("(메일)", cwd) if isinstance(cwd, str) else None
+                session = (conv, GPT, root, cwd, int(began) if began else None,
                            digest(creator) if isinstance(creator, str) and creator else None, int(root == sid))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 conv = None                        # 첫 줄의 형식이 다르다 - 이 파일의 요청은 "대화 기록 없음"으로 남는다
         fh.seek(pos)
         for raw in fh:
@@ -455,8 +468,8 @@ class CallLog:
                 elif not rows and at > now - LATE:
                     pos, self._behind = start, True        # 요청 기록이 아직 안 왔다 - 여기부터 다시 읽는다
                     break
-            conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv) VALUES (?, ?, ?, ?)",
-                         (str(path), st.st_ino, pos, conv))
+            conn.execute("INSERT OR REPLACE INTO call_files (path, ino, pos, conv, mtime, tail) VALUES (?, ?, ?, ?, ?, ?)",
+                         (str(path), st.st_ino, pos, conv, st.st_mtime_ns, _tail(fh, pos)))
         self.cells.note(ats)
         if session:
             with self.cells.lock:
@@ -468,7 +481,7 @@ class CallLog:
         """(계정 표시, 주간 창) -> 카드 id. 같은 계정이라고 볼 근거끼리 묶고, 카드가 하나만 든 묶음만 그 카드로 본다.
 
         근거: 요청의 계정 표시와 그 응답의 주간 창 / 카드가 조회한 주간 창 / 표시 없는 요청(codex 본 계정)으로 시작한 세션을
-        만든 계정과 그 첫 요청의 창 / 카드 계정과 세션을 만든 계정이 같음. 한 묶음에 카드가 둘이거나 카드가 아닌 계정이
+        만든 계정과 그 첫 요청의 창(그런 세션이 둘 이상일 때) / 카드 계정과 세션을 만든 계정이 같음. 한 묶음에 카드가 둘이거나 카드가 아닌 계정이
         만든 세션이 있으면 어느 쪽도 믿지 않는다. 두 계정 id 는 같은 값(chatgpt_account_id)이다.
         """
         up: dict[tuple, tuple] = {}
@@ -481,20 +494,22 @@ class CallLog:
         def tie(a: tuple, b: tuple) -> None:
             up[find(a)] = find(b)
 
-        makers: dict[int, set[str]] = {}
-        for win, creator in self.db.read(
-                "SELECT DISTINCT l.win, s.creator FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
+        makers: dict[int, dict[str, int]] = {}
+        for win, creator, count in self.db.read(
+                "SELECT l.win, s.creator, COUNT(*) FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
                 " WHERE s.creator IS NOT NULL AND l.kind = ? AND l.mark = '' AND l.win IS NOT NULL"
                 " AND l.at BETWEEN s.started - 5 AND s.started + ?"
-                " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv)", (GPT, FIRST_CALL)):
-            makers.setdefault(win, set()).add(creator)
+                " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv) GROUP BY 1, 2", (GPT, FIRST_CALL)):
+            makers.setdefault(win, {})[creator] = count
         wins: set[int] = set()
         for mark, win in self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,)):
             if len(makers.get(win, ())) < 2:       # 두 계정이 만든 세션이 한 창에 있으면 그 창은 근거로 쓰지 않는다
                 wins.add(win)
                 tie(("win", win), ("mark", mark) if mark else ("win", win))
         for win in makers.keys() & wins:
-            tie(("win", win), ("maker", *makers[win]))
+            (creator, count), = makers[win].items()
+            # 세션 하나만으로는 잇지 않는다(만든 직후에 계정을 바꿨을 수 있다). 어긋나는지를 보는 데만 쓴다
+            tie(("win", win), ("maker", creator) if count > 1 else ("hint", (creator, win)))
         for acct, win in self.db.read("SELECT acct, win FROM call_windows"):
             for near in {win + d for d in range(-2, 3)} & wins:      # 조회마다 초 단위로 조금 흔들린다
                 tie(("card", acct), ("win", near))
@@ -508,7 +523,7 @@ class CallLog:
         out: dict[tuple, str] = {}
         for g in groups.values():
             accts = g.get("card", set())
-            if len(accts) != 1 or g.get("maker", set()) - accts:
+            if len(accts) != 1 or (g.get("maker", set()) | {a for a, _win in g.get("hint", ())}) - accts:
                 continue
             pid = cards.get(next(iter(accts)))
             if pid:
