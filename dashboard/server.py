@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
+import gzip
 import hashlib
 import json
 import logging
@@ -58,7 +60,9 @@ LOG_MERGE = ("cct usage", "provider usage")   # 되풀이되는 조회 - 같은 
 SLOW_REQUEST_MS = 2000  # 이보다 오래 걸린 읽기는 접근 로그에 남긴다
 SLOW_SCAN_SEC = 10      # 이보다 오래 걸린 토큰 스캔은 요약을 남긴다
 LIVE_STALE_SEC = 600    # statusline 캐시가 이보다 오래되면 stale
-SNAPSHOT_TTL = 5.0      # status/doctor/ls 오프라인 캐시(초)
+SNAPSHOT_TTL = 5.0      # 셸 명령으로 읽는 값(status/doctor/ls, proxy, fallback, services)을 다시 읽는 간격(초)
+VIEW_TTL = 30           # 만들어 둔 응답의 수명(초). 자료가 그대로여도 '최근 7일'의 앞 끝은 움직인다
+VIEWED_SEC = 180        # 이 안에 누가 본 화면만 미리 만든다
 MAX_BODY = 64 * 1024    # 요청 바디 상한
 # 수집 중에 지우거나 이름·토큰을 바꾸면 늦게 끝난 프로브가 옛 계정의 값을 그 라벨에 남긴다
 PROBING_MSG = "'%s' 를 갱신하는 중입니다 - 끝난 뒤 다시 시도하세요"
@@ -129,7 +133,7 @@ log = logging.getLogger("cct-dash")
 
 
 def _load_sibling(name: str, filename: str):
-    """옆 파일(providers.py, projects.py)을 파일 경로로 로드한다.
+    """옆 파일(providers.py, projects.py, cells.py, published.py)을 파일 경로로 로드한다.
 
     server.py 자체가 importlib 로 로드되는 테스트 환경에서도 sys.path 에
     의존하지 않도록 같은 방식으로 옆 파일을 읽는다. 이미 로드돼 있으면 재사용.
@@ -141,13 +145,15 @@ def _load_sibling(name: str, filename: str):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    spec.loader.exec_module(mod)
     sys.modules[name] = mod
+    spec.loader.exec_module(mod)
     return mod
 
 
 pv = _load_sibling("cct_dash_providers", "providers.py")
 pj = _load_sibling("cct_dash_projects", "projects.py")
+cl = _load_sibling("cct_dash_cells", "cells.py")
+pb = _load_sibling("cct_dash_published", "published.py")
 
 
 def mask(text: str) -> str:
@@ -425,6 +431,7 @@ def pricing_version() -> str:
 SAME_VERSION_RE = re.compile(r"(-0)?([-@]\d{8}|-latest)?(\[1m\])?$")
 
 
+@functools.lru_cache(maxsize=512)          # 모델은 몇 가지뿐인데 메시지마다 묻는다. 단가표는 실행 중 바뀌지 않는다
 def price_match(model: str) -> tuple[str | None, bool]:
     """(단가표 항목 이름, 추정 여부). 가장 긴 프리픽스가 이기고, 이름이 항목과 똑같지 않으면 추정이다.
 
@@ -571,6 +578,9 @@ class DashDB:
                 if self.conn.execute("SELECT 1 FROM proxy_requests LIMIT 1").fetchone():     # 새로 만든 DB 면 할 말이 없다
                     log.info("프록시 기록 표에 새 칸 - 로그를 처음부터 다시 읽는다")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
+            # 실패한 줄만 담는다 - proxy_errors 의 조건과 글자까지 같아야 쓰인다
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_failed ON proxy_requests(at)"
+                              " WHERE (status >= 400 OR err IS NOT NULL)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_label_at ON proxy_requests(label, at)")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
             if "rid" not in cols:
@@ -603,6 +613,19 @@ class DashDB:
                 "CREATE TABLE IF NOT EXISTS request_sources ("
                 " uniq TEXT PRIMARY KEY, file TEXT NOT NULL, source TEXT NOT NULL, name TEXT NOT NULL,"
                 " grade TEXT NOT NULL, bot TEXT, bot_grade TEXT)")
+            # 시각 구간으로 읽는 길(cells.py)과 계정별 기록을 시각순으로 읽는 길
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_at ON tokens_entries(at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_at ON proxy_requests(at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_history_label ON history(label, at, src)")
+        self._track_changes()
+        self._data_version: int | None = None
+        self._reader = self.conn
+        self._read_lock = self._lock
+        if self.is_file:
+            # 읽기 전용 연결을 따로 둔다 - 수집이 큰 묶음을 쓰는 동안 화면의 읽기가 기다리지 않게(WAL)
+            self._reader = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            self._reader.execute("PRAGMA query_only=1")
+            self._read_lock = threading.RLock()
         if self.is_file:
             for suffix in ("", "-wal", "-shm"):
                 try:
@@ -610,18 +633,115 @@ class DashDB:
                 except OSError:
                     pass
 
-    def close(self) -> None:
+    # 행이 바뀌면 그 행이 속한 자리를 같은 트랜잭션에서 dirty 에 적는다(이 연결에만 있는 TEMP 표와 트리거).
+    # 대화 기록과 프록시 기록은 rid 로 짝지어 귀속하므로 한쪽이 바뀌면 짝의 칸도 적는다.
+    TRACKED = {
+        "tokens_entries": (("at", "session", "project", "model", "input", "output", "cache_5m", "cache_1h",
+                            "cache_read", "cost", "rid", "date", "cwd"),
+                           ("cell", "date", "pair:proxy_requests", "gone")),
+        "proxy_requests": (("at", "label", "rid", "device", "client", "mode", "model", "input", "output",
+                            "cache_read", "cache_write", "cache_write_1h", "u5", "u7", "r5", "r7", "dur_ms", "sid",
+                            "parent"),
+                           ("cell", "pair:tokens_entries")),
+        "request_sources": (("uniq", "source", "name", "grade", "bot", "bot_grade"), ("source",)),
+        "history": (("at", "label", "u5", "u7", "uf", "r5", "r7", "src"), ("history",)),
+        "limit_events": (("at", "session", "kind", "resets_at"), ("other",)),
+        "session_meta": (("session", "title", "branch"), ("other",)),
+    }
+
+    def _track_changes(self) -> None:
+        # 트리거 안의 OR IGNORE 는 바깥 문장(UPSERT, OR REPLACE)의 규칙에 덮인다 - 이미 적었는지 직접 본다
+        mark = ("INSERT INTO dirty SELECT DISTINCT '%s', %s, %s FROM %s x WHERE %s"
+                " AND NOT EXISTS (SELECT 1 FROM dirty d WHERE d.kind = '%s' AND d.key = %s AND d.at = %s);")
+
+        def note(kind: str, key: str, at: str, source: str = "(SELECT 1)", where: str = "1") -> str:
+            return mark % (kind, key, at, source, where, kind, key, at)
+
+        def line(kind: str, ref: str) -> str:
+            if kind.startswith("pair:"):
+                return note("cell", "''", "x.at / %d" % cl.CELL, kind[5:],
+                            "x.rid = %s.rid AND x.at IS NOT NULL" % ref)
+            if kind == "cell":
+                return note("cell", "''", "%s.at / %d" % (ref, cl.CELL), where="%s.at IS NOT NULL" % ref)
+            if kind == "source":
+                return note("cell", "''", "x.at / %d" % cl.CELL, "proxy_requests", "x.uniq = %s.uniq" % ref)
+            if kind == "date":
+                return note("date", ref + ".date", "0")
+            if kind == "history":
+                return note("history", ref + ".label", ref + ".at")
+            return note(kind, "''", "0")
+
+        with self._lock, self.conn:
+            self.conn.execute("CREATE TEMP TABLE dirty (kind TEXT, key TEXT, at INTEGER,"
+                              " PRIMARY KEY (kind, key, at)) WITHOUT ROWID")
+            for table, (cols, kinds) in self.TRACKED.items():
+                differs = " OR ".join("OLD.%s IS NOT NEW.%s" % (c, c) for c in cols)
+                # 보관 기간이 지나 지우는 줄은 화면에 쓰지 않으므로 바뀐 것으로 치지 않는다
+                old = " WHEN OLD.at >= CAST(strftime('%%s', 'now') AS INTEGER) - %d" % (HIST_RETAIN_DAYS * 86400)
+                for event, cond, refs in (("INSERT", "", ("NEW",)), ("UPDATE", " WHEN " + differs, ("OLD", "NEW")),
+                                          ("DELETE", old if table == "history" else "", ("OLD",))):
+                    self.conn.execute("CREATE TEMP TRIGGER track_%s_%s AFTER %s ON main.%s%s BEGIN %s END" % (
+                        table, event.lower(), event, table, cond, " ".join(
+                            line(k, r) for r in refs for k in kinds if k != "gone" or event == "DELETE")))
+
+    def take_dirty(self, seen: int) -> tuple[int, list[tuple]] | None:
+        """지난번(seen) 뒤 바뀐 자리 (판 번호, [(종류, 이름, 시각)]). 쓰기가 없었으면 락도 잡지 않고 None."""
+        if self.conn.total_changes == seen:
+            return None
         with self._lock:
+            rows = self.conn.execute("SELECT kind, key, at FROM dirty").fetchall()
+            if rows:
+                with self.conn:
+                    self.conn.execute("DELETE FROM dirty")
+            return self.conn.total_changes, rows
+
+    def touched_elsewhere(self) -> bool:
+        """지난번 물은 뒤 다른 연결(재시작이 겹친 옛 서버 등)이 이 DB 를 고쳤는지. 그 쓰기는 dirty 에 안 남는다."""
+        with self._lock:
+            now = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        was, self._data_version = self._data_version, now
+        return was is not None and was != now
+
+    def read(self, sql: str, args: tuple = ()) -> list[tuple]:
+        with self._read_lock:
+            return self._reader.execute(sql, args).fetchall()
+
+    def usage_rows(self, a: int, b: int) -> tuple[list[tuple], list[tuple]]:
+        """a <= at < b 의 대화 기록과 프록시 기록. 서로의 짝(rid)을 붙이고 한 시점의 DB 로 읽는다.
+        rid 가 같은 프록시 줄은 하나뿐이다(uniq = "r:" + rid) - 짝을 붙여도 메시지가 늘지 않는다."""
+        with self._read_lock:
+            if self.is_file:
+                self._reader.execute("BEGIN")
             try:
-                self.conn.close()
-            except sqlite3.Error:
-                pass
+                tokens = self._reader.execute(
+                    "SELECT t.at, t.session, t.project, t.model, t.input, t.output, t.cache_5m, t.cache_1h,"
+                    " t.cache_read, t.cost, t.cwd, p.label, p.device, p.client, p.mode"
+                    " FROM tokens_entries t LEFT JOIN proxy_requests p ON p.rid = t.rid"
+                    " WHERE t.at >= ? AND t.at < ? AND t.session IS NOT NULL ORDER BY t.at", (a, b)).fetchall()
+                proxied = self._reader.execute(
+                    "SELECT p.at, p.dur_ms, p.label, p.device, p.client, p.mode, p.model, p.input, p.output,"
+                    " p.cache_read, p.cache_write, p.u5, p.u7, p.r5, p.r7,"
+                    " (SELECT COALESCE(t.session, '') FROM tokens_entries t WHERE t.rid = p.rid"
+                    "  ORDER BY t.rowid DESC LIMIT 1), p.cache_write_1h, p.sid, p.parent, a.source, a.name, a.grade, a.bot, a.bot_grade"
+                    " FROM proxy_requests p LEFT JOIN request_sources a ON a.uniq = p.uniq"
+                    " WHERE p.at >= ? AND p.at < ? ORDER BY p.at", (a, b)).fetchall()
+            finally:
+                if self.is_file:
+                    self._reader.execute("COMMIT")
+        return tokens, proxied
+
+    def close(self) -> None:
+        for lock, conn in ((self._read_lock, self._reader), (self._lock, self.conn)):
+            with lock:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     # -- meta
     def meta_get(self, key: str) -> str | None:
-        with self._lock:
-            row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row[0] if row else None
+        rows = self.read("SELECT value FROM meta WHERE key=?", (key,))
+        return rows[0][0] if rows else None
 
     def meta_set(self, key: str, value: str) -> None:
         with self._lock, self.conn:
@@ -663,11 +783,10 @@ class DashDB:
         """라벨별 [at, u5, u7, uf] 목록. 점이 많으면 버킷 평균으로 줄인다."""
         since = now_i() - hours * 3600
         bucket = max(1, (hours * 3600) // max_points)
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT label, (at/?)*? AS b, AVG(u5), AVG(u7), AVG(uf)"
-                " FROM history WHERE at >= ? GROUP BY label, b ORDER BY b",
-                (bucket, bucket, since)).fetchall()
+        rows = self.read(
+            "SELECT label, (at/?)*? AS b, AVG(u5), AVG(u7), AVG(uf)"
+            " FROM history WHERE at >= ? GROUP BY label, b ORDER BY b",
+            (bucket, bucket, since))
         series: dict[str, list] = {}
         for label, at, u5, u7, uf in rows:
             series.setdefault(label, []).append([int(at), u5, u7, uf])
@@ -675,10 +794,9 @@ class DashDB:
 
     def label_history(self, label: str, since: int) -> list[tuple]:
         """계정 1개의 원본 프로브 행 (at, u5, u7, uf, r5, r7) 시각순."""
-        with self._lock:
-            return self.conn.execute(
-                "SELECT at, u5, u7, uf, r5, r7 FROM history WHERE label=? AND at >= ?"
-                " ORDER BY at", (label, since)).fetchall()
+        return self.read(
+            "SELECT at, u5, u7, uf, r5, r7 FROM history WHERE label=? AND at >= ?"
+            " ORDER BY at", (label, since))
 
     def history_count(self) -> int:
         with self._lock:
@@ -777,10 +895,9 @@ class DashDB:
         if not sessions:
             return {}
         marks = ",".join("?" * len(sessions))
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT session, title, branch FROM session_meta WHERE session IN (%s)" % marks,
-                tuple(sessions)).fetchall()
+        rows = self.read(
+            "SELECT session, title, branch FROM session_meta WHERE session IN (%s)" % marks,
+            tuple(sessions))
         return {sid: {"title": t, "branch": b} for sid, t, b in rows}
 
     def tokens_count(self) -> int:
@@ -796,15 +913,9 @@ class DashDB:
                 "INSERT OR IGNORE INTO limit_events (uniq, at, session, kind, resets_at)"
                 " VALUES (?, ?, ?, ?, ?)", rows)
 
-    def session_limit_events(self, sessions: list[str], since: int) -> list[tuple]:
-        if not sessions:
-            return []
-        marks = ",".join("?" * len(sessions))
-        with self._lock:
-            return self.conn.execute(
-                "SELECT at, session, kind, resets_at FROM limit_events"
-                " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
-                (*sessions, since)).fetchall()
+    def limit_events_since(self, since: int) -> list[tuple]:
+        """한도 거절 기록 (at, session, kind, resets_at) 시각순. 표가 작아(수백 줄) 통째로 읽는다."""
+        return self.read("SELECT at, session, kind, resets_at FROM limit_events WHERE at >= ? ORDER BY at", (since,))
 
     def session_entries(self, sessions: list[str], since: int) -> list[tuple]:
         """세션들의 메시지 행 (at, session, project, model, input, output, cache_5m,
@@ -824,12 +935,11 @@ class DashDB:
         if not sessions:
             return []
         marks = ",".join("?" * len(sessions))
-        with self._lock:
-            return self.conn.execute(
-                "SELECT at, session, project, model, input, output, cache_5m, cache_1h,"
-                " cache_read, cost, rid, cwd FROM tokens_entries"
-                " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
-                (*sessions, since)).fetchall()
+        return self.read(
+            "SELECT at, session, project, model, input, output, cache_5m, cache_1h,"
+            " cache_read, cost, rid, cwd FROM tokens_entries"
+            " WHERE session IN (%s) AND at >= ? ORDER BY at" % marks,
+            (*sessions, since))
 
     # -- 프로젝트 이름(projects.py)
     def project_bots(self) -> list[tuple]:
@@ -872,16 +982,15 @@ class DashDB:
             if self.conn.total_changes != before:
                 self.links_changed = True
 
-    def session_first_cwds(self, sessions: list[str]) -> dict[str, str]:
-        """세션 -> 가장 이른 메시지의 폴더(훅 기록이 없는 세션의 시작 폴더)."""
-        out: dict[str, str] = {}
-        with self._lock:
-            for i in range(0, len(sessions), 500):
-                part = sessions[i:i + 500]
-                for sid, cwd, _at in self.conn.execute(
-                        "SELECT session, cwd, MIN(at) FROM tokens_entries WHERE cwd IS NOT NULL AND session IN (%s)"
-                        " GROUP BY session" % ",".join("?" * len(part)), part):
-                    out[sid] = cwd
+    def session_first_cwds(self, sessions: list[str]) -> dict[str, tuple[str, int]]:
+        """세션 -> (가장 이른 메시지의 폴더, 그 시각). 훅 기록이 없는 세션의 시작 폴더다."""
+        out: dict[str, tuple[str, int]] = {}
+        for i in range(0, len(sessions), 500):
+            part = sessions[i:i + 500]
+            for sid, cwd, at in self.read(
+                    "SELECT session, cwd, MIN(at) FROM tokens_entries WHERE cwd IS NOT NULL AND session IN (%s)"
+                    " GROUP BY session" % ",".join("?" * len(part)), tuple(part)):
+                out[sid] = (cwd, at)
         return out
 
     def request_sources_put(self, file: str, rows: list[tuple], mark: tuple[str, str]) -> None:
@@ -906,15 +1015,14 @@ class DashDB:
         if not rows:
             return 0
         with self._lock, self.conn:
-            before = self.conn.total_changes
-            self.conn.executemany(
+            cur = self.conn.executemany(
                 "INSERT INTO proxy_requests (%s) VALUES"
                 " (%s) ON CONFLICT(uniq) DO UPDATE SET %s WHERE %s" % (
                     self.PROXY_COLS, ", ".join("?" * len(self.PROXY_COLS.split(","))),
                     ", ".join("%s = COALESCE(proxy_requests.%s, excluded.%s)" % (c, c, c) for c in self.PROXY_FILL),
                     " OR ".join("(proxy_requests.%s IS NULL AND excluded.%s IS NOT NULL)" % (c, c)
                                 for c in self.PROXY_FILL)), [r + (None,) * (24 - len(r)) for r in rows])
-            return self.conn.total_changes - before
+            return max(0, cur.rowcount)      # total_changes 는 트리거가 적은 줄까지 센다
 
     def proxy_prune(self, before: int) -> None:
         with self._lock, self.conn:
@@ -924,44 +1032,22 @@ class DashDB:
         """rid -> (라벨, 기기, 클라이언트, 모드). 대화 기록 메시지의 계정·실행 기기를 프록시 기록으로 맞출 때 쓴다."""
         out: dict[str, tuple[str, str, str | None, str]] = {}
         rids = [r for r in rids if r]
-        with self._lock:
-            for i in range(0, len(rids), 500):
-                part = rids[i:i + 500]
-                for rid, label, device, client, mode in self.conn.execute(
-                        "SELECT rid, label, device, client, mode FROM proxy_requests WHERE rid IN (%s)"
-                        % ",".join("?" * len(part)), part):
-                    out[rid] = (label, device or "", client, mode or "swap")
+        for i in range(0, len(rids), 500):
+            part = rids[i:i + 500]
+            for rid, label, device, client, mode in self.read(
+                    "SELECT rid, label, device, client, mode FROM proxy_requests WHERE rid IN (%s)"
+                    % ",".join("?" * len(part)), tuple(part)):
+                out[rid] = (label, device or "", client, mode or "swap")
         return out
 
-    def proxy_sessions(self, label: str, since: int) -> list[str]:
-        """프록시가 이 라벨로 보낸 요청이 들어 있는 대화 세션(훅 기록과 다른 계정으로 간 요청 포함)."""
-        with self._lock:
-            return [r[0] for r in self.conn.execute(
-                "SELECT DISTINCT t.session FROM proxy_requests p JOIN tokens_entries t ON t.rid = p.rid"
-                " WHERE p.label = ? AND p.at >= ? AND t.session IS NOT NULL", (label, since))]
-
-    def proxy_unmatched(self, label: str, since: int, session: str | None = None) -> list[tuple]:
-        """이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청). pass 모드는 서비스 기록이 센다.
-        끝 칸들: 부른 세션, 부모 세션, 출처표의 (출처, 이름, 등급, 봇, 봇 등급). session 을 주면 그 세션이 부른 것만."""
-        with self._lock:
-            return self.conn.execute(
-                "SELECT p.at, p.device, p.model, p.input, p.output, p.cache_read, p.cache_write, p.client,"
-                " p.sid, p.parent, a.source, a.name, a.grade, a.bot, a.bot_grade, p.cache_write_1h"
-                " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
-                " LEFT JOIN request_sources a ON a.uniq = p.uniq"
-                " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
-                " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
-                "      + COALESCE(p.cache_write, 0)) > 0 AND (?3 IS NULL OR p.sid = ?3) ORDER BY p.at",
-                (label, since, session)).fetchall()
-
-    def proxy_usage_rows(self, label: str, since: int) -> list[tuple]:
-        """사용률 배분(proxy_window_attr)용 이 라벨의 프록시 행 전부(swap·pass) 시각순:
-        (at, dur_ms, device, client, mode, model, input, output, cache_read, cache_write, u5, u7, r5, r7, rid)."""
-        with self._lock:
-            return self.conn.execute(
-                "SELECT at, dur_ms, device, client, mode, model, input, output, cache_read, cache_write,"
-                " u5, u7, r5, r7, rid FROM proxy_requests WHERE label = ? AND at >= ? ORDER BY at",
-                (label, since)).fetchall()
+    def proxy_unmatched(self, label: str, since: int, session: str) -> list[tuple]:
+        """세션 session 이 부른 프록시 요청 중 이 맥의 대화 기록에 없는 것(제목 짓기, 압축 등). pass 모드는 서비스 기록이 센다."""
+        return self.read(
+            "SELECT p.at, p.model, p.input, p.output, p.cache_read, p.cache_write, p.cache_write_1h"
+            " FROM proxy_requests p LEFT JOIN tokens_entries t ON p.rid IS NOT NULL AND t.rid = p.rid"
+            " WHERE p.label = ? AND p.at >= ? AND t.uniq IS NULL AND COALESCE(p.mode, 'swap') != 'pass'"
+            " AND (COALESCE(p.input, 0) + COALESCE(p.output, 0) + COALESCE(p.cache_read, 0)"
+            "      + COALESCE(p.cache_write, 0)) > 0 AND p.sid = ? ORDER BY p.at", (label, since, session))
 
     def proxy_latest(self, since: int) -> dict[str, tuple]:
         """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7). at 은 그 값을 받은 시각.
@@ -998,24 +1084,41 @@ class DashDB:
 
     def proxy_errors(self, since: int) -> list[dict]:
         """실패한 요청을 종류별로. 부른 쪽이 스스로 끊은 것(client_closed)은 실패가 아니라 뺀다."""
-        with self._lock:
-            return [{"err": err or "http_%d" % status, "n": n, "last": last} for status, err, n, last in
-                    self.conn.execute(
-                        "SELECT status, err, COUNT(*), MAX(at) FROM proxy_requests WHERE at >= ?"
-                        " AND (status >= 400 OR err IS NOT NULL) AND COALESCE(err, '') <> 'client_closed'"
-                        " GROUP BY COALESCE(err, status) ORDER BY 3 DESC, 4 DESC", (since,))]
+        return [{"err": err or "http_%d" % status, "n": n, "last": last} for status, err, n, last in
+                self.read(
+                    "SELECT status, err, COUNT(*), MAX(at) FROM proxy_requests WHERE at >= ?"
+                    " AND (status >= 400 OR err IS NOT NULL) AND COALESCE(err, '') <> 'client_closed'"
+                    " GROUP BY COALESCE(err, status) ORDER BY 3 DESC, 4 DESC", (since,))]
 
-    def tokens_report(self, days: int) -> list[tuple]:
-        """날짜 x 모델 집계 행. cost 합계와 '비용 미상' 엔트리 수를 함께 돌려준다."""
-        since = time.strftime(
-            "%Y-%m-%d", time.localtime(now_i() - (days - 1) * 86400))
-        with self._lock:
-            return self.conn.execute(
-                "SELECT date, model, COUNT(*), SUM(input), SUM(output),"
-                " SUM(cache_5m), SUM(cache_1h), SUM(cache_read), SUM(cost),"
-                " SUM(CASE WHEN cost IS NULL THEN 1 ELSE 0 END)"
-                " FROM tokens_entries WHERE date >= ?"
-                " GROUP BY date, model ORDER BY date DESC, model", (since,)).fetchall()
+    def daily_rows(self, since: str, until: str = "9999") -> list[tuple]:
+        """날짜 x 모델 집계 행(since <= 날짜 <= until). cost 합계와 '비용 미상' 엔트리 수를 함께 돌려준다."""
+        return self.read(
+            "SELECT date, model, COUNT(*), SUM(input), SUM(output),"
+            " SUM(cache_5m), SUM(cache_1h), SUM(cache_read), SUM(cost),"
+            " SUM(CASE WHEN cost IS NULL THEN 1 ELSE 0 END)"
+            " FROM tokens_entries WHERE date >= ? AND date <= ?"
+            " GROUP BY date, model ORDER BY date DESC, model", (since, until))
+
+    def recent_window(self, label: str, since: int) -> str | None:
+        """since 뒤 조회로 본 기준 창(window_kind 와 같은 규칙). 사용률이 하나도 없으면 None.
+
+        새 줄부터 보고 정해지면 멈춘다 - 대개 첫 줄에서 끝난다.
+        """
+        seen_7d = False
+        with self._read_lock:
+            cur = self._reader.execute("SELECT u5, u7 FROM history WHERE label=? AND at >= ?"
+                                       " ORDER BY at DESC, src DESC", (label, since))
+            for u5, u7 in cur:
+                if u5 is not None:
+                    cur.close()
+                    return "5h"
+                if u7 is not None:
+                    seen_7d = True
+                    if u7 < 1.0:
+                        break
+            cur.close()
+        return "7d" if seen_7d else None
+
 
 
 def iso_epoch(ts: Any) -> int | None:
@@ -1495,13 +1598,17 @@ def tailnet_names(data: dict) -> dict[str, str]:
 
 
 class PeerNames:
-    """테일넷 IP -> 기기 이름. `tailscale status --json` 을 10분마다 한 번만 읽는다(로컬 데몬 조회, 네트워크 0)."""
+    """테일넷 IP -> 기기 이름. `tailscale status --json` 을 10분마다 한 번만 읽는다(로컬 데몬 조회, 네트워크 0).
+
+    처음 한 번만 기다린다. 이후에는 아는 이름을 주고 뒤에서 다시 읽는다 - 데몬이 멈춰도 화면은 멈추지 않는다.
+    """
 
     TTL = 600
 
     def __init__(self, fixed: dict[str, str] | None = None):
         self.fixed = fixed          # 픽스처·시험용 고정 표
         self._map: dict[str, str] = {}
+        self._gen = 0
         self._at = 0
         self._lock = threading.Lock()
 
@@ -1518,6 +1625,17 @@ class PeerNames:
             return {}
         return tailnet_names(data)
 
+    def _reload(self) -> None:
+        got = self._load()
+        if got:                     # 못 읽었으면 알던 이름을 지우지 않는다
+            with self._lock:
+                if got != self._map:
+                    self._map, self._gen = got, self._gen + 1
+
+    def stamp(self) -> int:
+        """이름표가 바뀌면 달라지는 값."""
+        return self._gen
+
     def name(self, origin: str | None) -> str:
         if not origin:
             return ORIGIN_UNKNOWN
@@ -1528,12 +1646,28 @@ class PeerNames:
             table = self.fixed
         else:
             with self._lock:
-                if now_i() - self._at > self.TTL:
-                    self._map, self._at = self._load(), now_i()
+                due, first = now_i() - self._at > self.TTL, self._at == 0
+                if due:
+                    self._at = now_i()
+                    if first:
+                        self._map = self._load()
                 table = self._map
+            if due and not first:
+                threading.Thread(target=self._reload, name="peer-names", daemon=True).start()
         if ip and ip in table:
             return table[ip]
         return "SSH " + ip if ip else "SSH"
+
+
+def file_stamp(path: str | Path | None) -> tuple | None:
+    """파일이 바뀌었는지 보는 지문. 없으면 None."""
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
 
 
 class DeviceNames:
@@ -1580,6 +1714,12 @@ class DeviceNames:
                 table = {}
         self._table, self._sig = table, sig
 
+    def stamp(self) -> tuple | None:
+        """표가 바뀌면 달라지는 값."""
+        with self._lock:
+            self._refresh()
+            return self._sig
+
     def get(self, name: str) -> str:
         if not name:
             return name
@@ -1623,11 +1763,14 @@ def window_kind(history: list[tuple]) -> str:
     return "7d" if seen_7d else "5h"
 
 
-def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
+def account_windows(history: list[tuple], usage: Any, limits: list[dict],
                     now: int, kind: str = "5h", tracking_since: int | None = None,
-                    proxy_attr: dict[int, dict] | None = None) -> list[dict]:
+                    proxy_attr: dict[int, dict] | None = None, name_of: Any = str,
+                    split: Any = None) -> list[dict]:
     """프로브 기록의 초기화 시각으로 창(5h 또는 7d)을 나누고, 창마다 로컬 사용·한도 도달을 붙인다.
 
+    usage: cells.Usage - 구간 합계를 칸에서 더해 준다. name_of: 묶음 키의 출처 -> 화면 이름.
+    split: _caller_namer 의 것. 없으면 세션 수를 세지 않는다.
     도달 시각은 사용률이 처음 100% 로 찍힌 프로브와 첫 한도 에러 중 이른 쪽.
     untracked: 세션 기록(훅) 시작 시점에 이미 쓴 몫(0-1). 창 전체가 기록 전이면 None,
     기록 시작 전에 열린 창인데 그 직전 조회가 없어도 None(얼마나 썼는지 모른다).
@@ -1652,12 +1795,11 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
             if u >= 1.0 and w["hit_at"] is None:
                 w["hit_at"] = at
     for w in wins.values():
-        inside = [m for m in msgs if w["start"] <= m["at"] < w["reset"]]
-        for m in inside:
-            w["requests"] += 1
-            for key in ("input", "output", "cache_create", "cache_read", "cost"):
-                w[key] += m[key]
-        w["sessions"] = len({m["session"] for m in inside})
+        inside = usage.span(w["start"], w["reset"])
+        for a in inside.values():
+            for n, key in enumerate(USAGE_KEYS):
+                w[key] += a[n]
+        w["sessions"] = len({shown[0] for shown, _a in split(usage, inside, w["start"], w["reset"])}) if split else 0
         w["by_origin"] = {}
         w["_attr"] = next((a for r, a in (proxy_attr or {}).items()
                            if abs(r - w["reset"]) < RESET_JITTER_SEC), None)
@@ -1665,22 +1807,35 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
         if w["_attr"]:
             # 프록시 헤더가 히스토리에 안 들어간 경우(늦게 적재된 줄)에도 막대 합이 '최고'를 넘지 않게
             w["peak"] = max(w["peak"], w["_attr"]["last"])
-        w["_local"] = []                         # (시각, 로컬 토큰) - 조회 두 점 사이 로컬 사용을 빼는 데 쓴다
         w["_pre_tokens"] = 0                     # 기록 전 몫에 이미 든 서비스 토큰 - 표에는 보이되 출처 몫·1%당 토큰에는 안 넣는다
         # untracked 는 기록 시작 직전 조회값이다 - 그 조회 시각까지의 서비스 사용만 그 안에 들어 있다
         cut = None
         if tracking_since is not None and w["start"] < tracking_since < w["reset"]:
             cut = max((at for at, _u in w["_samples"] if at <= tracking_since), default=None)
-        for m in inside:
-            t = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
-            if m.get("pre_tracking") and cut is not None and m["at"] <= cut:
-                w["_pre_tokens"] += t
+        # 추정으로 남는 구간: 창에서 측정 구간 (from, until] 을 뺀 앞뒤
+        parts = [(w["start"], w["reset"])]
+        if measured is not None:
+            parts = [(w["start"], min(w["reset"], math.floor(measured[0]) + 1)),
+                     (max(w["start"], math.floor(measured[1]) + 1), w["reset"])]
+        if cut is not None:                      # 기록 전 몫이 끝나는 자리에서 한 번 더 나눈다
+            parts = [p for a, b in parts for p in ((a, min(b, cut + 1)), (max(a, cut + 1), b))]
+            w["_pre_tokens"] = sum(sum(a[1:5]) for k, a in usage.span(w["start"], cut + 1).items()
+                                   if usage.keys[k].pre)
+        for a, b in parts:
+            if a >= b:
                 continue
-            if measured is not None and measured[0] < m["at"] <= measured[1]:
-                continue
-            o = m.get("origin") or ORIGIN_UNKNOWN
-            w["by_origin"][o] = w["by_origin"].get(o, 0) + t
-            w["_local"].append((m["at"], t))
+            for k, agg in (inside if (a, b) == (w["start"], w["reset"]) else usage.span(a, b)).items():
+                key = usage.keys[k]
+                if key.pre and cut is not None and b <= cut + 1:
+                    continue
+                o = name_of(key.origin)
+                w["by_origin"][o] = w["by_origin"].get(o, 0) + sum(agg[1:5])
+
+        def local(lo: int, hi: int, parts: list = parts, cut: int | None = cut) -> list[tuple[int, int]]:
+            """lo < 시각 <= hi 의 로컬 (시각, 토큰) - 조회 두 점 사이 로컬 사용을 빼는 데 쓴다."""
+            return [(at, t) for a, b in parts for at, k, t in usage.tokens(max(a, lo + 1), min(b, hi + 1))
+                    if not (usage.keys[k].pre and cut is not None and at <= cut)]
+        w["_local"] = local
         for ev in limits:
             if ev["kind"] == limit_kind and w["start"] <= ev["at"] < w["reset"]:
                 if w["hit_at"] is None or ev["at"] < w["hit_at"]:
@@ -1697,6 +1852,9 @@ def account_windows(history: list[tuple], msgs: list[dict], limits: list[dict],
 
 
 LEDGER_ACTIVE_SEC = 3600   # 장부의 토큰 발급 한 번을 이만큼의 활동으로 본다(Aside 는 세션 시작 때만 받는다, 실측)
+
+
+USAGE_KEYS = ("requests", "input", "output", "cache_create", "cache_read", "cost")   # cells.Cell.agg 의 앞 6칸
 
 
 def external_slots(samples: list[tuple[int, float]], local: list[tuple[int, int]],
@@ -1742,6 +1900,11 @@ def proxy_weight(model: str, i: int, o: int, cr: int, cw: int) -> float:
     return cost
 
 
+def proxy_cost(model: str, i: int, o: int, cr: int, cw: int, cw1h: int | None) -> float:
+    """대화 기록이 없는 프록시 요청의 비용. 단가표에 없는 모델은 0."""
+    return entry_cost(model, proxy_tokens(i, o, cr, cw, cw1h), None) or 0.0
+
+
 def proxy_window_attr(rows: list[dict], dur: int) -> dict[int, dict]:
     """프록시 요청 행으로 창(초기화 시각)마다 사용률 증가분을 요청의 기기·도구에 나눈다(측정, 추정 아님).
 
@@ -1765,6 +1928,19 @@ def proxy_window_attr(rows: list[dict], dur: int) -> dict[int, dict]:
                  key=lambda x: x[0])
     ends = sorted(((r["at"], r["w"], r["name"]) for r in rows if r.get("w", 0) > 0), key=lambda x: x[0])
     end_at = [e[0] for e in ends]
+
+    def picked(lo: float, hi: float) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for _at, w, name in ends[bisect.bisect_right(end_at, lo):bisect.bisect_right(end_at, hi)]:
+            out[name] = out.get(name, 0.0) + w
+        return out
+
+    return fold_windows(obs, picked, dur)
+
+
+def fold_windows(obs: list[tuple], picked: Any, dur: int) -> dict[int, dict]:
+    """proxy_window_attr 의 규칙 본체. obs: 관측 (시각, 사용률, 초기화 시각) 시각순,
+    picked(lo, hi): lo < 끝 <= hi 인 요청의 이름별 가중치 합."""
     out: dict[int, dict] = {}
     cur: dict | None = None
     cur_r: int | None = None
@@ -1785,12 +1961,10 @@ def proxy_window_attr(rows: list[dict], dur: int) -> dict[int, dict]:
         if u <= cur["last"] + 1e-9:
             continue
         delta = (u - cur["last"]) * 100
-        picked: dict[str, float] = {}
-        for _at, w, name in ends[bisect.bisect_right(end_at, cur["_cut"]):bisect.bisect_right(end_at, h)]:
-            picked[name] = picked.get(name, 0.0) + w
-        total = sum(picked.values())
+        weights = picked(cur["_cut"], h)
+        total = sum(weights.values())
         if total > 0:
-            for name, w in picked.items():
+            for name, w in weights.items():
                 cur["shares"][name] = cur["shares"].get(name, 0.0) + delta * w / total
         else:
             cur["outside"] += delta
@@ -1812,12 +1986,13 @@ def ledger_active(events: list[tuple[int, str]]) -> dict[int, set[str]]:
 
 def account_insights(windows: list[dict], summary: dict, history: list[tuple],
                      now: int, tracking_since: int | None = None,
-                     ledger: list[tuple[int, str]] | None = None, local_known: bool = True) -> dict:
+                     active_src: dict[int, set[str]] | None = None, local_known: bool = True) -> dict:
     """상세 화면 분석 카드용 추정치. 창의 external_pct·origin_pct·ext_split 도 여기서 채운다.
 
     tokens_per_pct: 창 1% 당 로컬 토큰. 외부 사용이 섞인 창은 비율이 낮아지므로
     로컬 사용이 있는 창 중 비율이 가장 높은(가장 순수한) 창을 기준으로 삼는다.
     기록 시작 전에 이미 쓴 몫(untracked)은 빼고 그 뒤 증가분만 나눈다.
+    active_src: 15분 칸 -> 그때 장부에 활동이 있던 출처들(ledger_active).
     """
     def wtokens(w: dict) -> int:
         return (w["input"] + w["output"] + w["cache_create"] + w["cache_read"]
@@ -1835,7 +2010,6 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
     closed_ratios = ratio_of([w for w in windows if not w["active"]])
     basis = "closed" if closed_ratios else ("active" if ratio_of(windows) else None)
     per_pct = max(closed_ratios) if closed_ratios else (max(ratio_of(windows)) if basis else None)
-    active_src = ledger_active(ledger or [])
     for w in windows:
         attr = w.get("_attr")
         local = wtokens(w) / per_pct if per_pct else 0.0
@@ -1894,7 +2068,8 @@ def account_insights(windows: list[dict], summary: dict, history: list[tuple],
                 samples = before[-1:] + [s for s in samples if s[0] > tracking_since]
             if attr:
                 samples = [s for s in samples if s[0] <= attr["from"]]
-            slots = external_slots(samples, w["_local"], per_pct or 1e18)
+            used = w["_local"](samples[0][0], samples[-1][0]) if len(samples) > 1 else []
+            slots = external_slots(samples, used, per_pct or 1e18)
             shares: dict[str, float] = {}
             for t, v in slots.items():
                 srcs = active_src.get(t)
@@ -2061,6 +2236,11 @@ class CctResult:
         self.cmd = cmd
 
     @property
+    def ran(self) -> bool:
+        """명령이 끝까지 돌았다(rc 가 0 이 아니어도). 시간 초과, 실행 실패, 신호로 죽은 것은 거짓."""
+        return self.rc >= 0 and self.rc not in (124, 125)
+
+    @property
     def message(self) -> str:
         """토스트용 한 줄. 이미 마스킹된 문자열이다."""
         body = (self.out or self.err or "").strip()
@@ -2141,6 +2321,28 @@ class Cct:
         ms = int((time.monotonic() - t0) * 1000)
         return CctResult(rc, mask(strip_ansi(out)), mask(strip_ansi(err)), ms,
                          mask("cct " + " ".join(args)))
+
+    def signature(self) -> tuple:
+        """읽기 명령의 답을 바꾸는 파일들의 지문. 터미널에서 친 cct use 도 여기서 드러난다."""
+        wallet = Path(self.base_env().get("CCT_ENV_FILE") or self.home + "/.claude/tokens.env")
+        side = Path(str(wallet) + ".fallback")
+        paths = [wallet, wallet.with_name("cct-active"), Path(str(wallet) + ".bak"), Path(str(wallet) + ".lock"),
+                 side / "order", side / "blocked", side / "proxy", side / "proxy-devices", side / "runs",
+                 Path(self.cct_path)]
+        if self.proxy_config:
+            paths.append(Path(self.proxy_config))
+        if self.services_dir:
+            paths.append(Path(self.services_dir))
+            for _name, d in service_dirs(self.services_dir):
+                paths += [d / "auth" / "token", d / "assign.jsonl"]      # 내용은 읽지 않고 지문만 본다
+        sig: list = []
+        for p in paths:
+            try:
+                st = p.lstat()
+                sig.append((st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode))
+            except OSError:
+                sig.append(None)
+        return tuple(sig)
 
     # -- 읽기(오프라인)
     def status(self) -> tuple[dict, CctResult]:
@@ -3009,8 +3211,7 @@ class App:
         self.peers = peers or PeerNames()      # 접속 출처 IP -> 테일넷 기기 이름
         self.tokens_enabled = tokens_enabled   # False 면(--no-tokens) 로컬 사용을 모르는 것으로 본다
         self.token_log = token_log             # cct-token.sh 장부 (Aside 등 토큰 브릿지 사용 기록)
-        self._ledger: tuple[tuple, list] | None = None
-        self._split: tuple[float, dict] | None = None
+        self._ledger: tuple[tuple, dict] | None = None
         self.state = state
         self.providers = providers            # ProviderManager | None (GPT·Grok 사용량)
         self.agy = agy                        # AgyUsage | None (로컬 agy CLI 로 읽는 사용량)
@@ -3019,6 +3220,11 @@ class App:
             agy.on_done = self._agy_done
         self.db = db or DashDB()          # 기본은 프로세스 내 메모리 DB(테스트 친화)
         self.projects = projects or pj.Projects(self.db, sessions_file=sessions_file)
+        self._marks: tuple = (0, {}, {}, set())
+        self._marks_sig: tuple | None = None
+        self._callers: tuple[tuple | None, dict, dict] = (None, {}, {})      # _caller_namer 의 기억
+        self.cells = cl.Cells(self.db, self._marks_view, label_at, origin_at, proxy_cost, proxy_weight,
+                              SVC_ORIGIN_RE.match)
         self.scanner = scanner
         self.notifier = notifier          # callable(title, message) - 실서버는 notify_macos
         self.web_dir = Path(web_dir).expanduser()
@@ -3033,9 +3239,15 @@ class App:
         self.refresh_started_at: int | None = None
         self.refreshed_at: int | None = None        # 하나라도 성공한 마지막 수집의 완료 시각
         self._refresh_lock = threading.Lock()
-        self._snap_lock = threading.RLock()
-        self._snap: tuple | None = None
-        self._snap_at = 0.0
+        sig = cct.signature
+        self._snap = pb.Watched(self._read_snapshot, sig, SNAPSHOT_TTL, lambda v: v[0].get("_ran", True))
+        self._shell = {path: pb.Watched(read, sig, SNAPSHOT_TTL, lambda v: v[1].ran)
+                       for path, read in (("/api/proxy", cct.proxy_state), ("/api/fallback", cct.fallback_show),
+                                          ("/api/services", cct.svc_ls))}
+        self._switch_lock = threading.Lock()        # 전환은 한 번에 하나 - 응답의 상태가 자기 전환 뒤의 것이 되게
+        self.published = pb.Published()
+        self._last_body: dict[str, Any] = {}        # 경로 -> 마지막 응답(내용이 같으면 압축을 다시 하지 않는다)
+        self._static: dict[str, tuple] = {}         # 정적 파일 -> (지문, 응답)
         self._last_probe: dict[str, float] = {}
         self._passive_seen: tuple[int, int] | None = None   # statusline 캐시 (mtime_ns, size)
         self._pool = ThreadPoolExecutor(max_workers=PROBE_WORKERS, thread_name_prefix="probe")
@@ -3051,6 +3263,10 @@ class App:
             return
         self._sched = threading.Thread(target=self._sched_loop, name="auto-refresh", daemon=True)
         self._sched.start()
+
+    def start_warm(self) -> None:
+        """첫 방문이 기다리지 않게 뒤에서 채운다. 셸의 읽기 명령만 부르고 프로브는 하지 않는다."""
+        threading.Thread(target=self._warm, name="warm", daemon=True).start()
 
     def close(self) -> None:
         self._stop.set()
@@ -3082,6 +3298,15 @@ class App:
                 self._expire_alerts()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("지난 알림 정리 실패: %s", type(exc).__name__)
+            try:
+                if self.db.touched_elsewhere():
+                    self.cells.forget()
+                self.cells.sync()                         # 보는 사람이 없어도 쌓인 변경 표시는 비운다
+                if self.cells.trim(now_i() - 40 * 86400):
+                    self._warm()                          # 다음 방문이 다시 읽기를 기다리지 않게
+                self._prebuild()
+            except Exception as exc:                      # 스케줄러는 죽지 않는다
+                log.warning("미리 만들기 실패: %s", type(exc).__name__)
             nxt = self.next_auto_at
             if not nxt or time.time() < nxt:
                 continue
@@ -3208,38 +3433,51 @@ class App:
         if changed:
             self.state.save()
 
-    # -- 읽기 스냅샷(status/doctor/ls, 5초 캐시)
-    def snapshot(self, force: bool = False) -> tuple[dict, dict, list]:
-        with self._snap_lock:
-            fresh = self._snap is not None and (time.monotonic() - self._snap_at) < SNAPSHOT_TTL
-            if fresh and not force:
-                return self._snap
-            status, r1 = self.cct.status()
-            doctor, r2 = self.cct.doctor()
-            entries, r3 = self.cct.ls()
-            for r in (r1, r2, r3):
-                if r.rc != 0:     # 정상 읽기는 로그를 채우지 않는다(30초 폴링이라 소음)
-                    self.state.log_add(r.cmd, r.rc, r.ms)
-            self._snap = (status, doctor, entries)
-            self._snap_at = time.monotonic()
-            return self._snap
+    # -- 읽기 스냅샷(status/doctor/ls)
+    def _read_snapshot(self) -> tuple[dict, dict, list]:
+        """세 명령은 서로 기대지 않으므로 함께 돌린다. 지갑이 읽는 사이 바뀌면 지문이 달라져 다시 읽힌다."""
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="snapshot") as pool:
+            jobs = [pool.submit(f) for f in (self.cct.status, self.cct.doctor, self.cct.ls)]
+            (status, r1), (doctor, r2), (entries, r3) = (j.result() for j in jobs)
+        for r in (r1, r2, r3):
+            if r.rc != 0:     # 정상 읽기는 로그를 채우지 않는다(30초 폴링이라 소음)
+                self.state.log_add(r.cmd, r.rc, r.ms)
+        if not (r1.ran and r2.ran and r3.ran):
+            status = {**status, "_ran": False}           # 끝까지 못 돈 읽기 - 있던 값을 덮지 않는다(Watched)
+        return status, doctor, entries
+
+    def snapshot(self) -> tuple[dict, dict, list]:
+        return self._snap.get()[0]
 
     def invalidate(self) -> None:
-        with self._snap_lock:
-            self._snap = None
-            self._snap_at = 0.0
+        """쓰기 명령 뒤에 부른다. 이 앞에 시작한 읽기는 결과를 남기지 못한다."""
+        for w in (self._snap, *self._shell.values()):
+            w.invalidate()
 
     def labels(self) -> list[str]:
         return [e["label"] for e in self.snapshot()[2]]
 
     # -- 상태 조립(PLAN 4.3)
-    def build_state(self) -> dict:
+    def build_state(self, snap: tuple | None = None) -> dict:
         # 계정 값보다 먼저 읽는다 - 옛 값과 "끝남"이 함께 나가면 화면이 결과를 잘못 읽는다
         refreshing, running = self.refreshing, list(self.refreshing_labels)
-        status, doctor, entries = self.snapshot()
+        status, doctor, entries = snap or self.snapshot()
         active = status.get("active")
         if active in (None, "", "none", "invalid"):
             active = None
+        status = {k: v for k, v in status.items() if k != "_ran"}
+        degraded: list[str] = []
+
+        def part(name: str, read: Callable[[], Any], blank: Any) -> Any:
+            """한 부분이 죽어도 나머지는 보인다. 빠진 부분은 이름을 화면에 알린다."""
+            try:
+                return read()
+            except Exception as exc:
+                log.warning("상태의 일부를 읽지 못함(%s): %s", name, type(exc).__name__)
+                if name not in degraded:
+                    degraded.append(name)
+                return blank
+
         accounts = []
         for e in entries:
             rec = self.state.account(e["label"])
@@ -3251,7 +3489,8 @@ class App:
                 "usage": rec.get("usage"),
                 "usage_at": rec.get("usage_at"),
                 "check": rec.get("check"),
-                "plan": self.plan_of(e["label"]),
+                "plan": part("요금제", lambda label=e["label"]: self.plan_of(label),
+                             {"name": None, "auto": True, "window": None}),
             })
         live = self._live_or_blank(active)
         auto = self.state.auto_min()
@@ -3275,9 +3514,10 @@ class App:
             "refreshed_at": self.refreshed_at,
             "settings": self.state.settings_view(),
             "alerts": self.state.alerts_view(labels=[e["label"] for e in entries]),
-            "providers": (self.providers.view() if self.providers is not None else [])
-                         + ([self.agy.view()] if self.agy is not None else []),
+            "providers": (part("GPT와 Grok", self.providers.view, []) if self.providers is not None else [])
+                         + (part("agy", lambda: [self.agy.view()], []) if self.agy is not None else []),
             "log": self.state.log_view(),
+            "degraded": degraded,
         }
 
     # -- 공통 헬퍼
@@ -3459,8 +3699,9 @@ class App:
             self._unmark_refresh()
 
     # -- API
-    def api_state(self) -> tuple[int, dict]:
-        return 200, self.build_state()
+    def api_state(self) -> Any:
+        snap, at, stale = self._snap.get()
+        return pb.Body(self.build_state(snap), at, stale)
 
     def api_live(self) -> tuple[int, dict]:
         status = self.snapshot()[0]
@@ -3544,30 +3785,34 @@ class App:
         lines 는 cct use 출력 그대로. notes = lines 의 둘째 줄부터(헬퍼 런 수·프록시 응답 없음 안내 - 다시
         해석하지 않는다) + 이 전환이 닿지 않는 런타임 안내(svc-use 로 지정된 서비스, 토큰을 이미 받아 든 도구).
         """
-        r = self.cct.use(label)
-        self.state.log_add(r.cmd, r.rc, r.ms)
-        self.state.save()
-        self.invalidate()
-        if r.rc != 0:
-            errs = [ln.strip() for ln in strip_ansi(r.err or "").splitlines() if ln.strip()]
-            if r.rc not in (2, 124) and errs:
-                # sticky 는 바뀌고 전역 전환만 실패하면 stdout 첫 줄이 성공 줄이다 - 실패 사유(stderr)를 보인다
-                return self._err(409, "cct_failed", " · ".join(errs))
-            return self._cct_err(r)
-        lines = [ln.strip() for ln in strip_ansi(r.out or "").splitlines() if ln.strip()]
-        px, _ = self.cct.proxy_state()
-        if isinstance(px, dict):
-            px = self._with_device_names(px)
-        notes = lines[1:]
-        rows, _ = self.cct.svc_ls()
-        for row in rows or []:
-            if row.get("label") and row["label"] != label:
-                notes.append("서비스 %s 는 지정 계정 %s 유지 (cct svc-use)" % (row["name"], row["label"]))
-        if isinstance(px, dict) and px.get("installed"):
-            notes.append("프록시를 거치지 않고 토큰을 이미 받아 든 도구(프록시 전에 연 셸의 gjc·claude -p 등)는"
-                         " cct refresh 또는 재시작 뒤 바뀝니다")
-        return self._ok({"label": label, "message": r.message, "lines": lines, "notes": notes,
-                         "proxy": px, "hint": "열린 터미널은 cct refresh"})
+        with self._switch_lock:
+            r = self.cct.use(label)
+            self.state.log_add(r.cmd, r.rc, r.ms)
+            self.state.save()
+            self.invalidate()
+            if r.rc != 0:
+                errs = [ln.strip() for ln in strip_ansi(r.err or "").splitlines() if ln.strip()]
+                if r.rc not in (2, 124) and errs:
+                    # sticky 는 바뀌고 전역 전환만 실패하면 stdout 첫 줄이 성공 줄이다 - 실패 사유(stderr)를 보인다
+                    return self._err(409, "cct_failed", " · ".join(errs))
+                return self._cct_err(r)
+            # 전환 뒤의 상태를 함께 읽는다. 이어지는 화면의 읽기도 이 값을 받는다
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="switch") as pool:
+                jobs = [pool.submit(w.get) for w in (self._shell["/api/proxy"], self._shell["/api/services"], self._snap)]
+                (px, _), (rows, _) = (j.result()[0] for j in jobs[:2])
+                jobs[2].result()
+            lines = [ln.strip() for ln in strip_ansi(r.out or "").splitlines() if ln.strip()]
+            if isinstance(px, dict):
+                px = self._with_device_names(dict(px))
+            notes = lines[1:]
+            for row in rows or []:
+                if row.get("label") and row["label"] != label:
+                    notes.append("서비스 %s 는 지정 계정 %s 유지 (cct svc-use)" % (row["name"], row["label"]))
+            if isinstance(px, dict) and px.get("installed"):
+                notes.append("프록시를 거치지 않고 토큰을 이미 받아 든 도구(프록시 전에 연 셸의 gjc·claude -p 등)는"
+                             " cct refresh 또는 재시작 뒤 바뀝니다")
+            return self._ok({"label": label, "message": r.message, "lines": lines, "notes": notes,
+                             "proxy": px, "hint": "열린 터미널은 cct refresh"})
 
     def api_off(self) -> tuple[int, dict]:
         r = self.cct.off()
@@ -3670,11 +3915,11 @@ class App:
         return self._ok({"card_order": self.state.settings_view()["card_order"]})
 
     # -- 폴백 순서·강제 전환 (cct fallback 을 그대로 부른다, 프로브 0회)
-    def api_fallback(self) -> tuple[int, dict]:
-        data, r = self.cct.fallback_show()
+    def api_fallback(self) -> Any:
+        (data, r), at, stale = self._shell["/api/fallback"].get()
         if r.rc != 0 or data is None:
             return self._cct_err(r)
-        return 200, data
+        return pb.Body(data, at, stale)
 
     def api_fallback_order(self, body: dict) -> tuple[int, dict]:
         if body.get("reset") is True:
@@ -3688,6 +3933,7 @@ class App:
             if len(set(labels)) != len(labels):
                 return self._err(400, "bad_request", "같은 계정이 두 번 들어 있습니다")
         data, r = self.cct.fallback_order(labels)
+        self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         if r.rc != 0 or data is None:
@@ -3706,6 +3952,7 @@ class App:
                              or not all(isinstance(x, str) and RUN_RE.match(x) for x in runs)):
             return self._err(400, "bad_request", "runs 는 16자리 런 ID 목록이어야 합니다")
         data, r = self.cct.fallback_switch(label, None if all_runs else runs)
+        self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         if r.rc not in (0, 1) or data is None:
@@ -3718,18 +3965,19 @@ class App:
         if err:
             return err
         data, r = self.cct.fallback_unblock(label)
+        self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         if r.rc != 0 or data is None:
             return self._cct_err(r)
         return 200, {"ok": True, "fallback": data}
 
-    def api_proxy(self) -> tuple[int, dict]:
-        data, r = self.cct.proxy_state()
+    def api_proxy(self) -> Any:
+        (data, r), at, stale = self._shell["/api/proxy"].get()
         if r.rc != 0 or data is None:
             return self._cct_err(r)
-        data["errors"] = self.db.proxy_errors(now_i() - 86400)
-        return 200, self._with_device_names(data)
+        data = dict(data, errors=self.db.proxy_errors(now_i() - 86400))
+        return pb.Body(self._with_device_names(data), at, stale)
 
     def _with_device_names(self, data: dict) -> dict:
         """프록시 상태에 기기 별칭(names: {원래 이름: 별칭})을 붙인다. 표에 있는 기기만."""
@@ -3747,11 +3995,11 @@ class App:
             return err
         return self._switch(label)
 
-    def api_services(self) -> tuple[int, dict]:
-        rows, r = self.cct.svc_ls()
+    def api_services(self) -> Any:
+        (rows, r), at, stale = self._shell["/api/services"].get()
         if rows is None:
             return self._cct_err(r)
-        return 200, {"services": rows}
+        return pb.Body({"services": rows}, at, stale)
 
     def api_svc_use(self, body: dict) -> tuple[int, dict]:
         name = body.get("service")
@@ -3764,6 +4012,7 @@ class App:
             if err:
                 return err
         r = self.cct.svc_use(name, label)
+        self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         if r.rc != 0:
@@ -3778,6 +4027,7 @@ class App:
         if not isinstance(on, bool):
             return self._err(400, "bad_request", "on 은 true 또는 false 여야 합니다")
         r = self.cct.svc_fallback(name, on)
+        self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
         self.state.save()
         if r.rc != 0:
@@ -3852,8 +4102,7 @@ class App:
         except (TypeError, ValueError):
             return self._err(400, "bad_request", "hours 는 정수여야 합니다")
         hours = max(1, min(hours, HIST_RETAIN_DAYS * 24))
-        return 200, {"ok": True, "hours": hours,
-                     "series": self.db.history_series(hours)}
+        return self._publish(("history", hours))
 
     def api_tokens(self, query: dict) -> tuple[int, dict]:
         try:
@@ -3863,7 +4112,7 @@ class App:
         days = max(1, min(days, TOKENS_DAYS_MAX))
         if self.scanner is not None:
             self.scanner.kick()      # 낡았으면 백그라운드 재스캔(디스크 읽기만)
-        return 200, self._tokens_payload(days)
+        return self._publish(("tokens", days))
 
     def api_account(self, query: dict) -> tuple[int, dict]:
         """계정 1개의 상세 - 세션 훅 기록으로 이 맥의 메시지를 그 계정에 귀속한다."""
@@ -3882,7 +4131,120 @@ class App:
             return 200, self._session_requests(label, session, days)
         if self.scanner is not None:
             self.scanner.kick()
-        return 200, self._account_payload(label, days)
+        # top: 세션 표의 앞줄 수. 화면은 접힌 표의 앞줄만 받고, 펼칠 때 전체를 다시 받는다
+        raw = (query.get("top") or [""])[0]
+        if raw and not (raw.isdigit() and 1 <= int(raw) <= 1000):
+            return self._err(400, "bad_request", "top 은 1~1000 정수여야 합니다")
+        return self._publish(("account", label, days, int(raw) if raw else 0))
+
+    # -- 만들어 둔 응답(published.py)
+    def _version(self, name: tuple) -> tuple:
+        """이 응답이 기대는 것 전부의 지금 판 번호. 하나라도 다르면 다시 만든다."""
+        rev, kind, today = self.cells.sync(), name[0], today_str()
+        if kind == "history":
+            return rev, today
+        if kind == "tokens":
+            sc = self.scanner
+            return (self.cells.dates_rev, today, sc and (sc.enabled, sc.scanning, sc.scanned_at, sc.error,
+                                                         tuple(sc.progress.values())))
+        base = (rev, today, self.device_names.stamp(), self.peers.stamp(), file_stamp(self.proxy_config_path),
+                self._ledger_stamp(), self.tokens_enabled,
+                self.scanner is None or self.scanner.scanned_at is not None, str(self.sessions_file))
+        if kind == "split":
+            return *base, tuple(self.labels())
+        return *base, self.projects.rev, self.state.plan_usd(name[1]), self.state.settings_view().get("show_titles")
+
+    def _build(self, name: tuple) -> tuple[dict, float]:
+        now, kind = now_i(), name[0]
+        until: float = now + VIEW_TTL
+        if kind == "history":
+            return {"ok": True, "hours": name[1], "series": self.db.history_series(name[1])}, until
+        if kind == "tokens":
+            return self._tokens_payload(name[1]), until
+        if kind == "split":
+            payload = self._split_payload()
+            resets = [w["reset"] for w in payload["split"].values()]
+        else:
+            payload = self._account_payload(*name[1:])
+            resets = [w["reset"] for w in payload["windows"]]
+        return payload, min([until] + [r for r in resets if r > now])     # 창이 닫히는 순간 '지금 창'이 바뀐다
+
+    def _publish(self, name: tuple, touch: bool = True) -> Any:
+        return self.published.get(name, lambda: self._version(name), lambda: self._build(name), touch)
+
+    # 첫 화면이 읽는 응답. 준비돼 있으면 index.html 에 함께 실어 왕복을 없앤다.
+    BOOT = {"/api/split": ("split",), "/api/history?hours=24": ("history", 24),
+            "/api/tokens?days=%d" % TOKENS_DAYS_DEFAULT: ("tokens", TOKENS_DAYS_DEFAULT)}
+
+    def _prebuild(self) -> None:
+        """누가 보고 있는 화면을 자료가 바뀔 때마다 미리 만든다. 보는 사람이 없으면 아무것도 하지 않는다."""
+        for name in self.published.recent(VIEWED_SEC):
+            if self._stop.is_set():
+                return
+            self._publish(name, touch=False)
+
+    def _warm(self) -> None:
+        """기동 직후 한 번: 날짜별 합계, 칸(이번 달과 최근 14일), 첫 화면 응답을 채운다."""
+        try:
+            self._publish(self.BOOT["/api/tokens?days=%d" % TOKENS_DAYS_DEFAULT], touch=False)
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="warm") as pool:
+                list(pool.map(lambda url: self._shell[url].get(), ("/api/proxy", "/api/services")))
+            now = now_i()
+            self.cells.warm(min(now - 15 * 86400, month_start(now)), self._stop.is_set)
+            for name in self.BOOT.values():
+                if not self._stop.is_set():
+                    self._publish(name, touch=False)
+        except Exception as exc:              # 못 데워도 첫 요청이 스스로 만든다
+            if not self._stop.is_set():
+                log.warning("미리 만들기 실패: %s", type(exc).__name__)
+
+    def static_body(self, target: Path) -> Any:
+        """정적 파일의 내용·ETag·압축본. 파일이 바뀔 때만 다시 읽는다."""
+        key, stamp = str(target), file_stamp(target)
+        got = self._static.get(key)
+        if got is None or got[0] != stamp or stamp is None:
+            got = self._static[key] = (stamp, pb.Body(target.read_bytes()))
+        return got[1]
+
+    def index_html(self, target: Path) -> bytes:
+        """index.html 에 자산 주소의 내용 해시와, 준비된 첫 화면 응답을 넣는다."""
+        html = self.static_body(target).raw.decode("utf-8")
+        for name in ASSETS:
+            asset = target.parent / name
+            if asset.is_file():
+                html = html.replace('"%s"' % name, '"%s?v=%s"' % (name, asset_tag(self.static_body(asset))), 1)
+        parts = ['%s:{"etag":%s,"as_of":%.3f,"stale":%s,"data":%s}' % (
+            json.dumps(url), json.dumps(b.etag), b.as_of, "true" if b.stale else "false", b.raw.decode("utf-8"))
+            for url, b in self.boot_data().items()]
+        # JSON 안의 < 를 바꿔 스크립트 태그가 중간에 닫히지 않게 한다
+        boot = "{" + ",".join(parts).replace("<", "\\u003c") + "}"
+        return html.replace("<!--boot-->", '<script type="application/json" id="boot">' + boot + "</script>",
+                            1).encode("utf-8")
+
+    def boot_data(self) -> dict[str, Any]:
+        """첫 화면에 실을 {주소: 응답}. 지금 판이 준비된 것만 싣고, 없는 것은 화면이 따로 요청한다."""
+        out: dict[str, Any] = {}
+
+        def put(url: str, ready: bool, read: Any) -> None:
+            try:
+                body = read() if ready else None
+            except Exception as exc:          # 하나가 죽어도 페이지는 열린다. 화면이 따로 물어 이유를 받는다
+                log.warning("첫 화면 자료를 못 실음(%s): %s", url.split("?")[0], type(exc).__name__)
+                return
+            if isinstance(body, pb.Body):
+                out[url] = body
+
+        put("/api/state", self._snap.ready(), self.api_state)
+        put("/api/proxy", self._shell["/api/proxy"].ready(), self.api_proxy)
+        put("/api/services", self._shell["/api/services"].ready(), self.api_services)
+        if self.cells.lock.acquire(timeout=0.02):       # 큰 계산이 도는 중이면 기다리지 않고 비워 둔다
+            try:
+                for url, name in self.BOOT.items():
+                    put(url, name[0] != "split" or self._snap.ready(),
+                        lambda name=name: self.published.peek(name, self._version(name)))
+            finally:
+                self.cells.lock.release()
+        return out
 
     def _session_requests(self, label: str, session: str, days: int) -> dict:
         """세션 1개에서 이 계정에 귀속된 요청 목록(대화 내용 없이 토큰·비용만)."""
@@ -3901,7 +4263,7 @@ class App:
                 "output": int(o or 0), "cache_create": int(c5m or 0) + int(c1h or 0),
                 "cache_read": int(cr or 0), "cost": float(cost or 0.0)}))
         # 대화 기록에 없는 이 세션의 보조 호출(제목 짓기, 압축 등) - 세션 표의 합과 맞게 함께 보인다
-        for (at, _dev, model, i, o, cr, cw, *_rest, cw1h) in self.db.proxy_unmatched(
+        for (at, model, i, o, cr, cw, cw1h) in self.db.proxy_unmatched(
                 label, now_i() - days * 86400, session):
             tokens = proxy_tokens(i, o, cr, cw, cw1h)
             reqs.append(mark_estimate({
@@ -3911,97 +4273,48 @@ class App:
         reqs.sort(key=lambda r: r["at"])
         return {"ok": True, "label": label, "session": session, "requests": reqs}
 
-    def _account_payload(self, label: str, days: int) -> dict:
-        since = now_i() - days * 86400
-        month0 = month_start(now_i())
-        marks, origins, host_ids = self.session_marks()
-        # 기록 시작 시점은 호스트 훅 기록으로만 잡는다 - 서비스 기록을 소급해도 다른 계정의 '기록 전' 몫이 바뀌지 않게
-        tracking_since = min((m[0][0] for sid, m in marks.items() if m and sid in host_ids),
-                             default=None)
-        # 7d 창은 since 보다 최대 7일 먼저 열린다 - 창 최고치와 기록 시작 시점 사용률을 알려면 그만큼 더 읽는다
-        history_all = self.db.label_history(label, since - WINDOW_7D_SEC)
-        wkind = window_kind(history_all)
-        _ui, ri, dur, _lk = WINDOW_KINDS[wkind]
-        history = [h for h in history_all if h[0] >= since - dur]
-        # 가장 오래된 창은 since 보다 먼저 시작할 수 있다 - 창 집계용 메시지는 그 시작부터 모은다
-        win_floor = min([since] + [h[ri] - dur for h in history if isinstance(h[ri], int)])
-        # 서비스 세션은 호출마다 하나씩 쌓인다 - 조회 범위 하루 전 이후에 시작한 것만 넣어 SQL 변수 수를 묶는다
-        svc_floor = min(win_floor, month0) - 86400
-        mine = [sid for sid, m in marks.items() if any(lbl == label for _, lbl in m)
-                and (sid in host_ids or m[-1][0] >= svc_floor)]
-        # 프록시가 이 계정으로 보낸 요청이 든 세션(다른 계정으로 시작했어도)
-        mine = sorted(set(mine) | set(self.db.proxy_sessions(label, min(win_floor, month0))))
-        rows = self.db.session_entries_rid(mine, min(win_floor, month0))
-        prox = self.db.proxy_rid_labels([r[10] for r in rows])
-        rid_sid = {r[10]: r[1] for r in rows if r[10]}
-        first_cwd = self.db.session_first_cwds(sorted({r[1] for r in rows if r[1]}))
-        mac = self.mac_name()
+    def _origin_namer(self) -> Any:
+        """묶음 키의 출처 -> 화면 이름. '어디서' = 실행 기기(README 결정과 절충). 프록시 기록이 있으면 그 기기·도구,
+        없으면 이 맥, 서비스 기록 세션이면 '<이름> · 서비스'. 응답 하나를 만드는 동안만 기억한다(별칭은 바뀔 수 있다)."""
+        known: dict[tuple, str] = {}
 
-        def svc_name(sid: str | None, at: int) -> str | None:
-            """서비스 기록 세션이면 '<이름> · 서비스'. 호스트(사람) 세션이면 None."""
-            if not sid or sid in host_ids:
-                return None
-            o = origin_at(origins.get(sid), at)
-            return self.origin_name(o) if o and SVC_ORIGIN_RE.match(o) else None
+        def name_of(origin: tuple) -> str:
+            got = known.get(origin)
+            if got is None:
+                kind = origin[0]
+                got = known[origin] = (self.origin_name(origin[1]) if kind == "svc" else
+                                       self.proxy_origin(*origin[1:]) if kind == "px" else self.mac_name())
+            return got
+        return name_of
 
-        def where(sid: str | None, at: int, rid: str | None) -> str:
-            """'어디서' = 실행 기기(README 결정과 절충). 프록시 기록이 있으면 그 기기·도구, 없으면 이 맥."""
-            svc = svc_name(sid, at)
-            if rid in prox:
-                _lbl, dev, client, mode = prox[rid]
-                return svc or self.proxy_origin(dev, client, mode)
-            return svc or mac
+    def _caller_namer(self) -> Any:
+        """묶음을 화면에서의 뜻으로 가르는 함수(split)를 만든다. 뜻 = (세션 표의 행, 프로젝트, 출처 등급, 부른 봇과 등급, 어디서, SSH 출처, 모델).
+        뜻이 같으면 같은 객체를 돌려준다. self.cells.lock 을 잡고 부르고 쓴다.
 
-        def place_of(sid: str | None, at: int, cwd: str | None, folder: str | None) -> dict:
-            """메시지의 프로젝트. 서비스가 임시 폴더에서 부른 것은 서비스 이름으로 적는다."""
-            place = self.projects.resolve(sid, cwd, at, folder=folder, start=first_cwd.get(sid or ""))
-            svc = svc_name(sid, at) if place["kind"] in ("temp", "none") else None
-            return {"kind": "service", "key": "svc:" + svc, "label": svc} if svc else place
+        기록을 남기지 않는 짧은 호출은 호출마다 세션 번호가 달라 키가 수만 개가 된다. 그래서 응답 사이에도 기억하고,
+        이름이 기대는 것(이름표, 세션 기록, 첫 폴더, 별칭) 중 하나라도 바뀌면 전부 버린다.
 
-        msgs, win_msgs = [], []
-        month_models: set[str] = set()
-        month_cost = 0.0
-        for (at, sid, project, model, i, o, c5m, c1h, cr,
-             cost, rid, cwd) in rows:
-            # 메시지 계정: 프록시 로그(실제로 보낸 계정)가 있으면 그것, 없으면 세션 훅 기록
-            got = prox[rid][0] if rid in prox else (label_at(marks[sid], at) if sid in marks else None)
-            if got != label:
-                continue
-            if at >= month0:
-                month_cost += float(cost or 0.0)
-                month_models.add(model or "")
-            if at < win_floor:
-                continue
-            m = {"at": at, "session": sid,
-                 "place": place_of(sid, at, cwd, project),
-                 # 기록 시작 전의 서비스 사용 후보: 창마다 기록 전 몫에 든 부분만 account_windows 가 뺀다
-                 "pre_tracking": (sid not in host_ids and tracking_since is not None
-                                  and at < tracking_since),
-                 "origin": where(sid, at, rid),
-                 # SSH 출처는 보조 정보다 - SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수 있다
-                 "via": self.via_name(origin_at(origins.get(sid), at)),
-                 "proxied": rid in prox,
-                 "model": model, "input": int(i or 0), "output": int(o or 0),
-                 "cache_create": int(c5m or 0) + int(c1h or 0),
-                 "cache_read": int(cr or 0), "cost": float(cost or 0.0)}
-            win_msgs.append(m)
-            if at >= since:
-                msgs.append(m)
-        # 이 맥의 대화 기록에 없는 프록시 요청(원격 기기, aside, gjc, 부가 요청)은 "<기기>[ · <도구>]" 몫으로
-        # 부른 세션을 알면 그 세션의 프로젝트로, 모르면 출처표의 출처로, 그것도 없으면 "대화 기록 없음"으로 센다.
-        unmatched = self.db.proxy_unmatched(label, min(win_floor, month0))
-        first_cwd.update(self.db.session_first_cwds(sorted({r[8] for r in unmatched if r[8]} - set(first_cwd))))
-        for (at, device, model, i, o, cr, cw, client, sid, parent,
-             source, source_name, grade, bot, bot_grade, cw1h) in unmatched:
-            tokens = proxy_tokens(i, o, cr, cw, cw1h)
-            cost = entry_cost(model or "", tokens, None) or 0.0
-            if at >= month0:
-                month_cost += cost
-                month_models.add(model or "")
-            if at < win_floor:
-                continue
-            dev = device or "?"
-            place = self.projects.resolve(sid, None, at, start=first_cwd.get(sid), parent=parent) if sid or parent else None
+        부른 세션을 알면 그 세션의 프로젝트로, 모르면 출처표의 출처로, 그것도 없으면 "대화 기록 없음"으로 센다.
+        """
+        cells, projects, name_of = self.cells, self.projects, self._origin_namer()
+        stamp = (projects.rev, cells.names_rev, self.device_names.stamp(), self.peers.stamp(),
+                 file_stamp(self.proxy_config_path))
+        if self._callers[0] != stamp:
+            self._callers = (stamp, {}, {})
+        _stamp, known, same = self._callers
+
+        def made(key: Any, at: int | None) -> tuple:
+            if key.call is None:
+                place = projects.resolve(key.session, key.cwd, at, folder=key.project,
+                                         start=cells.first_cwd(key.session))
+                if place["kind"] in ("temp", "none") and key.origin[0] == "svc":
+                    svc = name_of(key.origin)          # 서비스가 임시 폴더에서 부른 것은 서비스 이름으로 적는다
+                    place = {"kind": "service", "key": "svc:" + svc, "label": svc}
+                return key.session, place, None, None
+            sid, parent, source, source_name, grade, bot, bot_grade = key.call
+            _px, dev, client, _mode = key.origin
+            first = cells.first_cwd(sid)
+            place = projects.resolve(sid, None, at, start=first, parent=parent) if sid or parent else None
             if place is None or place["kind"] == "none":
                 if source:
                     place = {"kind": "source", "key": "source:" + source, "label": source_name}
@@ -4013,59 +4326,131 @@ class App:
                 grade = bot = None
             # 세션 표 행: 기록이 있는 세션은 그 세션, 나머지는 기기·도구·프로젝트마다 하나(짧은 호출이 수천 줄이 되지
             # 않게). 키는 SESSION_RE 안 문자만 쓴다 - 행을 눌러 요청 목록을 열 때 400 이 나지 않게(목록은 비어 있다).
-            key = "proxy-" + dev + ("-" + client if client else "")
-            if place["kind"] != "nolog":
-                key += "-" + hashlib.sha1(place["key"].encode("utf-8")).hexdigest()[:8]
-            m = {"at": at, "session": sid if sid and (sid in first_cwd or sid in marks) and not grade
-                 else re.sub(r"[^A-Za-z0-9-]", "-", key),
-                 "place": place, "grade": grade, "caller": (bot, bot_grade) if bot else None,
-                 "pre_tracking": False,
-                 "origin": self.proxy_origin(dev, client, "swap"), "via": None, "proxied": True,
-                 "model": model or "?", "input": tokens["input"],
-                 "output": tokens["output"], "cache_create": tokens["cache_5m"] + tokens["cache_1h"],
-                 "cache_read": tokens["cache_read"], "cost": cost}
-            win_msgs.append(m)
-            if at >= since:
-                msgs.append(m)
-        win_msgs.sort(key=lambda m: m["at"])
-        msgs.sort(key=lambda m: m["at"])
+            if sid and (first or sid in cells.marks) and not grade:
+                row = sid
+            else:
+                row = "proxy-" + dev + ("-" + client if client else "")
+                if place["kind"] != "nolog":
+                    row += "-" + hashlib.sha1(place["key"].encode("utf-8")).hexdigest()[:8]
+                row = re.sub(r"[^A-Za-z0-9-]", "-", row)
+            return row, place, grade, (bot, bot_grade) if bot else None
 
-        def blank(**keys) -> dict:
-            return dict(keys, requests=0, input=0, output=0, cache_create=0,
-                        cache_read=0, cost=0.0)
+        def shown_at(k: int, at: int) -> tuple:
+            n = (k, projects.era(at))      # 시각이 뜻을 바꾸는 것은 봇 폴더의 주인이 바뀐 때뿐이다
+            got = known.get(n)
+            if got is None:
+                key = cells.keys[k]
+                row, place, grade, bot = made(key, at)
+                shown = (row, tuple(place.items()), grade, bot, name_of(key.origin), key.via, key.model)
+                got = known[n] = same.setdefault(shown, (row, place, *shown[2:]))
+            return got
 
-        def bump(dst: dict, m: dict) -> None:
-            dst["requests"] += 1
-            for key in ("input", "output", "cache_create", "cache_read", "cost"):
-                dst[key] += m[key]
+        def split(usage: Any, total: dict[int, list], a: int, b: int) -> Any:
+            """a <= at < b 의 합계(키 번호 -> 합)를 (화면에서의 뜻, 합)으로. 도중에 뜻이 바뀐 키만 메시지마다 가른다."""
+            for k, agg in total.items():
+                shown = shown_at(k, agg[6])
+                turns = projects.turns(agg[6], agg[7])      # 앞뒤 뜻이 같아도 가운데가 다를 수 있다(A, B, A)
+                if not turns or all(shown_at(k, t) is shown for t in (*turns, agg[7])):
+                    yield shown, agg
+                else:
+                    for r in usage.messages(k, a, b):
+                        yield shown_at(k, r[6]), r
+        return split
 
-        summary = blank()
+    def _account_usage(self, label: str, days: int, now: int, detail: bool = True) -> dict:
+        """계정 1개의 창·합계(상세와 카드 막대가 함께 쓴다). self.cells.lock 을 잡고 부른다.
+        detail=False(카드 막대)면 세션과 프로젝트를 풀지 않는다."""
+        since, month0 = now - days * 86400, month_start(now)
+        until = now + 86400                    # 시계가 조금 앞선 기록까지. 빈 칸은 공짜다
+        cells, name_of = self.cells, self._origin_namer()
+        marks, tracking_since = cells.marks, cells.tracking_since
+        # 7d 창은 since 보다 최대 7일 먼저 열린다 - 창 최고치와 기록 시작 시점 사용률을 알려면 그만큼 더 읽는다
+        history_all = cells.history(label, since - WINDOW_7D_SEC)
+        wkind = window_kind(history_all)
+        _ui, ri, dur, _lk = WINDOW_KINDS[wkind]
+        history = [h for h in history_all if h[0] >= since - dur]
+        # 가장 오래된 창은 since 보다 먼저 시작할 수 있다 - 창 집계는 그 시작부터 센다
+        win_floor = min([since] + [h[ri] - dur for h in history if isinstance(h[ri], int)])
+        usage = cells.view(label, min(win_floor, month0))
+        split = self._caller_namer() if detail else None
+        if detail:
+            cells.learn_first_cwds(usage.span(min(win_floor, month0), until))
+        total = usage.span(since, until)
+        summary = dict.fromkeys(USAGE_KEYS, 0)
+        summary["cost"] = 0.0
+        for a in total.values():
+            for n, key in enumerate(USAGE_KEYS):
+                summary[key] += a[n]
+        limits = [{"at": at, "session": sid, "kind": kind, "resets_at": resets}
+                  for at, sid, kind, resets in self.db.limit_events_since(win_floor)
+                  if sid in marks and label_at(marks[sid], at) == label]
+        # 프록시 기록 구간은 사용률 헤더의 증가분을 그 사이 끝난 요청의 실행 기기·도구에 나눈다(측정).
+        # 소비 = 이 라벨의 프록시 행 전부(swap·pass) + 프록시를 거치지 않은 이 맥 대화 기록(직결·서비스 기록).
+        attr = fold_windows(usage.peaks(win_floor, until, wkind), usage.picker(win_floor), dur)
+        for a in attr.values():
+            named: dict[str, float] = {}
+            for n, v in a["shares"].items():
+                o = name_of(cells.origins[n])
+                named[o] = named.get(o, 0.0) + v
+            a["shares"] = named
+        windows = account_windows(history, usage, limits, now, wkind, tracking_since, attr, name_of,
+                                  split)
+        ledger = self.ledger_for(label)        # 15분 칸 -> 출처들
+        local_known = self.tokens_enabled and (self.scanner is None or self.scanner.scanned_at is not None)
+        # 1%당 토큰 보정은 기간 밖 창까지 써서 잡고, 화면·한도 집계에는 기간과 겹치는 창만 낸다
+        insights = account_insights(windows, summary, history, now, tracking_since, ledger, local_known)
+        windows = [w for w in windows if w["reset"] > since]
+        insights["limit_hits"] = sum(1 for w in windows if w["hit_at"] is not None)
+        return {"since": since, "until": until, "month0": month0, "usage": usage, "total": total, "summary": summary,
+                "limits": [ev for ev in limits if ev["at"] >= since], "windows": windows, "insights": insights,
+                "ledger": ledger, "kind": wkind, "dur": dur, "name_of": name_of, "split": split}
+
+    def _account_payload(self, label: str, days: int, top: int = 0) -> dict:
+        with self.cells.lock:
+            self.cells.sync()
+            return self._account_view(label, days, now_i(), top)
+
+    def _account_view(self, label: str, days: int, now: int, top: int) -> dict:
+        u = self._account_usage(label, days, now)
+        since, until, usage, name_of = u["since"], u["until"], u["usage"], u["name_of"]
+        summary, windows = u["summary"], u["windows"]
+        keys = usage.keys
+
+        def blank(**names) -> dict:
+            return dict(names, requests=0, input=0, output=0, cache_create=0, cache_read=0, cost=0.0)
+
+        def bump(dst: dict, a: list) -> None:
+            for n, key in enumerate(USAGE_KEYS):
+                dst[key] += a[n]
+
         sessions: dict[str, dict] = {}
         models: dict[str, dict] = {}
         projects: dict[str, dict] = {}
         by_origin: dict[str, dict] = {}
-        for m in msgs:
-            bump(summary, m)
-            bump(by_origin.setdefault(m["origin"], blank(origin=m["origin"])), m)
-            s = sessions.setdefault(m["session"], blank(
-                session=m["session"], project=m["place"]["label"], key=m["place"]["key"],
-                task=m["place"].get("task"), bot=m["place"].get("via"),
-                origin=m["origin"], via=m["via"],
-                start=m["at"], end=m["at"], models={}, limit_errors=0))
-            s["end"] = m["at"]
-            s["models"][m["model"]] = s["models"].get(m["model"], 0) + 1
-            bump(s, m)
-            bump(models.setdefault(m["model"], blank(model=m["model"])), m)
-            p = projects.setdefault(m["place"]["key"], blank(
-                project=m["place"]["label"], key=m["place"]["key"], kind=m["place"]["kind"],
-                hint=m["place"].get("hint"), task=m["place"].get("task"), bots={}, grades={}, callers={}))
-            bump(p, m)
-            for field, value in (("grades", m.get("grade")), ("callers", m.get("caller"))):
+        groups: dict[int, tuple[tuple, dict[int, list]]] = {}      # 표에서 한 줄이 될 키끼리 먼저 합친다
+        for shown, a in u["split"](usage, u["total"], since, until):
+            cl.merge(groups.setdefault(id(shown), (shown, {}))[1], {0: a})
+        # 세션 행의 프로젝트와 출처는 그 세션의 첫 메시지 것이다 - 처음 나온 시각순으로 센다
+        for (sid, place, grade, bot, origin, via, model), got in sorted(groups.values(), key=lambda g: g[1][0][6]):
+            a = got[0]
+            bump(by_origin.setdefault(origin, blank(origin=origin)), a)
+            s = sessions.get(sid)
+            if s is None:
+                # SSH 출처는 보조 정보다 - SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수 있다
+                s = sessions[sid] = blank(session=sid, project=place["label"], key=place["key"],
+                                          task=place.get("task"), bot=place.get("via"), origin=origin,
+                                          via=self.via_name(via), start=a[6], end=a[7], models={}, limit_errors=0)
+            s["end"] = max(s["end"], a[7])
+            s["models"][model] = s["models"].get(model, 0) + a[0]
+            bump(s, a)
+            bump(models.setdefault(model, blank(model=model)), a)
+            p = projects.setdefault(place["key"], blank(
+                project=place["label"], key=place["key"], kind=place["kind"], hint=place.get("hint"),
+                task=place.get("task"), bots={}, grades={}, callers={}))
+            bump(p, a)
+            for field, value in (("grades", grade), ("callers", bot), ("bots", place.get("via"))):
                 if value:
-                    p[field][value] = p[field].get(value, 0.0) + m["cost"]
-            if m["place"].get("via"):
-                p["bots"][m["place"]["via"]] = p["bots"].get(m["place"]["via"], 0.0) + m["cost"]
-        summary["sessions"] = len(sessions)
+                    p[field][value] = p[field].get(value, 0.0) + a[5]
         for p in projects.values():
             p["bots"] = sorted(p["bots"], key=lambda b: -p["bots"][b])
             p["callers"] = [{"bot": b, "grade": g, "cost": c}
@@ -4075,78 +4460,55 @@ class App:
             s["project"] = projects[s.pop("key")]["project"]
         for p in projects.values():        # 묶음 키와 덧붙임은 전체 경로라 응답에 싣지 않는다
             del p["key"], p["hint"]
-        limits, win_limits = [], []
-        for at, sid, kind, resets in self.db.session_limit_events(mine, win_floor):
-            if sid not in marks or label_at(marks[sid], at) != label:
-                continue
-            ev = {"at": at, "session": sid, "kind": kind, "resets_at": resets}
-            win_limits.append(ev)
-            if at < since:
-                continue
-            limits.append(ev)
-            if sid in sessions:
-                sessions[sid]["limit_errors"] += 1
+        summary["sessions"] = len(sessions)
+        for ev in u["limits"]:
+            if ev["session"] in sessions:
+                sessions[ev["session"]]["limit_errors"] += 1
         show_titles = bool(self.state.settings_view().get("show_titles"))
-        smeta = self.db.session_meta(list(sessions))
-        for sid, s in sessions.items():
-            meta = smeta.get(sid) or {}
+        rows = sorted(sessions.values(), key=lambda x: -x["start"])
+        big = max(rows, key=lambda x: x["cache_read"], default=None)      # 분석 카드의 '최대 세션'
+        if top:
+            rows = rows[:top]
+        smeta = self.db.session_meta([s["session"] for s in rows])
+        for s in rows:
+            meta = smeta.get(s["session"]) or {}
             s["branch"] = meta.get("branch")
             s["title"] = meta.get("title") if show_titles else None
         plan = self.state.plan_usd(label)
-        # 프록시 기록 구간은 사용률 헤더의 증가분을 그 사이 끝난 요청의 실행 기기·도구에 나눈다(측정).
-        # 소비 = 이 라벨의 프록시 행 전부(swap·pass) + 프록시를 거치지 않은 이 맥 대화 기록(직결·서비스 기록).
-        u_at, r_at = {"5h": (0, 2), "7d": (1, 3)}[wkind]      # (u5, u7, r5, r7) 안의 자리
-        attr_rows = []
-        for (at, dms, dev, client, mode, model, i, o, cr, cw,
-             u5, u7, r5, r7, rid) in self.db.proxy_usage_rows(label, win_floor):
-            u, r = (u5, u7, r5, r7)[u_at], (u5, u7, r5, r7)[r_at]
-            name = (svc_name(rid_sid.get(rid), at) if rid else None) or self.proxy_origin(dev or "?", client, mode)
-            attr_rows.append({"at": at, "dur_ms": dms, "u": u, "r": r, "name": name,
-                              "w": proxy_weight(model or "", int(i or 0), int(o or 0), int(cr or 0), int(cw or 0))})
-        for m in win_msgs:
-            if not m["proxied"]:
-                attr_rows.append({"at": m["at"], "dur_ms": 0, "u": None, "r": None, "name": m["origin"],
-                                  "w": proxy_weight(m["model"], m["input"], m["output"], m["cache_read"],
-                                                    m["cache_create"])})
-        proxy_attr = proxy_window_attr(attr_rows, dur)
-        windows = account_windows(history, win_msgs, win_limits, now_i(), wkind, tracking_since, proxy_attr)
-        ledger = self.ledger_for(label)
-        local_known = self.tokens_enabled and (self.scanner is None or self.scanner.scanned_at is not None)
-        # 1%당 토큰 보정은 기간 밖 창까지 써서 잡고, 화면·한도 집계에는 기간과 겹치는 창만 낸다
-        insights = account_insights(windows, summary, history, now_i(), tracking_since, ledger,
-                                    local_known)
-        windows = [w for w in windows if w["reset"] > since]
+        month = usage.span(u["month0"], until)
+        month_cost = sum(a[5] for a in month.values())
         # 화면의 금액(이번 달, 조회 기간, 표에 남은 창)에 든 모델만 추정 여부를 알린다
-        shown_from = min([since] + [w["reset"] - dur for w in windows])
-        shown_models = month_models | {m["model"] or "" for m in win_msgs if m["at"] >= shown_from}
-        insights["limit_hits"] = sum(1 for w in windows if w["hit_at"] is not None)
-        buckets: dict[int, dict] = {}
-        for m in msgs:
-            at = m["at"] - m["at"] % ACCOUNT_BUCKET_SEC
-            b = buckets.setdefault(at, {"at": at, "tokens": 0, "cost": 0.0, "models": {},
-                                        "origins": {}})
-            tokens = m["input"] + m["output"] + m["cache_create"] + m["cache_read"]
-            b["tokens"] += tokens
-            b["cost"] += m["cost"]
-            b["models"][m["model"]] = b["models"].get(m["model"], 0) + tokens
-            b["origins"][m["origin"]] = b["origins"].get(m["origin"], 0) + tokens
+        shown_from = min([since] + [w["reset"] - u["dur"] for w in windows])
+        shown_models = {keys[k].model or "" for part in (month, usage.span(shown_from, until)) for k in part}
+        buckets = []
+        for t, agg in usage.slots(since, until):
+            b = {"at": t, "tokens": 0, "cost": 0.0, "models": {}, "origins": {}}
+            for k, a in agg.items():
+                key, origin = keys[k], name_of(keys[k].origin)
+                tokens = a[1] + a[2] + a[3] + a[4]
+                b["tokens"] += tokens
+                b["cost"] += a[5]
+                b["models"][key.model] = b["models"].get(key.model, 0) + tokens
+                b["origins"][origin] = b["origins"].get(origin, 0) + tokens
+            buckets.append(b)
         by_cost = lambda rows: sorted(rows, key=lambda x: -x["cost"])
         return {"ok": True, "label": label, "days": days, "summary": summary,
-                "sessions": sorted(sessions.values(), key=lambda x: -x["start"]),
+                "sessions": rows, "sessions_total": len(sessions),
+                "top_cache": big and {"session": big["session"], "cache_read": big["cache_read"]},
                 "models": by_cost(mark_estimate(m) for m in models.values()),
                 "estimated": {m: src for m in sorted(shown_models) if (src := estimated_from(m))},
-                "projects": by_cost(projects.values()), "limits": limits,
+                "projects": by_cost(projects.values()), "limits": u["limits"],
                 "origins": by_cost(by_origin.values()), "show_titles": show_titles,
-                "history": [list(h) for h in history if h[0] >= since], "windows": windows,
-                "insights": insights,
-                "window_kind": wkind, "window_sec": dur,
-                "ext_attr": {str(t): sorted(v) for t, v in ledger_active(ledger).items()
+                "history": self.cells.history(label, since), "windows": windows,
+                "insights": u["insights"],
+                "window_kind": u["kind"], "window_sec": u["dur"],
+                "ext_attr": {str(t): sorted(v) for t, v in u["ledger"].items()
                              if t >= since - ACCOUNT_BUCKET_SEC},
-                "tracking_since": tracking_since,
+                "tracking_since": self.cells.tracking_since,
                 "plan": {"usd": plan, "month_cost": month_cost,
                          "multiple": month_cost / plan if plan else None},
                 "bucket_sec": ACCOUNT_BUCKET_SEC,
-                "buckets": sorted(buckets.values(), key=lambda b: b["at"])}
+                "buckets": buckets}
 
     PLAN_NAMES = {100: "Max", 200: "Ultra"}
 
@@ -4156,15 +4518,29 @@ class App:
         Ultra 는 5h 한도가 없어 조회에 7d 창만 온다. 주간 한도에 막힌 Max 도 5h 창이 잠시 빠질 수 있어
         자동 판정은 auto=True 로 표시하고, 확실히 하려면 상세 화면에서 월 구독료를 넣는다.
         """
-        recent = self.db.label_history(label, now_i() - 86400)
-        has_util = any(row[1] is not None or row[2] is not None for row in recent)
-        window = window_kind(recent) if has_util else None   # 상세 화면과 같은 판정
+        window = self.db.recent_window(label, now_i() - 86400)   # 상세 화면(window_kind)과 같은 판정
         usd = self.state.plan_usd(label)
         if usd:
             name = self.PLAN_NAMES.get(int(usd)) if float(usd).is_integer() else None
             return {"name": name or "$%g" % usd, "auto": False, "window": window}
         auto = {"5h": "Max", "7d": "Ultra"}.get(window or "")
         return {"name": auto, "auto": True, "window": window}
+
+    def _marks_view(self) -> tuple[int, dict, dict, set]:
+        """session_marks 와 판 번호. 기록 파일들의 지문이 그대로면 다시 읽지 않는다."""
+        files = [Path(self.sessions_file).expanduser()] if self.sessions_file else []
+        files += [d / "sessions.jsonl" for _name, d in service_dirs(self.services_dir)]
+        sig: list = []
+        for f in files:
+            try:
+                st = f.stat()
+                sig.append((str(f), st.st_ino, st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((str(f), None))
+        if tuple(sig) != self._marks_sig:
+            self._marks = (self._marks[0] + 1, *self.session_marks())
+            self._marks_sig = tuple(sig)       # 읽기 전에 잰 지문 - 읽는 사이 늘었으면 다음에 다시 읽는다
+        return self._marks
 
     def session_marks(self) -> tuple[dict, dict, set]:
         """세션 귀속 기록: 호스트 훅 기록 + 외부 서비스 기록. (marks, origins, 호스트 세션ID 집합).
@@ -4219,52 +4595,52 @@ class App:
             return self.device_names.get(self.peers.name(ev["from"])) + " · 원격"
         return "맥 · " + (ev["caller"] or "기타")
 
-    def ledger_for(self, label: str) -> list[tuple[int, str]]:
-        """라벨 하나의 장부 이벤트 (시각, 출처). 파일이 바뀔 때만 다시 읽는다."""
+    def _ledger_stamp(self) -> tuple:
         if not self.token_log:
-            return []
+            return ()
         base = Path(self.token_log).expanduser()
-        sig = []
-        for p in (base.with_name(base.name + ".1"), base):
-            try:
-                st = p.stat()
-                sig.append((st.st_mtime_ns, st.st_size))
-            except OSError:
-                sig.append(None)
-        if self._ledger is None or self._ledger[0] != tuple(sig):
-            self._ledger = (tuple(sig), load_token_ledger(base))
-        return [(e["ts"], self.ledger_source(e)) for e in self._ledger[1] if e["label"] == label]
+        return file_stamp(base.with_name(base.name + ".1")), file_stamp(base)
 
-    SPLIT_TTL = 120
+    def ledger_for(self, label: str) -> dict[int, set[str]]:
+        """라벨 하나의 장부 활동: 15분 칸 -> 그 안에 활동 중인 출처들. 파일이나 이름표가 바뀔 때만 다시 센다."""
+        if not self.token_log:
+            return {}
+        sig = self._ledger_stamp(), self.device_names.stamp(), self.peers.stamp()
+        if self._ledger is None or self._ledger[0] != sig:
+            by: dict[str, list[tuple[int, str]]] = {}
+            for e in load_token_ledger(Path(self.token_log).expanduser()):
+                by.setdefault(e["label"], []).append((e["ts"], self.ledger_source(e)))
+            self._ledger = (sig, {l: ledger_active(evs) for l, evs in by.items()})
+        return self._ledger[1].get(label, {})
 
-    def api_split(self) -> tuple[int, dict]:
-        """계정마다 지금 열린 5h 창을 출처별(어디서 / 그 외)로 나눈 몫. 카드 막대용, 프로브 0회.
+    def _split_payload(self) -> dict:
+        """계정마다 지금 열린 창을 출처별(어디서 / 그 외)로 나눈 몫. 카드 막대용, 프로브 0회.
 
-        계정 상세와 같은 계산(최근 7일 창으로 1%당 토큰을 추정)을 라벨마다 돌려 2분 캐시한다.
+        계정 상세와 같은 계산(최근 7일 창으로 1%당 토큰을 추정)을 라벨마다 돌린다.
         """
-        cached = self._split
-        if cached and time.monotonic() - cached[0] < self.SPLIT_TTL:
-            return 200, cached[1]
         out: dict[str, dict] = {}
-        if self.sessions_file:
-            labels = [a.get("label") for a in (self.build_state().get("accounts") or [])]
+        labels = self.labels() if self.sessions_file else []
+        with self.cells.lock:
+            self.cells.sync()
+            now = now_i()
             for label in labels:
                 if not isinstance(label, str) or not LABEL_RE.match(label):
                     continue
-                p = self._account_payload(label, 7)
-                w = next((x for x in p["windows"] if x["active"]), None)
+                u = self._account_usage(label, 7, now, detail=False)
+                w = next((x for x in u["windows"] if x["active"]), None)
                 if w is None:
                     continue
-                out[label] = {"peak": w["peak"], "reset": w["reset"], "kind": p["window_kind"],
+                out[label] = {"peak": w["peak"], "reset": w["reset"], "kind": u["kind"],
                               "origins": w.get("origin_pct") or {},
                               "origins_est": w.get("origin_est") or {},
                               "proxy_from": w.get("proxy_from"),
                               "untracked": w.get("untracked_pct"),
                               "ext_split": w.get("ext_split") or {},
                               "other": w.get("external_pct")}
-        payload = {"ok": True, "split": out}
-        self._split = (time.monotonic(), payload)
-        return 200, payload
+        return {"ok": True, "split": out}
+
+    def api_split(self) -> Any:
+        return self._publish(("split",))
 
     def api_tokens_scan(self) -> tuple[int, dict]:
         if self.scanner is None or not self.scanner.enabled:
@@ -4373,7 +4749,10 @@ class App:
                          "refreshing": any(p["refreshing"] for p in self.providers.view())})
 
     def _tokens_payload(self, days: int) -> dict:
-        rows = self.db.tokens_report(days)
+        since = time.strftime("%Y-%m-%d", time.localtime(now_i() - (days - 1) * 86400))
+        with self.cells.lock:
+            self.cells.sync()
+            rows = self.cells.daily(since)
         days_map: dict[str, dict] = {}
         models: dict[str, dict] = {}
         total = {"entries": 0, "input": 0, "output": 0, "cache_create": 0,
@@ -4444,6 +4823,14 @@ STATIC_TYPES = {
 }
 
 
+def asset_tag(body: Any) -> str:
+    return body.etag.strip('"')[:12]
+
+
+SMALL_READS = {"/api/state", "/api/proxy", "/api/fallback", "/api/services"}
+ASSETS = ("app.css", "app.js")       # index.html 이 내용 해시를 붙여 부르는 파일 - 바뀌면 주소가 바뀐다
+
+
 def resolve_static(base: Path, path: str) -> tuple[Path | None, str | None]:
     """요청 경로를 web 디렉터리 안의 실제 파일로 해석한다.
 
@@ -4501,6 +4888,44 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _reply(self, path: str, result: Any) -> None:
+        """api_* 의 결과를 보낸다. (코드, 내용)은 그대로, Body 는 ETag·gzip 을 붙여서.
+
+        계정 사용량이라 브라우저 디스크에 남기지 않는다(no-store). 304 는 화면이 메모리에 든 ETag 로 직접 묻는다.
+        """
+        if isinstance(result, tuple):
+            self._send(result[0], result[1])
+            return
+        last = self.app._last_body.get(path)
+        body, gz = (last if last is not None and last.etag == result.etag else result), None
+        if path in SMALL_READS:                          # 매번 새로 만드는 응답 - 내용이 같으면 압축은 다시 하지 않는다
+            self.app._last_body[path] = body
+        if len(body.raw) >= pb.GZIP_MIN and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            gz = body.gz
+        same = self.headers.get("If-None-Match") == result.etag
+        self.send_response(304 if same else 200)
+        self.send_header("ETag", result.etag)
+        self.send_header("X-CCT-As-Of", "%.3f" % result.as_of)
+        if result.stale:
+            self.send_header("X-CCT-Stale", "1")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if same:
+            self.end_headers()
+            return
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._finish(body.raw, gz)
+
+    def _finish(self, raw: bytes, gz: bytes | None) -> None:
+        data = raw if gz is None else gz
+        if gz is not None:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
     def _error(self, code: int, name: str, message: str) -> None:
         self._send(code, {"error": {"code": name, "message": message}})
 
@@ -4547,51 +4972,52 @@ class Handler(BaseHTTPRequestHandler):
         ctype = STATIC_TYPES.get(target.suffix.lower())
         if ctype is None:
             ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        text = ctype.startswith("text/") or target.suffix.lower() in (".json", ".svg")
         try:
-            body = target.read_bytes()
+            if target.name == "index.html" and target.parent == base.resolve():
+                raw = self.app.index_html(target)
+                body = None
+            else:
+                body = self.app.static_body(target)
+                raw = body.raw
         except OSError:
             self._error(500, "read_failed", "파일을 읽지 못했습니다")
             return
-        self._send(200, body=body, ctype=ctype)
+        same = body is not None and self.headers.get("If-None-Match") == body.etag
+        self.send_response(304 if same else 200)
+        if body is None:
+            self.send_header("Cache-Control", "no-store")            # 계정 상태가 실려 있다
+        else:
+            self.send_header("ETag", body.etag)
+            pinned = parse_qs(urlsplit(self.path).query).get("v") == [asset_tag(body)]
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable" if pinned else "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if text:
+            self.send_header("Vary", "Accept-Encoding")
+        if same:
+            self.end_headers()
+            return
+        self.send_header("Content-Type", ctype)
+        gz = None
+        if text and len(raw) >= pb.GZIP_MIN and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            gz = body.gz if body is not None else gzip.compress(raw, 4)
+        self._finish(raw, gz)
 
     def do_GET(self) -> None:
         url = urlsplit(self.path)
         path = url.path
-        if path == "/api/state":
-            code, payload = self.app.api_state()
-            self._send(code, payload)
-            return
-        if path == "/api/live":
-            code, payload = self.app.api_live()
-            self._send(code, payload)
-            return
-        if path == "/api/history":
-            code, payload = self.app.api_history(parse_qs(url.query))
-            self._send(code, payload)
-            return
-        if path == "/api/account":
-            code, payload = self.app.api_account(parse_qs(url.query))
-            self._send(code, payload)
-            return
-        if path == "/api/split":
-            code, payload = self.app.api_split()
-            self._send(code, payload)
-            return
-        if path == "/api/tokens":
-            code, payload = self.app.api_tokens(parse_qs(url.query))
-            self._send(code, payload)
-            return
-        if path == "/api/fallback":
-            code, payload = self.app.api_fallback()
-            self._send(code, payload)
-            return
-        if path == "/api/proxy":
-            code, payload = self.app.api_proxy()
-            self._send(code, payload)
-            return
-        if path == "/api/services":
-            code, payload = self.app.api_services()
-            self._send(code, payload)
+        app, query = self.app, parse_qs(url.query)
+        reads = {"/api/state": app.api_state, "/api/live": app.api_live, "/api/split": app.api_split,
+                 "/api/fallback": app.api_fallback, "/api/proxy": app.api_proxy, "/api/services": app.api_services,
+                 "/api/history": lambda: app.api_history(query), "/api/account": lambda: app.api_account(query),
+                 "/api/tokens": lambda: app.api_tokens(query)}
+        if path in reads:
+            try:
+                result = reads[path]()
+            except Exception as exc:                     # 한 읽기가 죽어도 화면은 이유를 받고 나머지를 그린다
+                log.exception("읽기 예외: %s", type(exc).__name__)
+                result = App._err(500, "internal", "서버 내부 오류: %s" % type(exc).__name__)
+            self._reply(path, result)
             return
         if path.startswith("/api/"):
             self._error(404, "not_found", "없는 엔드포인트입니다")
@@ -5037,6 +5463,7 @@ def main(argv: list[str] | None = None) -> int:
     state.save()
     log.info("시작 pid=%d 커밋=%s %s:%d fake=%s", os.getpid(), source_commit(), args.bind, app.port, args.fake)
     app.start_scheduler()
+    app.start_warm()
     print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동갱신=%s분"
           % (args.bind, app.port, args.fake, state.path, state.auto_min()), file=sys.stderr)
     # launchd 가 내릴 때(SIGTERM)도 아래 정리를 거친다 - 조회 중인 agy 를 남기지 않는다.

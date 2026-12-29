@@ -280,12 +280,13 @@ uv run --with pytest pytest tests/proxy_test.py -q   # local proxy (fake upstrea
 ```
 
 On 2026-12-07 on macOS, 1,391 of 1,392 shell checks, all 171 dashboard tests, and all 19 proxy tests passed (the one failure is an existing `runtime` check in an environment whose login shell config changes PATH). Windows Task Scheduler registration is checked on real machines only, not in CI.<br>
-GitHub Actions (`.github/workflows/test.yml`) runs the static checks and shell tests on macOS and Ubuntu for every push and PR.<br>
+GitHub Actions (`.github/workflows/test.yml`) runs the static checks and the shell, proxy and dashboard tests on macOS and Ubuntu for every push and PR.<br>
 Pass a suite name, such as `bash tests/cct_test.sh install` or `bash tests/cct_test.sh fallback`, to run only that suite.
 
 ## Decisions and trade-offs
 
 - **The dashboard calls cct directly.** The server (`dashboard/server.py`) does not reimplement wallet parsing or usage reads in Python; it runs a shell that sources `cct.sh`.<br>This keeps that logic in one place, at the cost of one shell process per call.
+- **The dashboard's memory is a copy it can throw away (2026-12-29).** Totals are computed in memory from the DB, re-reading only the parts that changed; whenever the copy might be off, it is dropped and read again.<br>There is no summary table in the DB that could drift from the source, at the cost of a 2 to 4 second first read after a restart.
 - **In-session utilization comes from the statusline cache (2026-09-25).** A setup-token cannot use the usage API, so instead of probe calls the dashboard attaches the cache Claude Code writes to accounts through the session-hook records.
 - **The fallback helper is attached only through `--settings` (2026-11-27).** Putting it in `~/.claude/settings.json` would make the helper override claude started outside cct. Claude Code uses only the last `--settings`, so cct merges yours into one.
 - **Automatic switching only on a 429 (2026-11-27).** A switch breaks the prompt cache, so resets, order changes, and utilization never move a running session. A 401 does not run the StopFailure hook (step 0 measurement), so it is handled by a forced switch.

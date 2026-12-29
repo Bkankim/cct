@@ -53,6 +53,7 @@
   </header>
 
   <div class="alert" id="err" hidden></div>
+  <p class="hint src-note" id="src-note" role="status" hidden></p>
 
   <!-- 진단 - 문제가 있을 때만 보인다 -->
   <details class="logblock diagline" id="diag" hidden>
@@ -114,7 +115,7 @@
   </section>
 
   <details class="logblock">
-    <summary>모델별 토큰 <span class="hint">~/.claude/projects JSONL 로컬 집계 · 프로브 0회</span></summary>
+    <summary title="~/.claude/projects JSONL 로컬 집계 · 프로브 0회">모델별 토큰 <span class="hint" id="tok-sum">불러오는 중</span></summary>
     <div class="p-body" id="tok-models"><p class="hint">불러오는 중…</p></div>
   </details>
 
@@ -128,6 +129,17 @@
 <div class="app" id="detail" hidden></div>
 <div class="tip" id="dt-tip" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- 전환 확인 - 화면이 갱신돼도 닫히지 않고, 답할 때까지 기다린다 -->
+<dialog class="dlg" id="dlg-use" aria-labelledby="use-title" aria-describedby="use-text" closedby="any">
+  <h1 id="use-title"></h1>
+  <p class="hint" id="use-text"></p>
+  <div class="dlg-act">
+    <button class="btn" id="use-cancel" type="button">취소</button>
+    <span class="grow"></span>
+    <button class="btn accent" id="use-ok" type="button" autofocus>전환</button>
+  </div>
+</dialog>
 
 <!-- 폴백 설정 (cct fallback order·unblock) - 순서는 429 를 받은 세션이 그때 읽는다. 켜진 세션은 바로 옮기지 않는다. -->
 <dialog class="dlg" id="dlg-fallback" aria-labelledby="fb-title" closedby="any">
@@ -170,6 +182,7 @@
     <button class="btn accent" id="sw-picked" type="button" data-needs-write>선택 전환</button>
   </div>
 </dialog>
+<!--boot-->
 <script src="app.js"></script>
 </body>
 </html>
