@@ -25,6 +25,7 @@ import stat
 import threading
 import time
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote
@@ -255,6 +256,7 @@ class AgyLog:
         self.folders_ok = True
         self.rev = 0                               # 폴더를 새로 알게 될 때마다 오른다
         self._seen: dict[str, tuple] = {}          # 파일 -> 끝까지 읽은 때의 (번호, 크기, 고친 시각)
+        self._met: set[str] = set()                # 이번에 뜬 뒤로 한 번은 본 대화
         known = db.read("SELECT conv, cwd, started FROM call_sessions WHERE kind = ?", (AGY,))
         self._homes: dict[str, bool] = {c: cwd is not None for c, cwd, _at in known}
         self._undated = {c for c, _cwd, at in known if at is None}      # 첫 줄을 아직 못 읽은 대화
@@ -285,9 +287,10 @@ class AgyLog:
                 f, other = folder / "transcript_full.jsonl", folder / "transcript.jsonl"
                 if not (full and full[1]):         # 없거나 비어 있다
                     f, other = (other, f) if spare else (f, other)
-                # 다 읽은 뒤에 어느 쪽이든 바뀌었는데 못 읽은 것이 남아 있으면, 이번에는 읽힐 수 있어 처음부터 다시 읽는다
-                again = self._seen.pop(name, None) is not None and bool(
+                # 다 읽은 뒤에(또는 서버가 꺼진 사이에) 어느 쪽이든 바뀌었는데 못 읽은 것이 남아 있으면, 처음부터 다시 읽는다
+                again = (self._seen.pop(name, None) is not None or name not in self._met) and bool(
                     self.db.read("SELECT 1 FROM call_log WHERE conv = ? AND used = 'bad' LIMIT 1", (conv,)))
+                self._met.add(name)
                 lines, size, start, whole = self._read(f, conv, other if full and spare else None, again)
                 count, left = count + lines, left - size
                 if left > 0 and whole:             # 다 못 읽었으면 다음 번에 이어 읽는다
@@ -321,6 +324,14 @@ class AgyLog:
             raw = next((x for i, x in enumerate(fh) if i == n), b"")
         return parse_agy(raw, conv)
 
+    @staticmethod
+    def _began(path: Path) -> float | None:
+        with open(path, "rb") as fh:
+            try:
+                return _stamp(json.loads(fh.readline())["created_at"])
+            except (ValueError, KeyError, TypeError, RecursionError):
+                return None
+
     def _read(self, path: Path, conv: str, other: Path | None, again: bool) -> tuple[int, int, int | None, bool]:
         """-> (읽은 줄 수, 읽은 크기, 첫 줄의 시각, 다 읽었나)"""
         with open(path, "rb") as fh:
@@ -332,11 +343,7 @@ class AgyLog:
         fresh = again or not pos or ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail
         if fresh:
             pos = 0                                # 처음이거나 다른 내용으로 바뀌었다. 같은 응답은 다시 읽어도 하나로 남는다
-        fh.seek(0)
-        try:
-            first = _stamp(json.loads(fh.readline())["created_at"])
-        except (ValueError, KeyError, TypeError, RecursionError):
-            first = None
+        first = self._began(path) or (self._began(other) if other else None)
         fh.seek(pos)
         # 못 읽은 줄의 시각: 앞줄의 시각이고, 이어 읽는 첫 줄이면 방금 적힌 줄이라 파일을 고친 시각이다
         begin, count, rows, last, whole = pos, 0, [], int(fresh and first or st.st_mtime), True
@@ -372,6 +379,16 @@ class AgyLog:
             if row:
                 rows.append(row)
                 last = row[2]
+        if other and whole and other.stat().st_size > st.st_size:      # 이 파일이 짧게 잘렸다 - 나머지 줄은 다른 쪽에 있다
+            fh.seek(0)
+            done = sum(1 for raw in fh)
+            with open(other, "rb") as more:
+                for raw in islice(more, done, None):
+                    try:
+                        row = parse_agy(raw, conv)
+                        rows += [row] if row else []
+                    except (ValueError, RecursionError):
+                        break                      # 쓰는 중이다. 주 파일에 적히면 그때 읽거나 센다
         with self.db.write() as conn:
             # 이번에 다시 읽은 줄의 옛 실패 표시를 지운다: 처음부터 읽었으면 전부, 아니면 전에 잘려 있던 첫 줄
             old = (conv, "?" + AGY, fresh, "bad:" + digest("%s %d" % (key, begin)))

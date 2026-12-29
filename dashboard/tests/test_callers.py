@@ -257,6 +257,7 @@ def test_other_file_that_is_written_later(w):
     spare = f.with_name("transcript.jsonl")
     whole = spare.read_text()
     f.write_text("".join(f.read_text().splitlines(keepends=True)[:-1]))
+    spare.write_text(f.read_text())
     w.calls.tick()
     with open(f, "a", encoding="utf-8") as fh:
         fh.write("{broken\n")
@@ -573,6 +574,36 @@ def test_quiet_transcript_before_a_slow_answer_is_read(w):
     os.utime(w.claude / (BOT_SID + ".jsonl"), (T - 10, T - 10))
     w.read()
     assert w.who.of(digest(CID % 1)[:32]) is None
+
+
+def test_other_file_knows_more_than_the_main_one(w):
+    """주 파일이 줄 끝에서 짧게 잘렸거나 첫 줄만 깨져도, 요청과 시작 시각을 다른 파일에서 찾는다."""
+    f = w.talk(1, {}, {}, at=T) / "transcript_full.jsonl"
+    whole = f.read_text()
+    f.write_text(whole.splitlines(keepends=True)[0])
+    g = w.talk(2, {}, at=T) / "transcript_full.jsonl"
+    g.write_text("{broken\n" + "".join(g.read_text().splitlines(keepends=True)[1:]))
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (3, 0)
+    assert w.db.read("SELECT DISTINCT started FROM call_sessions WHERE kind = 'agy'") == [(T,)]
+    f.write_text(whole)
+    w.calls.tick()
+    assert w.agy()["summary"]["requests"] == 3
+
+
+def test_file_repaired_while_the_server_was_down(w):
+    f = w.talk(1, {}, {}) / "transcript_full.jsonl"
+    spare = f.with_name("transcript.jsonl")
+    whole = f.read_text()
+    for x in (f, spare):
+        x.write_text(whole.splitlines(keepends=True)[0] + "{broken\n" + whole.splitlines(keepends=True)[2])
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (1, 1)
+    spare.write_text(whole)
+    w.calls.close()
+    w.calls = w.open()
+    w.calls.tick()
+    assert (w.agy()["summary"]["requests"], w.agy()["source"]["bad_lines"]) == (2, 0)
 
 
 def test_agy_log_written_late(w):
