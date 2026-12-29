@@ -825,6 +825,18 @@ def test_slots_are_asked_together_and_finish_separately(tmp_path, token_server):
     assert done.wait(5) and seen[-1] == []
 
 
+def test_slots_are_freed_when_fetch_threads_cannot_start(tmp_path, token_server, monkeypatch):
+    mgr, gates = two_gated(tmp_path, token_server)
+    claims = mgr._claim(None, True)
+
+    class NoThreads(pv.ThreadPoolExecutor):
+        def submit(self, *a, **kw):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(pv, "ThreadPoolExecutor", NoThreads)
+    assert mgr._run_claims(claims).code == "usage_failed"
+    assert not any(p["refreshing"] for p in mgr.view()) and mgr._claim(None, True)
+
+
 def test_press_joins_quiet_fetch_and_shows_it(tmp_path, token_server):
     mgr, gates = two_gated(tmp_path, token_server)
     changes = []

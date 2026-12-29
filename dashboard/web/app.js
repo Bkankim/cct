@@ -415,11 +415,11 @@ function cardMenu(a){
 // 프로브 결과에 창이 하나라도 있는가. 5h 만 보면 안 된다 - 주간 차단 뒤 5h 창이 끝나면
 // API 가 5h 를 빼고 7d 만 준다(2026-11-01 실측). 그때 7d 100%·차단이 "미확인"에 묻혔다.
 function hasWin(a){ return !!(a.w5 || a.w7 || a.wf); }
-// 카드의 "확인" 시각보다 1분 넘게 옛것인 창은 따로 적는다. 프록시 헤더에는 7f 가 없어서 5h 와 7d 만 새로울 수 있다.
+// 카드의 "확인" 시각보다 먼저 잰 창은 따로 적는다. 프록시 헤더에는 7f 가 없어서 5h 와 7d 만 새로울 수 있다.
 function oldWins(a){
   return [['5h',a.w5], ['7d',a.w7], ['7f',a.wf]].map(function(p){
     var w = p[1];
-    if(!w || a.denied && p[0]==='7f' || w.at && a.probeAt - w.at <= M) return '';
+    if(!w || a.denied && p[0]==='7f' || w.at && w.at >= a.probeAt) return '';
     if(!w.at && !(p[0]==='7f' && a.src)) return '';           // 창마다 시각을 적기 전의 기록 - 카드의 시각과 같다
     return '<span class="mi">'+p[0]+' 값 '+(w.at ? agoTag(w.at) : '<b>시각 모름</b>')+'</span>';
   }).join('');

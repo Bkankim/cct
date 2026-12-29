@@ -95,6 +95,14 @@ def test_failed_probe_keeps_value_measured_after_it_left(app):
     assert app.state.account("main")["usage"]["state"] == "no_response"
 
 
+def test_older_header_does_not_revive_a_closed_window(app):
+    now = int(time.time())
+    app.state.observe("main", ok(**{"5h": None, "7d": window(0.2, now + 90000)}), now - 5)      # 5h 창이 없다는 답
+    old = {**ok(**{"5h": window(0.9, now + 9)}), "source": "proxy"}
+    assert app.state.observe("main", old, now - 60, partial=True) is None
+    assert app.state.observe("main", old, now, partial=True)["windows"]["5h"]["at"] == now
+
+
 def test_header_leaves_premium_window_with_its_own_time(client, app, proxied):
     probed(app, ago=4000)
     proxied()
@@ -118,6 +126,23 @@ def test_each_window_keeps_time_of_header_that_carried_it():
     for n, (at, w) in enumerate(((now - 90, {"u5h": 0.4, "r5h": now + 900}), (now - 10, {"u7d": 0.5, "r7d": now + 9000}))):
         db.proxy_add([srv.proxy_row({"ts": at, "label": "main", "rid": "w%d" % n, "status": 200, **w})])
     assert db.proxy_latest(now - 600)["main"][-2:] == (now - 90, now - 10)
+
+
+def test_settled_value_keeps_its_own_time():
+    # 잇달아 온 헤더 가운데 높은 값을 고르면 시각도 그 헤더의 것이다 - 그 사이의 직접 조회를 덮지 않게
+    db, now = srv.DashDB(), int(time.time())
+    for n, (at, u) in enumerate(((now - 4, 0.8), (now - 2, 0.5))):
+        db.proxy_add([srv.proxy_row({"ts": at, "label": "main", "rid": "s%d" % n, "status": 200, "u5h": u, "r5h": now + 900})])
+    got = db.proxy_latest(now - 600)["main"]
+    assert got[1] == 0.8 and got[-2] == now - 4
+
+
+def test_statusline_updates_the_window_it_knows_better(app, tmp_path):
+    now = ts._passive_setup(app, tmp_path, five=42, seven=1)
+    app.state.observe("main", ok(**{"5h": window(0.1, now + 3600, now - 60), "7d": window(0.5, now + 86400, now + 60)}), now - 60)
+    app._passive_tick()
+    w = app.state.account("main")["usage"]["windows"]
+    assert w["5h"]["utilization"] == pytest.approx(0.42) and w["7d"]["utilization"] == 0.5
 
 
 # ---------------------------------------------------------------- 묻지 않아도 되는 계정
@@ -263,6 +288,14 @@ def test_finished_accounts_show_while_one_is_still_waiting(client, app):
         go.set()
     wait_state(client, lambda s: not s["refreshing"])
     assert len([c for c in calls_of(app, "usage") if "alt2" in c["args"]]) == 1
+
+
+def test_request_that_chose_before_another_finished_does_not_ask_again(app):
+    # 두 요청이 함께 "물을 계정"으로 골랐고, 한쪽이 다 물은 뒤에야 다른 쪽이 시작한다
+    first, second = app._triage(["main"])[0], app._triage(["main"])[0]
+    assert first == second == ["main"]
+    app._run_refresh(first)
+    assert app._start_refresh(second) == {} and len(calls_of(app, "usage")) == 1
 
 
 def test_switch_during_refresh_keeps_both(client, app):

@@ -857,7 +857,7 @@ def test_card_names_windows_older_than_the_card(tmp_path):
         return render_cards(tmp_path, [a])["a"]
     assert "7f 값 <b data-ago" in card(at=now - 3 * 3600) and "3시간 전" in card(at=now - 3 * 3600)
     assert "7f 값 <b>시각 모름</b>" in card()
-    assert "7f 값" not in card(at=now - 30)
+    assert "7f 값" in card(at=now - 30) and "7f 값" not in card(at=now)
 
 
 def test_screen_survives_one_dead_source():

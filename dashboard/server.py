@@ -1087,7 +1087,7 @@ class DashDB:
             same = [x for x in seen if x[0] >= at - UTIL_SETTLE_SEC and (
                 x[2] == reset or None not in (x[2], reset) and abs(x[2] - reset) < RESET_JITTER_SEC)]
             top = max(same, key=lambda x: (x[1], x[0]))
-            return top[1], reset, top[3], int(at)
+            return top[1], reset, top[3], int(top[0])      # 고른 값을 잰 때. 뒤이은 낮은 값의 시각을 붙이지 않는다
 
         out: dict[str, tuple] = {}
         for label, seen in by_label.items():
@@ -3032,9 +3032,11 @@ class State:
             if partial:
                 if old and old.get("state") != "ok" and usage_at > at:
                     return None                      # 그 뒤의 조회가 실패했다 - 더 옛 값이 실패를 가리지 않는다
+                # 모든 창을 물은 답에 없던 창은 그때 닫혀 있던 것이다 - 그보다 옛 기록이 되살리지 않는다
+                whole = acc.get("full_at", 0 if old.get("source") else usage_at)
                 # 같은 초에 잰 둘은 나중에 온 것을 쓴다. 값까지 같으면 바뀐 것이 없다
-                new = {k: w for k, w in new.items() if k not in seen or seen[k].get("at", 0) < w["at"]
-                       or (seen[k].get("at") == w["at"] and seen[k].get("utilization") != w.get("utilization"))}
+                new = {k: w for k, w in new.items() if k not in seen and w["at"] >= whole or k in seen and (seen[k].get("at", 0) < w["at"]
+                       or seen[k].get("at") == w["at"] and seen[k].get("utilization") != w.get("utilization"))}
                 if not new:
                     return None
                 merged = {**old, **usage, "windows": {**(old.get("windows") or {}), **seen, **new}}
@@ -3471,8 +3473,6 @@ class App:
             return
         at = int(st.st_mtime)
         acc = self.state.account(label)
-        if isinstance(acc.get("usage_at"), int) and acc["usage_at"] > at:
-            return                            # 캐시보다 새 프로브가 이미 있다
         prev = acc.get("usage")
         windows = (prev.get("windows") if isinstance(prev, dict) else None) or {}
         fresh: dict[str, dict] = {}
@@ -3843,7 +3843,9 @@ class App:
         결과나 다음 갱신을 막지 않는다. 화면은 state 의 refreshing_labels 로 어느 카드가 도는 중인지 본다.
         """
         with self._refresh_lock:
-            mine = {label: object() for label in labels if label not in self._running}
+            # 고른 뒤 여기 오기까지 다른 요청이 같은 계정을 다 물었을 수 있다 - 쉬는 시간도 잠금 안에서 다시 본다
+            mine = {label: object() for label in labels if label not in self._running
+                    and time.time() - self._last_probe.get(label, 0.0) >= COOLDOWN_SEC}
             if mine and not self._running:
                 self.refresh_started_at = now_i()
             self._running.update(mine)

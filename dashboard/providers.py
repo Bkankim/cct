@@ -856,8 +856,14 @@ class ProviderManager:
         if len(claims) < 2:
             errors = [one(pid, claim) for pid, claim in claims.items()]
         else:
-            with ThreadPoolExecutor(max_workers=len(claims), thread_name_prefix="provider") as pool:
-                errors = list(pool.map(one, claims.keys(), claims.values()))
+            try:
+                with ThreadPoolExecutor(max_workers=len(claims), thread_name_prefix="provider") as pool:
+                    errors = list(pool.map(one, claims.keys(), claims.values()))
+            except RuntimeError as exc:                      # 스레드를 못 띄웠다 - 못 시작한 칸의 예약도 푼다
+                log.warning("프로바이더 조회를 시작하지 못함: %s", type(exc).__name__)
+                errors = [ProviderError("usage_failed", "사용량 조회를 시작하지 못했습니다")]
+                for pid, claim in claims.items():
+                    self._release(pid, claim)
         return next((e for e in errors if e is not None), None)
 
     def _fetch_one(self, provider: str) -> None:
