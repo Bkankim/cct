@@ -54,6 +54,9 @@ FLOOR_MIN = 15          # 자동갱신 하한(분). 서버가 강제한다.
 DEFAULT_AUTO_MIN = 30   # 자동갱신 기본값(분)
 COOLDOWN_SEC = 60       # 같은 라벨 재프로브 최소 간격(초)
 LOG_MAX = 200           # 실행 로그 보관 수
+LOG_MERGE = ("cct usage", "provider usage")   # 되풀이되는 조회 - 같은 결과면 하루 한 줄로 합친다
+SLOW_REQUEST_MS = 2000  # 이보다 오래 걸린 읽기는 접근 로그에 남긴다
+SLOW_SCAN_SEC = 10      # 이보다 오래 걸린 토큰 스캔은 요약을 남긴다
 LIVE_STALE_SEC = 600    # statusline 캐시가 이보다 오래되면 stale
 SNAPSHOT_TTL = 5.0      # status/doctor/ls 오프라인 캐시(초)
 MAX_BODY = 64 * 1024    # 요청 바디 상한
@@ -188,11 +191,19 @@ def valid_label(label: Any) -> bool:
     return isinstance(label, str) and bool(LABEL_RE.match(label)) and label not in RESERVED
 
 
+# 조회 실패의 원인별 문구. 할 일이 서로 달라 뭉뚱그리지 않는다(401 만 토큰 문제다).
+PROBE_FAIL_TEXT = {
+    "token_invalid": "토큰 무효(401) - 다시 발급해 교체",
+    "no_response": "조회 응답 없음 - 네트워크나 API 문제, 토큰은 확인 못 함",
+    "parse_error": "조회 출력 해석 실패 - 서버 로그 확인",
+}
+
+
 def alert_text(item: dict) -> str:
     """알림 센터·이력용 한 줄. 라벨·창·퍼센트만 담는다(토큰·경로 없음)."""
     label, win, level = item.get("label"), item.get("win"), item.get("level")
     if win == "probe":
-        return "%s 프로브 실패 - 토큰 무효·만료 가능성" % label
+        return "%s %s" % (label, PROBE_FAIL_TEXT.get(item.get("status"), PROBE_FAIL_TEXT["no_response"]))
     util = item.get("util")
     pct = ("%d%%" % round(util * 100)) if isinstance(util, (int, float)) else "-"
     if item.get("status") == "rejected":
@@ -540,7 +551,7 @@ class DashDB:
                 " cache_read INTEGER, cache_write INTEGER, u5 REAL, u7 REAL, r5 INTEGER, r7 INTEGER,"
                 " s5 TEXT, s7 TEXT)")
             pcols = {r[1] for r in self.conn.execute("PRAGMA table_info(proxy_requests)")}
-            added = (("dur_ms", "INTEGER"), ("client", "TEXT"), ("sid", "TEXT"), ("parent", "TEXT"))
+            added = (("dur_ms", "INTEGER"), ("client", "TEXT"), ("sid", "TEXT"), ("parent", "TEXT"), ("err", "TEXT"))
             if any(col not in pcols for col, _typ in added):
                 # 응답 시간(사용률 헤더를 받은 시각 = 끝 - dur_ms), 클라이언트 종류, 부른 세션과 그 부모 세션. 옛 행은
                 # 로그를 처음부터 다시 읽어 채운다(proxy_add 의 upsert). 회전으로 사라진 줄의 행은 NULL 로 남는다.
@@ -548,6 +559,7 @@ class DashDB:
                     if col not in pcols:
                         self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
                 self.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
+                log.info("프록시 기록 표에 새 칸 - 로그를 처음부터 다시 읽는다")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_label_at ON proxy_requests(label, at)")
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens_entries)")}
@@ -873,12 +885,12 @@ class DashDB:
 
     # -- 로컬 프록시 요청 로그
     PROXY_COLS = ("uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,"
-                  " u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent")
-    PROXY_FILL = ("dur_ms", "client", "sid", "parent")       # 나중에 생긴 칸 - 다시 읽을 때 빈 칸만 채운다
+                  " u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, err")
+    PROXY_FILL = ("dur_ms", "client", "sid", "parent", "err")       # 나중에 생긴 칸 - 다시 읽을 때 빈 칸만 채운다
 
     def proxy_add(self, rows: list[tuple]) -> int:
         """(uniq, rid, at, label, device, model, mode, status, input, output, cache_read, cache_write,
-        u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent) 벌크 삽입. 같은 uniq 는 비어 있던 PROXY_FILL 칸만 채운다
+        u5, u7, r5, r7, s5, s7, dur_ms, client, sid, parent, err) 벌크 삽입. 같은 uniq 는 비어 있던 PROXY_FILL 칸만 채운다
         (옛 DB 의 행을 다시 읽을 때). 그 밖에는 무시한다(다시 읽어도 무해)."""
         if not rows:
             return 0
@@ -890,7 +902,7 @@ class DashDB:
                     self.PROXY_COLS, ", ".join("?" * len(self.PROXY_COLS.split(","))),
                     ", ".join("%s = COALESCE(proxy_requests.%s, excluded.%s)" % (c, c, c) for c in self.PROXY_FILL),
                     " OR ".join("(proxy_requests.%s IS NULL AND excluded.%s IS NOT NULL)" % (c, c)
-                                for c in self.PROXY_FILL)), [r + (None,) * (22 - len(r)) for r in rows])
+                                for c in self.PROXY_FILL)), [r + (None,) * (23 - len(r)) for r in rows])
             return self.conn.total_changes - before
 
     def proxy_prune(self, before: int) -> None:
@@ -941,14 +953,46 @@ class DashDB:
                 (label, since)).fetchall()
 
     def proxy_latest(self, since: int) -> dict[str, tuple]:
-        """라벨별 마지막 사용률 줄: label -> (at, u5, u7, r5, r7, s5, s7)."""
-        out: dict[str, tuple] = {}
+        """라벨별 지금 사용률: label -> (at, u5, u7, r5, r7, s5, s7). at 은 그 값을 받은 시각.
+
+        사용률은 응답 머리에 실려 오는데 줄은 응답이 끝날 때 적힌다. 끝난 순서로 보면 오래 걸린 응답의 옛 값이
+        새 값을 덮어 임계 근처에서 알림이 켜졌다 꺼지기를 되풀이한다. 그래서 헤더를 받은 시각(at - dur_ms) 순으로
+        보고, 동시에 떠 있던 요청끼리 값이 조금씩 어긋나는 것은 같은 창의 UTIL_SETTLE_SEC 안 최고값으로 고른다
+        (한 창 안에서 사용률은 줄지 않는다).
+        """
         with self._lock:
-            for row in self.conn.execute(
-                    "SELECT label, at, u5, u7, r5, r7, s5, s7 FROM proxy_requests"
-                    " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY at", (since,)):
-                out[row[0]] = row[1:]
+            rows = self.conn.execute(
+                "SELECT label, at - COALESCE(dur_ms, 0) / 1000.0, u5, r5, s5, u7, r7, s7 FROM proxy_requests"
+                " WHERE at >= ? AND (u5 IS NOT NULL OR u7 IS NOT NULL) ORDER BY 2, at", (since,)).fetchall()
+        by_label: dict[str, list[tuple]] = {}
+        for row in rows:
+            by_label.setdefault(row[0], []).append(row[1:])
+
+        def settle(seen: list[tuple]) -> tuple:
+            seen = [x for x in seen if x[1] is not None]
+            if not seen:
+                return None, None, None
+            at, _u, reset, _s = seen[-1]
+            same = [x for x in seen if x[0] >= at - UTIL_SETTLE_SEC and (
+                x[2] == reset or None not in (x[2], reset) and abs(x[2] - reset) < RESET_JITTER_SEC)]
+            top = max(same, key=lambda x: (x[1], x[0]))
+            return top[1], reset, top[3]
+
+        out: dict[str, tuple] = {}
+        for label, seen in by_label.items():
+            u5, r5, s5 = settle([(x[0], x[1], x[2], x[3]) for x in seen])
+            u7, r7, s7 = settle([(x[0], x[4], x[5], x[6]) for x in seen])
+            out[label] = (int(seen[-1][0]), u5, u7, r5, r7, s5, s7)
         return out
+
+    def proxy_errors(self, since: int) -> list[dict]:
+        """실패한 요청을 종류별로. 부른 쪽이 스스로 끊은 것(client_closed)은 실패가 아니라 뺀다."""
+        with self._lock:
+            return [{"err": err or "http_%d" % status, "n": n, "last": last} for status, err, n, last in
+                    self.conn.execute(
+                        "SELECT status, err, COUNT(*), MAX(at) FROM proxy_requests WHERE at >= ?"
+                        " AND (status >= 400 OR err IS NOT NULL) AND COALESCE(err, '') <> 'client_closed'"
+                        " GROUP BY COALESCE(err, status) ORDER BY 3 DESC, 4 DESC", (since,))]
 
     def tokens_report(self, days: int) -> list[tuple]:
         """날짜 x 모델 집계 행. cost 합계와 '비용 미상' 엔트리 수를 함께 돌려준다."""
@@ -1012,7 +1056,7 @@ SESSION_FIELD_RE = re.compile(r'"sessionId"\s*:\s*"([A-Za-z0-9-]{1,80})"')
 
 
 def parse_claude_jsonl(path: Path, events: list | None = None,
-                       meta: dict | None = None) -> list[tuple]:
+                       meta: dict | None = None, bad: list | None = None) -> list[tuple]:
     """Claude Code 세션 로그 한 파일에서 토큰 사용 엔트리만 뽑는다.
 
     메시지 본문은 읽는 즉시 버린다 - 반환 값에는 날짜·모델·토큰 수·비용만 담는다.
@@ -1040,6 +1084,8 @@ def parse_claude_jsonl(path: Path, events: list | None = None,
             try:
                 obj = json.loads(line)
             except ValueError:
+                if bad is not None and line.endswith("\n"):       # 줄바꿈이 없으면 아직 쓰는 중이다
+                    bad.append(lineno)
                 continue
             if not isinstance(obj, dict):
                 continue
@@ -1315,6 +1361,9 @@ def _proxy_float(v: Any) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10 else None
 
 
+PROXY_ERR_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,60}$")       # 오류 종류 이름(메시지 본문은 프록시가 남기지 않는다)
+
+
 def proxy_row(obj: Any) -> tuple | None:
     """프록시 로그 한 줄 -> proxy_requests 행. 형식이 어긋나면 None(그 줄만 버림)."""
     if not isinstance(obj, dict):
@@ -1335,7 +1384,8 @@ def proxy_row(obj: Any) -> tuple | None:
             _proxy_int(obj.get("in")), _proxy_int(obj.get("out")), _proxy_int(obj.get("cr")),
             _proxy_int(obj.get("cw")), _proxy_float(obj.get("u5h")), _proxy_float(obj.get("u7d")),
             _proxy_int(obj.get("r5h")), _proxy_int(obj.get("r7d")), s5, s7, _proxy_int(obj.get("dur_ms")), client,
-            *(obj[k] if isinstance(obj.get(k), str) and pj.UUID_RE.match(obj[k]) else None for k in ("sid", "parent")))
+            *(obj[k] if isinstance(obj.get(k), str) and pj.UUID_RE.match(obj[k]) else None for k in ("sid", "parent")),
+            obj["err"] if isinstance(obj.get("err"), str) and PROXY_ERR_RE.match(obj["err"]) else None)
 
 
 def proxy_ingest(db: "DashDB", path: str | Path) -> int:
@@ -1353,9 +1403,10 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
         return 0
     if p.is_symlink():
         return 0
-    added = 0
+    added = bad = 0
 
     def read_from(fp: Path, start: int) -> tuple[int, int]:
+        nonlocal bad
         rows, pos = [], start
         try:
             with open(fp, "rb") as fh:
@@ -1370,7 +1421,10 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
                         row = None
                     if row:
                         rows.append(row)
-        except OSError:
+                    else:
+                        bad += 1
+        except OSError as exc:
+            log.warning("프록시 기록을 읽지 못함: %s", type(exc).__name__)
             return 0, start
         db.session_links_put([(r[20], r[21], "proxy") for r in rows if r[20] and r[21]])
         return db.proxy_add(rows), pos
@@ -1390,6 +1444,8 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
     n, off = read_from(p, off)
     added += n
     db.meta_set(key, "%d:%d" % (st.st_ino, off))
+    if bad:
+        log.warning("프록시 기록 %d줄은 형식이 달라 건너뜀", bad)
     return added
 
 
@@ -1655,6 +1711,7 @@ def external_slots(samples: list[tuple[int, float]], local: list[tuple[int, int]
     return out
 
 
+UTIL_SETTLE_SEC = 120      # 동시에 떠 있던 요청의 사용률이 서로 어긋날 수 있는 시간(30일 기록에 다시 돌려 고른 값)
 RESET_JITTER_SEC = 3600   # 같은 창으로 보는 초기화 시각 차이(헤더 값이 몇 초씩 흔들려도 한 창)
 
 
@@ -1882,6 +1939,8 @@ class TokenScanner:
         self.scanning = False
         self.progress = {"done": 0, "total": 0}
         self.error: str | None = None
+        self._bad: dict[str, int] = {}     # 파일별 깨진 줄 수 - 파일을 다시 읽어도 늘었을 때만 알린다
+        self._summed = False               # 켜진 뒤 첫 스캔 요약을 적었는가
         raw = db.meta_get("tokens_scanned_at")
         self.scanned_at: int | None = int(raw) if raw and raw.isdigit() else None
         if db.meta_get("pricing_version") != pricing_version():
@@ -1889,6 +1948,7 @@ class TokenScanner:
             # 지우고 다시 만들면 Claude Code 가 이미 지운 로그의 이력이 영구히 사라진다(이 DB 가 그 이력의 유일한 저장소).
             # 다시 읽을 때 기존 행의 빈 칸(at·session·project)은 채운다(add_entries). 로그가 이미 지워진 행은
             # 빈 칸으로 남지만 지우는 것보다 낫다.
+            log.info("단가표나 집계 형식이 바뀜 - 비용을 다시 계산하고 기록을 처음부터 다시 읽는다")
             db.recost_entries()
             db.meta_set("pricing_version", pricing_version())
             self.scanned_at = None
@@ -1911,6 +1971,7 @@ class TokenScanner:
             return True
 
     def _scan(self) -> None:
+        t0, read, seen, skipped, bad_new = time.monotonic(), 0, 0, 0, 0
         try:
             try:
                 files = sorted(self.root.rglob("*.jsonl"))
@@ -1922,13 +1983,20 @@ class TokenScanner:
                 try:
                     st = path.stat()
                 except OSError:
+                    skipped += 1
                     self.progress["done"] += 1
                     continue
                 meta = (int(st.st_mtime), int(st.st_size))
                 if self.db.file_meta(str(path)) != meta:
                     events: list[tuple] = []
                     smeta: dict[str, dict] = {}
-                    self.db.add_entries(parse_claude_jsonl(path, events, smeta))
+                    bad: list[int] = []
+                    entries = parse_claude_jsonl(path, events, smeta, bad)
+                    self.db.add_entries(entries)
+                    seen += len(entries)
+                    read += 1
+                    bad_new += max(0, len(bad) - self._bad.get(str(path), 0))
+                    self._bad[str(path)] = len(bad)
                     self.db.add_limit_events(events)
                     self.db.add_session_meta(smeta)
                     self.db.set_file_meta(str(path), *meta)
@@ -1937,6 +2005,13 @@ class TokenScanner:
                 self.projects.refresh()
             self.scanned_at = now_i()
             self.db.meta_set("tokens_scanned_at", str(self.scanned_at))
+            secs = time.monotonic() - t0
+            # 스캔은 화면이 열려 있는 동안 되풀이된다. 첫 스캔, 오래 걸린 스캔, 못 읽은 것이 있는 스캔만 적는다.
+            if not self._summed or secs >= SLOW_SCAN_SEC or skipped or bad_new:
+                self._summed = True
+                log.log(logging.WARNING if skipped or bad_new else logging.INFO,
+                        "토큰 스캔: 파일 %d개 중 바뀐 %d개를 읽음(사용량 줄 %d개), 못 연 파일 %d개, 깨진 줄 %d개, %.1f초",
+                        len(files), read, seen, skipped, bad_new, secs)
         except Exception as exc:                          # 스캐너는 죽지 않는다
             self.error = type(exc).__name__
             log.warning("토큰 스캔 실패: %s", type(exc).__name__)
@@ -2006,6 +2081,7 @@ class Cct:
             "LC_ALL": "C",
             "TERM": "dumb",
             "CCT_STICKY": "0",
+            "CCT_SWITCH_BY": "dashboard",     # 계정 전환 이력(cct proxy history)에 누가 바꿨는지
             **({"CCT_DEFAULT_LABEL": default_label} if default_label else {}),
             **({"CCT_SERVICES_DIR": self.services_dir} if self.services_dir else {}),
             **self._proxy_env(),
@@ -2807,6 +2883,13 @@ class State:
                     cleared.append(dict(prev))
         return fired, cleared
 
+    def expire_alerts(self, now: int) -> list[dict]:
+        with self._lock:
+            active = self.data["alerts"]["active"]
+            keys = [k for k, v in active.items()
+                    if isinstance(v, dict) and isinstance(v.get("reset"), int) and v["reset"] <= now]
+            return [active.pop(k) for k in keys]
+
     def add_alert_event(self, event: dict) -> None:
         with self._lock:
             self.data["alerts"]["events"].insert(0, event)
@@ -2860,10 +2943,24 @@ class State:
             }
 
     # -- 로그
-    def log_add(self, cmd: str, rc: int, ms: int) -> None:
+    def log_add(self, cmd: str, rc: int, ms: int, note: str | None = None) -> None:
+        """실행 한 줄. 사용률 조회는 화면이 열려 있는 동안 되풀이돼 전환·등록 기록을 밀어낸다 - 같은 조회가 같은
+        결과면 그날 한 줄로 합치고 횟수(n)와 처음 시각(first)을 적는다. 결과가 바뀌면(실패 등) 새 줄이다."""
+        now = now_i()
+        item = {"at": now, "cmd": mask(cmd), "rc": rc, "ms": ms, **({"note": note} if note else {})}
         with self._lock:
-            self.data["log"].insert(0, {"at": now_i(), "cmd": mask(cmd), "rc": rc, "ms": ms})
-            del self.data["log"][LOG_MAX:]
+            rows = self.data["log"]
+            if cmd.startswith(LOG_MERGE):
+                # 그 조회의 바로 앞 줄하고만 견준다. 성공-실패-성공은 세 줄로 남는다.
+                i = next((i for i, x in enumerate(rows) if x.get("cmd") == item["cmd"]), None)
+                prev = rows[i] if i is not None else {}
+                first = prev.get("first", prev.get("at"))
+                if (prev and prev.get("rc") == rc and prev.get("note") == note and isinstance(first, int)
+                        and time.localtime(first)[:3] == time.localtime(now)[:3]):
+                    del rows[i]
+                    item.update(n=prev.get("n", 1) + 1, first=first)
+            rows.insert(0, item)
+            del rows[LOG_MAX:]
 
     def log_view(self, limit: int = 40) -> list:
         with self._lock:
@@ -2963,6 +3060,10 @@ class App:
                 self._passive_tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
                 log.warning("statusline 반영 실패: %s", type(exc).__name__)
+            try:
+                self._expire_alerts()
+            except Exception as exc:                      # 스케줄러는 죽지 않는다
+                log.warning("지난 알림 정리 실패: %s", type(exc).__name__)
             nxt = self.next_auto_at
             if not nxt or time.time() < nxt:
                 continue
@@ -3202,7 +3303,8 @@ class App:
         probe = usage.get("probe") or {}
         fallback = 1 if isinstance(probe, dict) and probe.get("fallback") else 0
         self.state.bump_usage(1, fallback)
-        self.state.log_add(result.cmd, result.rc, result.ms)
+        failed = usage.get("state") if usage.get("state") not in ("ok", "no_token") else None
+        self.state.log_add(result.cmd, result.rc, result.ms, note=failed)
         self._last_probe[label] = time.time()
         return usage
 
@@ -3215,11 +3317,21 @@ class App:
             return level == "crit"
         return level in ("warn", "crit")   # notify_lv == "warn"
 
+    def _expire_alerts(self) -> None:
+        """초기화 시각이 지난 창의 알림을 푼다. 쉬는 계정은 새 응답이 없어 끝난 창의 알림이 계속 켜져 있었다."""
+        now = now_i()
+        gone = self.state.expire_alerts(now)
+        for item in gone:
+            self.state.add_alert_event({"at": now, "label": item.get("label"), "win": item.get("win"),
+                                        "level": "ok", "util": None, "why": "reset"})
+        if gone:
+            self.state.save()
+
     def _update_alerts(self, label: str, usage: dict) -> None:
         """프로브 결과 하나로 그 라벨의 활성 알림을 다시 계산하고 교차 이벤트를 발화한다."""
         warn_at, crit_at, notify_lv = self.state.alert_conf()
         new: dict[str, dict] = {}
-        if usage.get("state") in ("no_response", "parse_error"):
+        if usage.get("state") in PROBE_FAIL_TEXT:
             new[label + "|probe"] = {"label": label, "win": "probe", "level": "crit",
                                      "util": None, "status": usage.get("state")}
         windows = usage.get("windows") or {}
@@ -3241,19 +3353,23 @@ class App:
                 new["%s|%s" % (label, win)] = {
                     "label": label, "win": win, "level": level,
                     "util": util if isinstance(util, (int, float)) else None,
-                    "status": status,
+                    "status": status, "reset": w.get("reset"),
                 }
         fired, cleared = self.state.update_alerts(label, new)
         now = now_i()
         for item in cleared:
-            self.state.add_alert_event({"at": now, "label": label,
-                                        "win": item.get("win"), "level": "ok",
-                                        "util": item.get("util")})
+            # 풀린 이유를 함께 적는다: 창이 새로 시작했으면 reset, 아니면 지금 값(걸렸던 때의 옛 값이 아니라)
+            w = windows.get({"7f": "7d_oi"}.get(item.get("win"), item.get("win")))
+            w = w if isinstance(w, dict) else {}
+            old, cur = item.get("reset"), w.get("reset")
+            fresh = isinstance(old, int) and (old <= now or isinstance(cur, int) and cur - old >= RESET_JITTER_SEC)
+            self.state.add_alert_event({"at": now, "label": label, "win": item.get("win"), "level": "ok",
+                                        "util": w.get("utilization"), **({"why": "reset"} if fresh else {})})
         for item in fired:
             self.state.add_alert_event({"at": now, "label": label,
                                         "win": item.get("win"),
                                         "level": item.get("level"),
-                                        "util": item.get("util")})
+                                        "util": item.get("util"), "status": item.get("status")})
             if self.notifier and self._notify_wanted(item.get("level"), notify_lv):
                 try:
                     self.notifier("cct 대시보드", alert_text(item))
@@ -3587,6 +3703,7 @@ class App:
         data, r = self.cct.proxy_state()
         if r.rc != 0 or data is None:
             return self._cct_err(r)
+        data["errors"] = self.db.proxy_errors(now_i() - 86400)
         return 200, self._with_device_names(data)
 
     def _with_device_names(self, data: dict) -> dict:
@@ -4202,7 +4319,7 @@ class App:
         if code in ("agy_missing", "agy_login") and code == self._agy_logged:
             return
         self._agy_logged = code
-        self.state.log_add("provider usage %s" % pv.AGY_ID, 1 if error else 0, ms)
+        self.state.log_add("provider usage %s" % pv.AGY_ID, 1 if error else 0, ms, note=code)
 
     def api_providers_refresh(self, body: dict) -> tuple[int, dict]:
         """연결된 프로바이더의 사용량 재조회. 메타데이터 조회만이라 사용량을 소비하지 않는다.
@@ -4221,7 +4338,8 @@ class App:
             return self._err(400, "bad_provider", "provider 는 %s 중 하나여야 합니다" % "|".join(pv.PROVIDER_IDS))
 
         def done(error, ms: int) -> None:
-            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms)
+            self.state.log_add("provider usage %s" % (pid or "all"), 1 if error else 0, ms,
+                               note=getattr(error, "code", None))
 
         try:
             started = self.providers.start_refresh_usage(
@@ -4329,7 +4447,18 @@ class Handler(BaseHTTPRequestHandler):
     def app(self) -> App:
         return self.server.app          # type: ignore[attr-defined]
 
-    # 요청 바디는 어떤 경우에도 로깅하지 않는다. 메서드·경로·상태만 남긴다.
+    def parse_request(self) -> bool:
+        self._t0 = time.monotonic()
+        return super().parse_request()
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        """열린 화면은 몇 초마다 읽기를 되풀이한다. 성공한 읽기는 debug 로 두고, 쓰기·실패·느린 응답만 남긴다."""
+        ms = int((time.monotonic() - getattr(self, "_t0", time.monotonic())) * 1000)
+        routine = self.command in ("GET", "HEAD") and isinstance(code, int) and code < 400 and ms < SLOW_REQUEST_MS
+        log.log(logging.DEBUG if routine else logging.INFO, "%s %s", self.address_string(),
+                mask('"%s" %s %dms' % (self.requestline, int(code) if isinstance(code, int) else code, ms)))
+
+    # 요청 바디는 어떤 경우에도 로깅하지 않는다. 메서드·경로·상태·걸린 시간만 남긴다.
     def log_message(self, fmt: str, *args) -> None:
         log.info("%s %s", self.address_string(), mask(fmt % args))
 
@@ -4535,6 +4664,14 @@ class DashServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     app: App
+
+    def handle_error(self, request, client_address) -> None:
+        """응답을 쓰는 중에 화면이 닫힌 것은 결함이 아니다. 그 밖의 예외만 시각과 함께 남긴다."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            log.debug("응답 중 연결 끊김: %s", type(exc).__name__)
+        else:
+            log.error("요청 처리 실패", exc_info=True)
 
 
 def make_server(bind: str, port: int, app: App) -> DashServer:
@@ -4783,6 +4920,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def source_commit() -> str:
+    """지금 도는 코드의 git 커밋. 리포가 아니거나 git 이 없으면 '-'."""
+    try:
+        out = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "-"
+    return out.stdout.strip() if out.returncode == 0 else "-"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -4865,6 +5012,7 @@ def main(argv: list[str] | None = None) -> int:
     state.log_add("server start %s:%d%s" % (args.bind, app.port,
                                             " (fake)" if args.fake else ""), 0, 0)
     state.save()
+    log.info("시작 pid=%d 커밋=%s %s:%d fake=%s", os.getpid(), source_commit(), args.bind, app.port, args.fake)
     app.start_scheduler()
     print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동갱신=%s분"
           % (args.bind, app.port, args.fake, state.path, state.auto_min()), file=sys.stderr)
@@ -4875,6 +5023,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        log.info("종료 pid=%d", os.getpid())
         app.close()
         httpd.server_close()
         state.save()

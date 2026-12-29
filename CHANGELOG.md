@@ -17,6 +17,25 @@
   for their session's project and a `claude -p` that kept no transcript shows under the calling bot or workspace.
   Older requests can be listed by source with an evidence grade from a source table (`--sources-dir`). Update the
   proxy before the hook (`install.sh` copies both; restart the proxy). Older proxies on other machines keep working.
+- **Logs: fewer false alarms, more of what was missing.**
+  - Dashboard alerts no longer turn on and off when parallel responses report slightly different usage, or when a
+    long response ends after newer ones: values are ordered by when the headers arrived and settled over 2 minutes.
+    A cleared alert records the current value, or that the window was reset, and alerts of idle accounts end with
+    their window.
+  - A rejected token (HTTP 401) is now its own state, `token_invalid`, in `cct usage`, on the card and in alerts.
+    `no_response` now means only that no answer came, and the card no longer suggests replacing the token for it.
+  - The dashboard log leaves out successful reads and closed browser tabs; it adds start (commit) and stop, slow
+    reads, scan summaries and skipped broken lines. Repeated usage lookups in the run log fold into one line a day.
+  - The proxy's service log no longer prints a traceback when a client hangs up; its lines now have a time, and it
+    records start, stop, and why the global account changed.
+  - The proxy's request log records why a request failed (`err`, kind only), including failed connections to the API,
+    and is kept to 20 MB instead of 5 MB. The dashboard's global-account menu lists the last 24 hours by kind.
+  - New `cct proxy history`: when the global account changed, from what to what, why, and who asked.
+  - Sessions started by Orca and token requests from daemons are no longer recorded as SSH just because the daemon
+    inherited `SSH_CONNECTION`.
+- **`cct proxy restart` changes the proxy's code without cutting requests in flight** (macOS, Linux). The version
+  running now must already know how to finish its requests, so the first update to this version still needs a
+  normal restart.
 - **Dashboard: a shorter main screen.** The order is now account cards, providers, cost, then folded details.
   Removed: the active-account tile, the switch suggestion, the next-reset tile, the reset timeline, the alert
   tile and strip, the server address and version, and the footer. The server still evaluates alerts and

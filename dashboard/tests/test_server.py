@@ -583,7 +583,7 @@ def test_build_env_is_clean(monkeypatch):
     monkeypatch.delenv("CCT_DEFAULT_LABEL", raising=False)
     cct = srv.Cct("/tmp/cct.sh", home="/tmp/fixture-home")
     env = cct.build_env()
-    assert sorted(env) == ["CCT_STICKY", "HOME", "LC_ALL", "PATH", "TERM"]
+    assert sorted(env) == ["CCT_STICKY", "CCT_SWITCH_BY", "HOME", "LC_ALL", "PATH", "TERM"]
     assert env["CCT_STICKY"] == "0" and env["LC_ALL"] == "C" and env["TERM"] == "dumb"
     assert env["PATH"].endswith("/tmp/fixture-home/.local/bin")   # cct check 가 claude 를 찾는 경로
     assert "CCT_STICKY" not in cct.build_env({"CCT_STICKY": None})
@@ -598,7 +598,7 @@ def test_base_env_passes_only_default_label(monkeypatch):
     monkeypatch.setenv("CCT_DEFAULT_LABEL", "alt4")
     env = cct.base_env()
     assert env["CCT_DEFAULT_LABEL"] == "alt4"
-    assert sorted(env) == ["CCT_DEFAULT_LABEL", "CCT_STICKY", "HOME", "LC_ALL", "PATH", "TERM"]
+    assert sorted(env) == ["CCT_DEFAULT_LABEL", "CCT_STICKY", "CCT_SWITCH_BY", "HOME", "LC_ALL", "PATH", "TERM"]
     monkeypatch.setenv("CCT_DEFAULT_LABEL", "")
     assert "CCT_DEFAULT_LABEL" not in cct.base_env()
     monkeypatch.delenv("CCT_DEFAULT_LABEL")
@@ -3181,3 +3181,183 @@ def test_use_requires_json_content_type(app, client):
     assert exc.value.code == 415
     assert app.fake_cct.active == "main" and app.fake_cct.proxy["label"] == "main"
     assert calls_of(app, "use") == []
+
+
+# ---------------------------------------------------------------- 로그: 잘못 남던 것과 빠졌던 것
+
+def test_access_log_keeps_writes_errors_and_slow_reads_only(client, caplog, monkeypatch):
+    caplog.set_level("INFO", logger=srv.log.name)
+    assert client.get("/api/state")[0] == 200
+    assert client.get("/api/nothing-here")[0] == 404
+    client.req("POST", "/api/settings", {"notify": "warn"}, {"X-CCT-Write": "1"})
+    lines = [r.getMessage() for r in caplog.records]
+    assert not any("/api/state" in x for x in lines)             # 되풀이되는 성공한 읽기는 남지 않는다
+    assert any("/api/nothing-here" in x and " 404 " in x for x in lines)
+    assert any("POST /api/settings" in x and x.endswith("ms") for x in lines)
+    monkeypatch.setattr(srv, "SLOW_REQUEST_MS", 0)
+    client.get("/api/state")
+    assert any("/api/state" in r.getMessage() for r in caplog.records)
+
+
+def test_server_error_log_ignores_disconnects_but_keeps_bugs(client, app, caplog):
+    httpd = srv.make_server("127.0.0.1", 0, app)
+    caplog.set_level("INFO", logger=srv.log.name)
+    try:
+        for exc in (BrokenPipeError(), ConnectionResetError(), TimeoutError(), KeyError("bug")):
+            try:
+                raise exc
+            except Exception:
+                httpd.handle_error(None, ("127.0.0.1", 1))
+    finally:
+        httpd.server_close()
+    assert [(r.levelname, r.exc_info[0]) for r in caplog.records] == [("ERROR", KeyError)]
+
+
+def test_proxy_latest_orders_by_header_time_and_settles_parallel_requests():
+    db, now = srv.DashDB(), int(time.time())
+    R = now + 3000
+
+    def add(n, end, u, dur=0, reset=R, status="allowed"):
+        row = srv.proxy_row({"ts": end, "label": "alt2", "rid": "q%d" % n, "device": "mac", "status": 200,
+                             "dur_ms": dur * 1000, "u5h": u, "r5h": reset, "s5h": status})
+        assert db.proxy_add([row]) == 1
+
+    add(1, now - 300, 0.90)
+    add(2, now - 100, 0.60, dur=590)                     # 10분 전에 시작한 긴 응답이 나중에 끝났다 - 옛 값
+    assert db.proxy_latest(now - 3600)["alt2"][:2] == (now - 300, 0.90)
+    add(3, now - 60, 0.91)
+    add(4, now - 58, 0.89)                               # 동시에 떠 있던 요청의 조금 낮은 값
+    assert db.proxy_latest(now - 3600)["alt2"][:2] == (now - 58, 0.91)
+    add(5, now - 5, 0.02, reset=R + 18000)               # 새 창은 낮아도 바로 따른다
+    at, u5, u7, r5, r7, s5, _s7 = db.proxy_latest(now - 3600)["alt2"]
+    assert (at, u5, u7, r5, r7, s5) == (now - 5, 0.02, None, R + 18000, None, "allowed")
+
+
+def test_alert_does_not_flap_on_parallel_responses(app, tmp_path):
+    app.snapshot()
+    now, path = int(time.time()), tmp_path / "px.jsonl"
+    app.proxy_log = path
+    write_proxy_log(path, [])
+    for i, u in enumerate((0.91, 0.89, 0.91, 0.89, 0.90)):
+        write_proxy_log(path, [{"ts": now - 20 + i, "label": "alt4", "rid": "f%d" % i, "device": "mac", "status": 200,
+                                "dur_ms": 500, "u5h": u, "r5h": now + 3000, "s5h": "allowed"}], mode="a")
+        app._proxy_tick()
+    events = [e for e in app.state.alerts_view(50)["events"] if e["label"] == "alt4"]
+    assert [e["level"] for e in events] == ["crit"]
+
+
+def test_alert_clear_says_reset_or_current_value(app):
+    now = int(time.time())
+
+    def usage(u, reset):
+        return {"state": "ok", "windows": {"5h": {"utilization": u, "reset": reset, "status": "allowed"}}}
+
+    app._update_alerts("main", usage(0.95, now + 3000))
+    app._update_alerts("main", usage(0.30, now + 3000))
+    ev = app.state.alerts_view(1)["events"][0]
+    assert (ev["level"], ev["util"], ev.get("why")) == ("ok", 0.30, None)         # 걸렸던 때의 0.95 가 아니다
+    app._update_alerts("main", usage(0.95, now + 3000))
+    app._update_alerts("main", usage(0.01, now + 3000 + 18000))
+    ev = app.state.alerts_view(1)["events"][0]
+    assert (ev["level"], ev["util"], ev["why"]) == ("ok", 0.01, "reset")
+
+
+def test_alert_of_an_idle_account_ends_with_its_window(app):
+    now = int(time.time())
+    app._update_alerts("main", {"state": "ok", "windows": {
+        "5h": {"utilization": 0.95, "reset": now - 1, "status": "allowed"},
+        "7d": {"utilization": 0.95, "reset": now + 900, "status": "allowed"}}})
+    assert len(app.state.alerts_view()["active"]) == 2
+    app._expire_alerts()
+    view = app.state.alerts_view()
+    assert [a["win"] for a in view["active"]] == ["7d"]          # 아직 안 끝난 창은 그대로 둔다
+    assert view["events"][0]["win"] == "5h" and view["events"][0]["why"] == "reset"
+
+
+def test_probe_failure_alert_names_the_cause(app):
+    sent = []
+    app.notifier = lambda _t, msg: sent.append(msg)
+    for state in ("token_invalid", "no_response", "parse_error"):
+        app._update_alerts("main", {"state": "ok", "windows": {}})
+        app._update_alerts("main", {"state": state, "windows": None})
+    assert len(sent) == 3
+    assert "401" in sent[0] and "확인 못 함" in sent[1] and "해석 실패" in sent[2]
+    assert app.state.alerts_view(1)["events"][0]["status"] == "parse_error"
+
+
+def test_run_log_merges_repeated_lookups_but_not_actions(tmp_path):
+    state = srv.State(tmp_path / "s.json")
+    state.log_add("cct use main", 0, 5)
+    for _ in range(300):                                                 # 보관 수(200)보다 많이
+        state.log_add("cct usage --json main", 0, 7)
+        state.log_add("provider usage all", 0, 9)
+    state.log_add("cct usage --json main", 0, 7, note="token_invalid")   # 결과가 바뀌면 새 줄
+    state.log_add("cct usage --json main", 0, 7)
+    state.log_add("cct use main", 0, 5)
+    rows = [(x["cmd"], x.get("n"), x.get("note")) for x in state.log_view()]
+    assert rows == [("cct use main", None, None), ("cct usage --json main", None, None),
+                    ("cct usage --json main", None, "token_invalid"), ("provider usage all", 300, None),
+                    ("cct usage --json main", 300, None), ("cct use main", None, None)]
+    old = state.data["log"][3]
+    old["first"] -= 2 * 86400                                            # 날이 바뀌면 합치지 않는다
+    state.log_add("provider usage all", 0, 9)
+    assert state.log_view()[0].get("n") is None
+
+
+def test_probe_log_line_carries_the_failure_state(client, app):
+    app.fake_cct.usage_lines["main"].update(state="token_invalid", windows=None)
+    refresh_and_wait(client, {"label": "main"})
+    assert [x["note"] for x in app.state.log_view() if "usage" in x["cmd"]] == ["token_invalid"]
+
+
+def test_scan_logs_first_summary_and_new_broken_lines_once(tmp_path, pricing, caplog):
+    caplog.set_level("INFO", logger=srv.log.name)
+    f = tmp_path / "p" / "s1.jsonl"
+    make_jsonl(f, [entry("2026-09-16T01:00:00Z", "claude-known-20260101", mid="a", rid="r1")])
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write('{"message": {"usage": broken\n{"message": {"usage": 아직 쓰는 중')
+    scanner = srv.TokenScanner(srv.DashDB(), tmp_path)
+
+    def scan():
+        caplog.clear()
+        scanner._scan()
+        return [(r.levelname, r.getMessage()) for r in caplog.records]
+
+    (level, text), = scan()
+    assert level == "WARNING" and "바뀐 1개" in text and "깨진 줄 1개" in text
+    assert scan() == []                                                  # 바뀐 것이 없다
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write("}}\n")                                                 # 쓰던 줄이 깨진 채 끝났다
+    (level, text), = scan()
+    assert level == "WARNING" and "깨진 줄 1개" in text                  # 앞서 알린 줄은 다시 세지 않는다
+
+
+def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, tmp_path, caplog):
+    caplog.set_level("INFO", logger=srv.log.name)
+    now, path = int(time.time()), tmp_path / "px.jsonl"
+    base = {"label": "main", "device": "mac"}
+    write_proxy_log(path, [
+        {**base, "ts": now, "rid": "e1", "status": 529, "err": "overloaded_error"},
+        {**base, "ts": now, "rid": "e2", "status": 529, "err": "overloaded_error"},
+        {**base, "ts": now, "status": 502, "err": "connect:gaierror"},
+        {**base, "ts": now, "rid": "e4", "status": 404},                              # 종류가 없던 옛 줄
+        {**base, "ts": now, "rid": "e5", "status": 200, "err": "client_closed"},      # 부른 쪽이 끊음 - 실패가 아니다
+        {**base, "ts": now, "rid": "e6", "status": 400, "err": "문장이 들어온 이상한 값"},
+        {**base, "ts": now, "rid": "e7", "status": 200},
+        {**base, "ts": now - 90000, "rid": "e8", "status": 500, "err": "api_error"}])
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("깨진 줄\n")
+    assert srv.proxy_ingest(app.db, path) == 8
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == ["프록시 기록 1줄은 형식이 달라 건너뜀"]
+    errs = client.get("/api/proxy")[1]["errors"]
+    assert errs[0] == {"err": "overloaded_error", "n": 2, "last": now}
+    assert {e["err"]: e["n"] for e in errs} == {"overloaded_error": 2, "connect:gaierror": 1, "http_404": 1, "http_400": 1}
+
+
+def test_source_commit_is_short_hash_or_dash(monkeypatch):
+    assert srv.source_commit() == "-" or 7 <= len(srv.source_commit()) <= 40
+
+    def missing(*_a, **_k):
+        raise FileNotFoundError
+    monkeypatch.setattr(srv.subprocess, "run", missing)
+    assert srv.source_commit() == "-"

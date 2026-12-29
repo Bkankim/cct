@@ -184,7 +184,25 @@ def test_hidden_strip_shows_probe_failure(tmp_path):
     state = {"server": {}, "status": {}, "accounts": [ok, bad], "settings": {"hidden": ["fine", "broken"]}}
     strip = run_mode(tmp_path, state, "hidden")["strip"]
     assert "조회 실패 1" in strip.split("</summary>")[0]      # 접힌 줄에서도 보인다
-    assert "무효" in strip.split("broken</a>")[1] and strip.count("무효") == 1
+    assert "응답 없음" in strip.split("broken</a>")[1] and strip.count("응답 없음") == 1
+
+
+def test_proxy_menu_lists_recent_failures_by_kind(tmp_path):
+    px = {"installed": True, "epoch": "e", "version": 1, "label": "main", "proxy": "up", "status": {"peers": {}},
+          "errors": [{"err": "overloaded_error", "n": 3, "last": 1}, {"err": "connect:<b>", "n": 1, "last": 1}]}
+    html = run_mode(tmp_path, {"px": px, "accs": [], "now": 1}, "proxy")["read"]
+    assert "최근 24시간 실패: overloaded_error 3건 · connect:&lt;b&gt; 1건" in html
+    assert "최근 24시간 실패" not in run_mode(tmp_path, {"px": {**px, "errors": []}, "accs": [], "now": 1}, "proxy")["read"]
+
+
+def test_card_tells_rejected_token_from_no_answer(tmp_path):
+    rejected, silent = account("rejected", {}), account("silent", {})
+    rejected["usage"].update(state="token_invalid", windows=None)
+    silent["usage"].update(state="no_response", windows=None)
+    cards = render_cards(tmp_path, [rejected, silent])
+    assert cards["rejected"].count('<span class="badge bad">토큰 무효</span>') == 1 and "cct add" in cards["rejected"]
+    assert '<span class="badge bad">응답 없음</span>' in cards["silent"]
+    assert "cct add" not in cards["silent"] and "확인하지 못했습니다" in cards["silent"]    # 재발급을 권하지 않는다
 
 
 def test_active_card_first_without_touching_saved_order(tmp_path):

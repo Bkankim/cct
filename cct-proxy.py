@@ -12,6 +12,8 @@
 
 명령:
   serve       로컬 프록시. 설정의 master 가 "local" 이면 마스터 역할을 겸한다(맥).
+  restart     진행 중인 요청을 끊지 않고 새 코드로 교대한다(맥·리눅스). 임시 프로세스가 같은 포트를 받는 동안
+              옛 프로세스가 하던 요청을 끝내고 내려간다.
   supervise   serve 를 자식으로 띄우고 죽으면 다시 띄운다(Windows 작업 스케줄러용).
   install-task / uninstall-task   Windows 작업 스케줄러 등록·해제.
   status      로컬 프록시 healthz 를 읽기 좋게 출력(토큰 없음).
@@ -31,12 +33,15 @@ import json
 import os
 import re
 import secrets
+import select
+import signal
 import socket
 import ssl
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,7 +61,7 @@ OAUTH_BETA = "oauth-2025-04-20"
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade", "trailer",
        "proxy-authorization", "proxy-authenticate", "proxy-connection", "host"}
 BLOCK_DEFAULT = 1800
-LOG_MAX = 5 * 1024 * 1024
+LOG_MAX = 20 * 1024 * 1024               # 바쁜 날 5MB 는 하루를 못 채웠다 - 대시보드가 며칠 꺼져도 빈틈이 없게
 POLL_WAIT = 25
 SEEN_TTL = 86400
 PATH_RE = re.compile(r"^/[A-Za-z0-9/_.-]{0,120}$")
@@ -64,11 +69,14 @@ RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FP_RE = re.compile(r"^[0-9a-f]{12}$")
 LOG_KEYS = {"ts": int, "label": str, "fp": str, "device": str, "path": str, "rid": str, "model": str, "status": int,
             "dur_ms": int, "in": int, "out": int, "cr": int, "cw": int, "u5h": float, "u7d": float,
-            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str, "sid": str, "parent": str}
+            "s5h": str, "s7d": str, "r5h": int, "r7d": int, "retry_from": str, "mode": str, "client": str, "sid": str, "parent": str, "err": str}
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # base URL 에 붙는 부모 세션 표시: /_cct/from/<세션ID>/v1/... - 여기서 떼고 upstream 에는 보내지 않는다
 FROM_PREFIX = "/_cct/from/"
-CAPS = ["from"]                          # healthz 로 알리는 기능(훅은 이 값을 보고 부모 표시를 붙인다)
+CAPS = ["from", "drain"]                 # healthz 로 알리는 기능(from: 훅이 부모 표시를 붙여도 된다, drain: restart 가 된다)
+ERR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:.]{0,60}$")       # 오류의 종류 이름만. 메시지·본문은 남기지 않는다
+DRAIN_MAX = 1800                         # 내려갈 때 진행 중인 요청을 기다리는 최대 시간(초)
+BUILD = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]     # 지금 도는 코드가 어느 판인가
 CLIENT_RE = re.compile(r"^[a-z0-9:._-]{1,32}$")
 CC_UA_RE = re.compile(r"^claude-cli/[^ ]+ \(external, ([a-z0-9-]{1,20})[,)]")
 
@@ -150,7 +158,7 @@ class RequestLog:
         if "ts" not in out or "label" not in out or not LABEL_RE.match(out["label"]):
             return None
         for k, rx in (("path", PATH_RE), ("rid", RID_RE), ("fp", FP_RE), ("model", MODEL_RE), ("client", CLIENT_RE),
-                      ("sid", SID_RE), ("parent", SID_RE)):
+                      ("sid", SID_RE), ("parent", SID_RE), ("err", ERR_RE)):
             if k in out and not rx.match(out[k]):
                 del out[k]
         return out
@@ -435,6 +443,7 @@ class Master:
                 eprint("스냅샷 JSON 오류")
                 return False
             self._sig = self._signature()
+            was = self.state.label or "-"
             changed = self.state.apply(snap)
             if not changed and not _retry and self._content_differs(snap):
                 # cct 밖에서 지갑을 고쳐 version 은 그대로인데 내용이 다르다 - version 을 올리고 다시 읽는다.
@@ -449,7 +458,7 @@ class Master:
                 finally:
                     self.refresh_lock.acquire()
             if changed:
-                eprint(f"상태 v{self.state.version} label={self.state.label} ({self.state.reason})")
+                eprint(f"상태 v{self.state.version} {was} -> {self.state.label or '-'} ({self.state.reason})")
             return changed
 
     def watch(self) -> None:
@@ -570,8 +579,9 @@ class Remote:
             self.state.master_status = "connected"
             first = False
             if not payload.get("unchanged"):
+                was = self.state.label or "-"
                 if self.state.apply(payload):
-                    eprint(f"상태 v{self.state.version} label={self.state.label} ({self.state.reason})")
+                    eprint(f"상태 v{self.state.version} {was} -> {self.state.label or '-'} ({self.state.reason})")
                 elif not (str(payload.get("epoch")) == self.state.epoch and isinstance(payload.get("version"), int)
                           and self.state.version >= 0 and payload["version"] <= self.state.version):
                     # 적용할 수 없는 스냅샷(형식 오류 등) - 바로 다시 묻지 않고 쉰다(마스터 폭주 방지).
@@ -751,6 +761,7 @@ class UsageScanner:
         self.json_parts: list[bytes] = []
         self.json_size = 0
         self.usage: dict = {}
+        self.error = ""                        # 본문의 error.type(예: overloaded_error). 메시지는 읽지 않는다
         self.broken = False
 
     def _take(self, u: Any) -> None:
@@ -761,6 +772,12 @@ class UsageScanner:
             v = u.get(src)
             if isinstance(v, int) and not isinstance(v, bool):
                 self.usage[dst] = v
+
+    def _take_error(self, obj: Any) -> None:
+        e = obj.get("error") if isinstance(obj, dict) else None
+        t = e.get("type") if isinstance(e, dict) else None
+        if isinstance(t, str) and ERR_RE.match(t):
+            self.error = t
 
     def _plain(self, chunk: bytes) -> bytes:
         if self.dec is None or self.broken:
@@ -779,7 +796,12 @@ class UsageScanner:
             self.buf += data
             while b"\n" in self.buf:
                 line, self.buf = self.buf.split(b"\n", 1)
-                if line.startswith(b"data:") and b'"usage"' in line:
+                if line.startswith(b"data:") and b'"error"' in line[:40]:     # 200 으로 시작한 뒤 중간에 온 오류
+                    try:
+                        self._take_error(json.loads(line[5:].strip()))
+                    except ValueError:
+                        pass
+                elif line.startswith(b"data:") and b'"usage"' in line:
                     try:
                         obj = json.loads(line[5:].strip())
                     except ValueError:
@@ -802,6 +824,7 @@ class UsageScanner:
                 obj = json.loads(b"".join(self.json_parts))
                 if isinstance(obj, dict):
                     self._take(obj.get("usage"))
+                    self._take_error(obj)
             except ValueError:
                 pass
         return self.usage
@@ -821,6 +844,18 @@ class Proxy:
         self.up_port = u.port or (443 if self.up_scheme == "https" else 80)
         self.up_hostheader = self.up_host if u.port is None else f"{self.up_host}:{u.port}"
         self.ssl_ctx = ssl.create_default_context()
+        self.count_lock = threading.Lock()
+        self.inflight = 0
+        self.draining = False
+        self.started = now()
+
+    def enter(self) -> None:
+        with self.count_lock:
+            self.inflight += 1
+
+    def leave(self) -> None:
+        with self.count_lock:
+            self.inflight -= 1
 
     def connect(self) -> http.client.HTTPConnection:
         if self.up_scheme == "https":
@@ -844,7 +879,7 @@ class Proxy:
                 "epoch": pub["epoch"], "version": pub["version"], "device": self.cfg["device"],
                 "master": "local" if self.master is not None else self.state.master_status,
                 "since": self.state.since, "reason": pub["reason"], "pid": os.getpid(), "v": VERSION,
-                "caps": CAPS}
+                "caps": CAPS, "build": BUILD, "started": self.started, "inflight": self.inflight}
 
 
 def make_handler(px: Proxy):
@@ -863,8 +898,15 @@ def make_handler(px: Proxy):
             self.send_header("Content-Length", str(len(data)))
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
+            self._last_response()
             self.end_headers()
             self.wfile.write(data)
+
+        def _last_response(self) -> None:
+            """내려가는 중이면 이 연결의 다음 요청이 새 프로세스로 가게 한다."""
+            if px.draining:
+                self.send_header("Connection", "close")
+                self.close_connection = True
 
         def _err(self, code: int, etype: str, msg: str) -> None:
             self._json(code, {"type": "error", "error": {"type": etype, "message": "cct-proxy: " + msg}})
@@ -927,6 +969,13 @@ def make_handler(px: Proxy):
             path, self.parent = split_parent(self.path)
             if path.startswith("/_cct/") and not path.startswith("/_cct/pass/"):
                 return self._internal(path)
+            px.enter()
+            try:
+                self._proxy(path)
+            finally:
+                px.leave()
+
+        def _proxy(self, path: str) -> None:
             body = self._read_body()
             if body is None:
                 return self._err(400, "invalid_request_error", "요청 본문을 읽지 못함")
@@ -1020,10 +1069,18 @@ def make_handler(px: Proxy):
                     resp = conn.getresponse()
                 except (OSError, http.client.HTTPException) as e:
                     conn.close()
-                    eprint("upstream 연결 실패:", type(e).__name__)
+                    kind = type(e).__name__
+                    eprint(f"upstream 연결 실패: {kind} label={label or '-'} model={model or '-'} "
+                           f"{int((time.monotonic() - t0) * 1000)}ms")
+                    self._log(label, tok or (cred if mode == "pass" else None), up_path, model, None, t0, {},
+                              retry_from, mode, "connect:" + kind)
                     return self._err(502, "api_error", "upstream 연결 실패")
                 if resp.status == 429 and mode == "swap" and tok and quota_rejected(resp.headers):
-                    raw429 = resp.read()
+                    cut429 = ""
+                    try:
+                        raw429 = resp.read()
+                    except (OSError, http.client.HTTPException) as e:      # 한도 판단은 헤더로 끝났다 - 본문은 없어도 된다
+                        raw429, cut429 = b"", "upstream_closed:" + type(e).__name__
                     conn.close()
                     until = block_until(resp.headers)
                     fp = fp12(tok)
@@ -1042,16 +1099,23 @@ def make_handler(px: Proxy):
                             pick_v = px.state.version
                             continue
                     # 쓸 계정이 없다 - 마지막 429 를 그대로 돌려준다.
-                    self._relay_buffered(resp, raw429)
-                    self._log(label, tok, up_path, model, resp, t0, {}, retry_from, mode)
+                    if cut429:
+                        cut = cut429
+                        try:
+                            self._err(429, "rate_limit_error", "한도 도달")
+                        except OSError:                    # 받는 쪽도 끊었다 - upstream 이 끊은 사실은 적는다
+                            self.close_connection = True
+                    else:
+                        cut = self._relay_buffered(resp, raw429)
+                    self._log(label, tok, up_path, model, resp, t0, {}, retry_from, mode, cut or "rate_limit_error")
                     return
                 try:
-                    usage = self._relay_stream(resp)
+                    usage, err = self._relay_stream(resp)
                 finally:
                     conn.close()
                 if resp.status == 401 and mode == "swap":
                     eprint(f"upstream 401 label={label} - 자동 전환하지 않음")
-                self._log(label, tok or (cred if mode == "pass" else None), up_path, model, resp, t0, usage, retry_from, mode)
+                self._log(label, tok or (cred if mode == "pass" else None), up_path, model, resp, t0, usage, retry_from, mode, err)
                 return
 
         def _resp_headers(self, resp: http.client.HTTPResponse, length: int | None) -> None:
@@ -1065,31 +1129,46 @@ def make_handler(px: Proxy):
                 self.send_header("Content-Length", str(length))
             else:
                 self.send_header("Transfer-Encoding", "chunked")
+            self._last_response()
             self.end_headers()
 
-        def _relay_buffered(self, resp: http.client.HTTPResponse, raw: bytes) -> None:
-            self._resp_headers(resp, len(raw))
-            if self.command != "HEAD":
-                self.wfile.write(raw)
-            self.wfile.flush()
+        def _relay_buffered(self, resp: http.client.HTTPResponse, raw: bytes) -> str:
+            try:
+                self._resp_headers(resp, len(raw))
+                if self.command != "HEAD":
+                    self.wfile.write(raw)
+                self.wfile.flush()
+            except OSError:
+                self.close_connection = True
+                return "client_closed"
+            return ""
 
-        def _relay_stream(self, resp: http.client.HTTPResponse) -> dict:
+        def _relay_stream(self, resp: http.client.HTTPResponse) -> tuple[dict, str]:
+            """(usage, 오류 종류). 종류: 본문의 error.type, client_closed(받는 쪽이 끊음), upstream_closed:<예외>."""
             ctype = (resp.getheader("Content-Type") or "").lower()
             enc = (resp.getheader("Content-Encoding") or "").lower().strip()
             scan = UsageScanner(ctype, enc)
             clen = resp.getheader("Content-Length")
             chunked = (resp.getheader("Transfer-Encoding") or "").lower().find("chunked") >= 0
             length = int(clen) if (clen and clen.isdigit() and not chunked) else None
-            if self.command == "HEAD" or resp.status in (204, 304):
-                self._resp_headers(resp, length if length is not None else 0)
-                self.wfile.flush()
-                return {}
-            self._resp_headers(resp, length)
+            got = 0
+            err = "client_closed"                    # 아래에서 읽는 동안만 upstream 쪽 실패로 바꾼다
             try:
+                if self.command == "HEAD" or resp.status in (204, 304):
+                    self._resp_headers(resp, length if length is not None else 0)
+                    self.wfile.flush()
+                    return {}, ""
+                self._resp_headers(resp, length)
                 while True:
+                    err = "upstream_closed"
                     chunk = resp.read1(65536)
+                    err = "client_closed"
                     if not chunk:
+                        if length is not None and got < length:    # read1 은 덜 온 채 닫혀도 예외를 내지 않는다
+                            err = "upstream_closed"
+                            raise http.client.IncompleteRead(b"", length - got)
                         break
+                    got += len(chunk)
                     scan.feed(chunk)
                     if length is not None:
                         self.wfile.write(chunk)
@@ -1099,20 +1178,24 @@ def make_handler(px: Proxy):
                 if length is None:
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
-            except (OSError, http.client.HTTPException):
+                err = ""
+            except (OSError, http.client.HTTPException) as e:
                 self.close_connection = True
-            return scan.finish()
+                if err == "upstream_closed":
+                    err += ":" + type(e).__name__
+            usage = scan.finish()
+            return usage, err or scan.error
 
-        def _log(self, label: str, tok: str | None, path: str, model: str, resp: http.client.HTTPResponse,
-                 t0: float, usage: dict, retry_from: str, mode: str) -> None:
+        def _log(self, label: str, tok: str | None, path: str, model: str, resp: http.client.HTTPResponse | None,
+                 t0: float, usage: dict, retry_from: str, mode: str, err: str = "") -> None:
             if not label or mode == "passthrough":
                 return
-            line: dict = {"ts": now(), "label": label, "device": px.cfg["device"], "status": resp.status,
+            line: dict = {"ts": now(), "label": label, "device": px.cfg["device"], "status": resp.status if resp is not None else 502,
                           "dur_ms": int((time.monotonic() - t0) * 1000), "mode": mode}
             p = urllib.parse.urlsplit(path).path
             if PATH_RE.match(p):
                 line["path"] = p
-            rid = resp.getheader("request-id") or ""
+            rid = (resp.getheader("request-id") or "") if resp is not None else ""
             if RID_RE.match(rid):
                 line["rid"] = rid
             if tok:
@@ -1120,7 +1203,10 @@ def make_handler(px: Proxy):
             if model:
                 line["model"] = model
             line.update(usage)
-            line.update(ratelimit_fields(resp.headers))
+            if resp is not None:
+                line.update(ratelimit_fields(resp.headers))
+            if ERR_RE.match(err):
+                line["err"] = err
             if retry_from:
                 line["retry_from"] = retry_from
             client = client_kind(self.headers)
@@ -1254,7 +1340,25 @@ def make_master_handler(master: Master, state: State, log: RequestLog):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    allow_reuse_port = True              # 교대할 때 새 프로세스가 같은 포트를 먼저 연다(Windows 에는 없는 옵션이라 무시된다)
     request_queue_size = 64
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """기본 동작은 시각 없는 traceback 이다. 받는 쪽이 연결을 끊은 것은 오류가 아니다 - 요청 도중이었으면 요청
+        로그에 err=client_closed 로 남고, 다음 요청을 기다리던 연결이면 남길 것이 없다. 그 밖은 진짜 결함이라 다 적는다."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return
+        eprint("핸들러 예외:", type(exc).__name__)
+        traceback.print_exc(file=sys.stderr)
+
+    def finish_backlog(self) -> None:
+        """accept 를 멈춘 뒤 이미 줄 서 있던 연결을 마저 받는다(닫으면 RST 로 끊긴다)."""
+        self.timeout = 0
+        for _ in range(self.request_queue_size):
+            if not select.select([self.socket], [], [], 0)[0]:
+                break
+            self.handle_request()
 
     def server_bind(self) -> None:
         # HTTPServer.server_bind 는 socket.getfqdn() 으로 역방향 DNS 를 조회한다 - DNS 가 느린 기기(CI macOS 러너 실측)에서
@@ -1269,7 +1373,20 @@ class Server6(Server):
     address_family = socket.AF_INET6
 
 
-def serve(cfg: dict) -> int:
+def run_file(cfg_path: Path) -> Path:
+    """지금 서비스로 도는 프로세스의 pid 와 판. restart 가 새 프로세스가 떴는지 보는 데만 쓴다."""
+    return Path(str(cfg_path) + ".run")
+
+
+def serve(cfg: dict, cfg_path: Path, standby: bool = False) -> int:
+    stop = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        def on_term(signum: int, _frame: Any) -> None:
+            if stop.is_set():
+                os._exit(0)                  # 두 번째 신호는 기다리지 않는다
+            stop.set()
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
     log_path = cfg.get("log")
     log = RequestLog(expand(log_path) if log_path else None)
     is_master = cfg["master"] == "local"
@@ -1283,6 +1400,15 @@ def serve(cfg: dict) -> int:
         remote = Remote(cfg, state)
         threading.Thread(target=remote.poll_loop, daemon=True, name="poll").start()
         threading.Thread(target=remote.ship_loop, daemon=True, name="ship").start()
+    before = read_run(cfg_path)
+
+    def wait_ready() -> None:                         # 쓸 계정을 받을 때까지(원격은 마스터가 있어야 한다)
+        while not state.ok() and not stop.wait(0.1):
+            pass
+    if standby:
+        wait_ready()                                  # 계정 없이 포트를 열면 옛 프로세스가 처리할 요청을 나눠 받아 503 을 낸다
+        if stop.is_set():
+            return 1
     px = Proxy(cfg, state, log, master, remote)
     servers = []
     for addr in cfg["bind"]:
@@ -1290,14 +1416,139 @@ def serve(cfg: dict) -> int:
         servers.append(cls((addr, int(cfg["port"])), make_handler(px)))
     if master is not None:
         servers.append(Server(("127.0.0.1", int(cfg["master_port"])), make_master_handler(master, state, log)))
-    for s in servers[1:]:
+    for s in servers:
         threading.Thread(target=s.serve_forever, daemon=True).start()
-    eprint(f"cct-proxy serve device={cfg['device']} port={cfg['port']} master={'local' if is_master else cfg['master']}")
-    try:
-        servers[0].serve_forever()
-    except KeyboardInterrupt:
-        pass
+    eprint(f"시작 pid={os.getpid()} build={BUILD}{' (교대용 임시)' if standby else ''} "
+           f"device={cfg['device']} port={cfg['port']} master={'local' if is_master else cfg['master']}")
+    wait_ready()                                      # 서비스도 쓸 계정을 받은 뒤에야 준비됐다고 적는다
+    if standby and not stop.is_set():
+        try:
+            print("ready", flush=True)
+        except OSError:                               # 부른 쪽이 먼저 죽었다
+            stop.set()
+    elif not stop.is_set():
+        try:
+            write_private(run_file(cfg_path), json.dumps({"pid": os.getpid(), "build": BUILD, "started": px.started}))
+        except OSError as e:
+            eprint("실행 표시 쓰기 실패:", type(e).__name__)
+    t0 = time.monotonic()
+    while not stop.wait(0.5 if standby else 1):
+        # 임시는 스스로 물러난다 - restart 를 부른 쪽이 중간에 죽어도 옛 코드가 포트에 남지 않는다.
+        if standby:
+            run = read_run(cfg_path)
+            if run and (run != before or time.monotonic() - t0 > DRAIN_MAX + 60) and alive(run["pid"]):
+                break
+    drain(px, servers)
     return 0
+
+
+def read_run(cfg_path: Path) -> dict | None:
+    try:
+        run = json.loads(run_file(cfg_path).read_text(encoding="utf-8"))
+        return run if real_pid(run["pid"]) and isinstance(run["build"], str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def real_pid(pid: Any) -> bool:
+    """신호를 보내도 되는 다른 프로세스 하나의 번호인가. 0 과 음수는 프로세스 묶음 전체를 뜻한다."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid()
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def write_private(path: Path, text: str) -> None:
+    tmp = Path(f"{path}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def drain(px: Proxy, servers: list[Server]) -> None:
+    """새 연결을 그만 받고, 하던 요청이 끝날 때까지 기다린다. 이어서 0 이어야 끝낸다(살아 있던 연결로 막 온 요청)."""
+    px.draining = True
+    for s in servers:
+        s.shutdown()
+        s.finish_backlog()
+        s.server_close()
+    eprint(f"종료 요청 pid={os.getpid()} - 진행 중 {px.inflight}건을 기다림")
+    t0, idle = time.monotonic(), 0
+    while time.monotonic() - t0 < DRAIN_MAX:
+        idle = idle + 1 if px.inflight == 0 else 0
+        if idle >= 4:
+            break
+        time.sleep(0.2)
+    eprint(f"종료 pid={os.getpid()} - {time.monotonic() - t0:.0f}초 기다림, 끊긴 요청 {px.inflight}건")
+
+
+def healthz(cfg: dict) -> dict | None:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(cfg["port"]), timeout=2)
+        conn.request("GET", "/_cct/healthz")
+        h = json.loads(conn.getresponse().read())
+        return h if isinstance(h, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def restart(args: argparse.Namespace) -> int:
+    """임시 프로세스를 먼저 띄우고, 옛 프로세스가 하던 요청을 끝내면 서비스 관리자(launchd·systemd)가 새로 띄운다."""
+    if os.name == "nt":
+        print("restart 는 맥·리눅스 전용", file=sys.stderr)
+        return 2
+    import fcntl
+    path = expand(args.config) if args.config else default_config_path()
+    cfg = load_config(path)
+    # 교대가 겹치면 두 번째 종료 신호가 기다리던 프로세스를 바로 죽인다 - 한 번에 하나만.
+    lock = open(f"{path}.restart.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("❌ 이미 교대 중", file=sys.stderr)
+        return 1
+    old = healthz(cfg)
+    if not old or not real_pid(old.get("pid")):
+        print("❌ 도는 프록시가 없음", file=sys.stderr)
+        return 1
+    if "drain" not in (old.get("caps") or []):
+        print("❌ 지금 도는 판은 요청을 끝내고 내려갈 줄 모름 - 다시 띄우면 진행 중인 요청이 끊긴다", file=sys.stderr)
+        return 1
+    run = read_run(path) or {}
+    if (run.get("pid"), run.get("started")) != (old["pid"], old.get("started")):
+        print("❌ 응답한 프로세스가 서비스의 것이 아님(앞선 교대가 아직 안 끝났거나 아직 준비 전) - 잠시 뒤 다시", file=sys.stderr)
+        return 1
+    log = expand("~/Library/Logs/cct-proxy.log")
+    with open(log if log.exists() else os.devnull, "ab") as err:
+        temp = subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--standby", "--config", str(path)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True)
+    assert temp.stdout is not None
+    ready = False
+    try:
+        ready = bool(select.select([temp.stdout], [], [], 30)[0]) and temp.stdout.readline().strip() == b"ready"
+    finally:
+        if not ready:                     # 기다리다 Ctrl-C 를 받아도 임시를 남기지 않는다
+            temp.kill()
+    if not ready:
+        print("❌ 임시 프로세스가 뜨지 않음 - 옛 프로세스는 그대로 둠", file=sys.stderr)
+        return 1
+    print(f"임시 pid={temp.pid} 준비됨. 옛 pid={old['pid']} 에 종료 요청 - 하던 요청이 끝나기를 기다림", flush=True)
+    os.kill(old["pid"], signal.SIGTERM)
+    end = time.monotonic() + DRAIN_MAX + 60
+    while time.monotonic() < end:
+        new = read_run(path)
+        if new and new["pid"] != old["pid"] and alive(new["pid"]):
+            print(f"✓ 교대 끝. 새 pid={new['pid']} build={new['build']} (임시는 하던 요청을 끝내고 스스로 내려감)")
+            return 0
+        time.sleep(0.5)
+    print(f"⚠️  서비스가 다시 뜨지 않음 - 임시 pid={temp.pid} 가 계속 받는다", file=sys.stderr)
+    return 1
 
 
 def supervise(args: argparse.Namespace) -> int:
@@ -1399,16 +1650,21 @@ def status(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="cct-proxy")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "supervise", "status", "install-task", "uninstall-task"):
+    for name in ("serve", "supervise", "restart", "status", "install-task", "uninstall-task"):
         p = sub.add_parser(name)
         p.add_argument("--config")
+        if name == "serve":
+            p.add_argument("--standby", action="store_true", help=argparse.SUPPRESS)      # restart 가 띄우는 임시 프로세스
         if name == "status":
             p.add_argument("--json", action="store_true")
         if name == "install-task":
             p.add_argument("--uv", help="uvw.exe 경로(기본 PATH 의 uvw)")
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        return serve(load_config(expand(a.config) if a.config else default_config_path()))
+        path = expand(a.config) if a.config else default_config_path()
+        return serve(load_config(path), path, a.standby)
+    if a.cmd == "restart":
+        return restart(a)
     if a.cmd == "supervise":
         return supervise(a)
     if a.cmd == "status":

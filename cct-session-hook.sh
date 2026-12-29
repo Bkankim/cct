@@ -7,7 +7,8 @@
 #           런 파일을 건드리지 않고 CCT_LABEL 로 기록한다.
 #   출력  : ${CCT_SESSIONS_FILE:-~/.claude/cct-sessions.jsonl} 에
 #           {"ts":<epoch>,"session_id":"...","label":"...","source":"...","cwd":"...","origin":"..."} 추가 (mode 600)
-#           origin: SSH 로 붙은 세션이면 ssh:<접속한 쪽 IP>(SSH_CONNECTION 첫 칸), 아니면 local
+#           origin: SSH 로 붙은 세션이면 ssh:<접속한 쪽 IP>(SSH_CONNECTION 첫 칸), 아니면 local.
+#           Orca 가 띄운 세션(ORCA_AGENT_SESSION_ID)은 local - SSH 셸에서 켠 Orca 데몬의 SSH_CONNECTION 을 물려받을 뿐이다
 # 대시보드가 이 기록으로 대화 기록(jsonl)의 메시지를 계정별로 나눈다.
 # 로컬 프록시를 쓰는 세션이면 그 세션의 Bash 가 띄우는 claude 가 부모 세션을 알리게 한다(아래 "부모 표시").
 # stdout 은 claude 컨텍스트로 들어가므로 아무것도 출력하지 않고, 실패해도 세션을 막지 않게 항상 0.
@@ -61,7 +62,7 @@ esac
 
 # 접속 출처 - 대시보드가 테일넷 IP 를 기기 이름으로 바꿔 "어디서 썼나"를 나눈다.
 origin="local"
-if [ -n "${SSH_CONNECTION:-}" ]; then
+if [ -n "${SSH_CONNECTION:-}" ] && [ -z "${ORCA_AGENT_SESSION_ID:-}" ]; then
   ip="${SSH_CONNECTION%% *}"
   case "$ip" in ""|*[!0-9A-Fa-f:.]*) origin="ssh" ;; *) origin="ssh:$ip" ;; esac
 fi

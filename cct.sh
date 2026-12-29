@@ -1456,7 +1456,7 @@ _cct_usage_json_probe() {  # $1=프리미엄 모델 $2=프리미엄 응답코드
 }
 
 _cct_usage_one() (
-  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp jprobe
+  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp jprobe why
   unset -f read printf tr awk curl date timeout gtimeout perl mktemp chmod cp mv command builtin 2>/dev/null || true
   _cct_validate_label "${1-}" || return 2
   # $2 = json 이면 기계 판독(NDJSON) 출력. 서브셸이라 전역 변수로는 못 받고 인자로 받는다.
@@ -1518,12 +1518,15 @@ _cct_usage_one() (
   [ "$mode" != json ] || jprobe="$(_cct_usage_json_probe "$pm" "$phttp")"
   org="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-organization-id"{print $2}' | _cct_system tr -d '\r' || true)"
   if [ -z "$org" ]; then
+    # 401 은 upstream 이 토큰을 거부한 것이다 - 응답이 없던 것(네트워크)과 원인도 할 일도 다르다.
+    why=no_response
+    [ "$(printf '%s\n' "$H" | _cct_system awk 'NR==1{sub(/\r$/, ""); print $2}')" != 401 ] || why=token_invalid
     if [ "$mode" = json ]; then
-      builtin printf '{"label":"%s","state":"no_response","org":null,"now":%s,"probe":%s,"windows":null}\n' \
+      builtin printf '{"label":"%s","state":"'"$why"'","org":null,"now":%s,"probe":%s,"windows":null}\n' \
         "$1" "$(_cct_usage_json_int "$(_cct_usage_now)")" "$jprobe"
       return 0
     fi
-    printf '  %s 응답실패\n' "$lbl"
+    if [ "$why" = token_invalid ]; then printf '  %s 토큰무효(401)\n' "$lbl"; else printf '  %s 응답실패\n' "$lbl"; fi
     return 0
   fi
   u5="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-utilization"{print $2}' | _cct_system tr -d '\r' || true)"
@@ -1659,6 +1662,8 @@ _cct_help() {
     "  cct proxy use <라벨>        cct use 와 같음 (전역 계정 + sticky, 프록시 설정 없어도 전역 상태 기록)" \
     "  cct proxy pair <기기> --master <URL> --out <파일> | unpair <기기> | devices   원격 기기 키" \
     "  cct proxy install | uninstall   이 기기 프록시 서비스 등록·해제 (launchd / systemd user)" \
+    "  cct proxy restart               진행 중인 요청을 끊지 않고 프록시를 새 코드로 교대" \
+    "  cct proxy history [줄 수]       전역 계정이 언제 무엇에서 무엇으로 왜 바뀌었는지 (JSONL)" \
     "  cct help                    이 도움말" \
     "" \
     "종료코드: 일반적으로 성공 0 / 실행·상태 실패 1 / 사용법·라벨 오류 2." \
@@ -3493,15 +3498,50 @@ _cct_px_bump() {
 
 # 잠금 안. 전역 라벨을 바꾼다(version+1, label_since=새 version). 파일이 없으면 새 epoch 로 만든다.
 _cct_px_set_label() {  # $1 라벨(빈 값 허용) $2 사유
-  local v
+  local v was=""
   if _cct_px_read; then
-    v=$((_cct_px_ver + 1))
+    v=$((_cct_px_ver + 1)); was="$_cct_px_label"
   else
     _cct_px_epoch="$(_cct_px_rand_hex 8)"
     [ -n "$_cct_px_epoch" ] || return 1
     v=1
   fi
-  _cct_px_write "$_cct_px_epoch" "$v" "$1" "$v" "$2"
+  _cct_px_write "$_cct_px_epoch" "$v" "$1" "$v" "$2" || return 1
+  _cct_px_history_add "$was" "$1" "$2" "$v"
+}
+
+# 전역 계정 전환 이력: <지갑>.fallback/switches.jsonl (mode 600, 마지막 1000줄). 전환이 지나는 곳은 위 함수 하나뿐이다.
+# by: 전환을 시킨 쪽 - dashboard(CCT_SWITCH_BY), claude 세션 안의 명령이면 session, 프록시의 429 보고면 proxy, 그 밖은 cli.
+# 기록에 실패해도 전환은 그대로 간다.
+_cct_px_history_add() {  # 잠금 안. $1 전 라벨 $2 새 라벨 $3 사유 $4 version
+  local f by sid=""
+  f="$(_cct_fb_dir)/switches.jsonl"
+  [ ! -L "$f" ] || return 0
+  case "${CLAUDE_CODE_SESSION_ID:-}" in *[!0-9A-Za-z-]*|"") ;; *) sid="$CLAUDE_CODE_SESSION_ID" ;; esac
+  if [ "$3" = rate_limit ]; then by=proxy; sid=""
+  else case "${CCT_SWITCH_BY:-}" in dashboard) by=dashboard; sid="" ;; *) if [ -n "$sid" ]; then by=session; else by=cli; fi ;; esac; fi
+  { [ ! -f "$f" ] || _cct_system tail -n 999 "$f"
+    builtin printf '{"ts":%s,"from":"%s","to":"%s","reason":"%s","by":"%s","session":"%s","version":%s}\n' \
+      "$(_cct_fb_now)" "$1" "$2" "$3" "$by" "$sid" "$4"
+  } 2>/dev/null | _cct_fb_write "$f" || :
+  return 0
+}
+
+_cct_px_history() {  # $1 = 보일 줄 수(기본 20). 최근 것이 아래
+  local f n="${1:-20}"
+  case "$n" in *[!0-9]*|0) echo "사용법: cct proxy history [줄 수]" >&2; return 2 ;; esac
+  f="$(_cct_fb_dir)/switches.jsonl"
+  [ -f "$f" ] && [ ! -L "$f" ] || { echo "전환 기록 없음"; return 0; }
+  _cct_system tail -n "$n" "$f"
+}
+
+# 진행 중인 요청을 끊지 않고 프록시를 새 코드로 교대한다. 일은 cct-proxy.py restart 가 한다.
+_cct_px_restart() {
+  local uv py="$HOME/.claude/cct-proxy.py"
+  [ -f "$py" ] || { echo "❌ $py 없음 - 먼저 bash install.sh" >&2; return 1; }
+  uv="${CCT_PROXY_UV:-$(command -v uv 2>/dev/null)}"
+  case "$uv" in /*) ;; *) echo "❌ uv 를 찾지 못함 (절대 경로 필요)" >&2; return 1 ;; esac
+  "$uv" run --script "$py" restart --config "$(_cct_px_config)"
 }
 
 # 잠금 안. 상태 파일이 없으면 초기 라벨로 만든다: 토큰이 있는 sticky 활성 라벨 → 폴백 목록의 첫 사용 가능 계정 → 빈 값.
@@ -3909,7 +3949,9 @@ _cct_proxy() {
     devices) _cct_px_devices "$@" ;;
     install) [ "$#" -eq 0 ] || { echo "사용법: cct proxy install" >&2; return 2; }; _cct_px_install ;;
     uninstall) [ "$#" -eq 0 ] || { echo "사용법: cct proxy uninstall" >&2; return 2; }; _cct_px_uninstall ;;
-    *) echo "사용법: cct proxy [state [--json] | use <라벨> | pair <기기> --master <URL> --out <파일> | unpair <기기> | devices [--json] | install | uninstall]" >&2; return 2 ;;
+    restart) [ "$#" -eq 0 ] || { echo "사용법: cct proxy restart" >&2; return 2; }; _cct_px_restart ;;
+    history) [ "$#" -le 1 ] || { echo "사용법: cct proxy history [줄 수]" >&2; return 2; }; _cct_px_history "$@" ;;
+    *) echo "사용법: cct proxy [state [--json] | use <라벨> | pair <기기> --master <URL> --out <파일> | unpair <기기> | devices [--json] | history [줄 수] | install | restart | uninstall]" >&2; return 2 ;;
   esac
 }
 
