@@ -91,6 +91,7 @@ SLOTS: dict[str, dict[str, str]] = {
     "xai": {"kind": "xai"},
 }
 PROVIDER_IDS = tuple(SLOTS)
+GPT_SLOTS = tuple(p for p, s in SLOTS.items() if s["kind"] == "openai")
 
 OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing"
@@ -676,6 +677,19 @@ class ProviderManager:
             out.append(item)
         return out
 
+    def gpt_accounts(self) -> list[tuple[str, str, int | None]]:
+        """연결된 GPT 칸마다 (칸, 계정 id 의 해시, 주간 창 초기화 시각). 호출 기록을 카드에 잇는 근거다(calls.py)."""
+        out = []
+        for pid in self.slots:
+            rec = self.store.get(pid)
+            if self._kind(pid) != "openai" or not rec.get("access"):
+                continue
+            week = ((rec.get("usage") or {}).get("windows") or {}).get("7d") or {}
+            reset = week.get("reset_at") if (week.get("used_pct") or 0) > 0 else None   # 안 쓴 창의 시각은 계속 밀린다
+            who = rec.get("account_id") or "%s:%s" % (pid, rec.get("connected_at"))
+            out.append((pid, hashlib.sha256(who.encode("utf-8")).hexdigest(), int(reset) if reset else None))
+        return out
+
     # -- 로그인
     def start_login(self, provider: str) -> dict:
         spec = self._spec(provider)
@@ -876,6 +890,11 @@ class ProviderManager:
         return self.slots[provider].get("name") or self._spec(provider)["name"]
 
 
+def fake_week(pid: str) -> int:
+    """픽스처의 GPT 칸이 본 주간 창의 초기화 시각. 요청 기록 픽스처(server.seed_fake_calls)도 같은 값을 쓴다."""
+    return now_i() // 86400 * 86400 + (2 if pid == "openai-2" else 1) * 86400
+
+
 class FakeProviderManager(ProviderManager):
     """--fake 모드: 픽스처 파일만 읽고 네트워크·저장소를 건드리지 않는다."""
 
@@ -913,6 +932,10 @@ class FakeProviderManager(ProviderManager):
                 })
             out.append(item)
         return out
+
+    def gpt_accounts(self) -> list[tuple[str, str, int | None]]:
+        return [(pid, hashlib.sha256(("fake-" + pid).encode()).hexdigest(), fake_week(pid)) for pid in SLOTS
+                if self._kind(pid) == "openai" and self._connected.get(pid)]
 
     @staticmethod
     def _relative_usage(usage: Any) -> Any:

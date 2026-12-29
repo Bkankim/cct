@@ -152,7 +152,7 @@ input[type=checkbox]{accent-color:var(--accent);width:14px;height:14px;margin:0}
 
 /* ── 계정 타일 ────────────────────────────────────────────────────── */
 .acct.t{padding:0;gap:0;overflow:visible;transition:box-shadow var(--t)}  /* ⋯ 메뉴가 짧은 타일 밖으로 나와도 잘리지 않게 */
-.acct[data-l]{cursor:pointer}
+.acct:is([data-l],[data-p]){cursor:pointer}
 .acct:hover{box-shadow:inset 0 0 0 1px var(--line-strong)}
 .acct.is-active{background:var(--surface-2);box-shadow:inset 0 0 0 2px var(--accent-line)}
 .acct.is-active:hover{box-shadow:inset 0 0 0 2px var(--accent-hi)}
@@ -397,6 +397,12 @@ body.write .acct.add{display:flex}
 .dt-scroll{overflow-x:auto}
 .dt-table td.tm{max-width:none}
 .dt-table td.ok{color:var(--ok)} .dt-table td.warn{color:var(--warn)} .dt-table td.bad{color:var(--bad)} .dt-table .dim{color:var(--fg-dim)}
+.pc-table td.tm{white-space:normal;overflow-wrap:anywhere;min-width:18ch}
+.pc-table td.tm small{display:block;font-size:11px;line-height:1.5}
+.pc-warn{margin:0;padding:10px 14px;border-radius:var(--r-ctl);background:var(--warn-tint);color:var(--warn);font-size:12.5px;line-height:1.6}
+.pc-warn a{color:inherit}
+#prov-rest a,.dt-foot a{color:var(--accent)}
+#prov-rest{margin:10px 4px 0} #prov-rest:empty{display:none}
 .dt-ses tr.dt-row{cursor:pointer}
 .dt-ses tr.dt-row:hover td{background:var(--surface-2)}
 .caret{display:inline-block;width:11px;color:var(--fg-dim);transition:transform var(--t)}

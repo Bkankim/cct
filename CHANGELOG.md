@@ -2,6 +2,17 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: see which bot, workspace and model used a GPT account.** Click a GPT card to open its detail page: a table
+  by project (bot, workspace with its task name, repo), a table by model, and 24-hour, 7-day and 30-day periods. The
+  numbers come from the opencodex request log and the codex session files on this machine, which are only read, never
+  changed. Requests from other machines, the web or the app are not in them, and the page says so.
+  - Costs are API-equivalent at OpenAI's published Standard prices, shown only on the card of the account that was used,
+    and never added to the Claude totals. A model without a known price shows "단가 없음", not $0.
+  - A request is tied to a card by the weekly limit's reset time, without opening any credential file. When there is no
+    evidence, or the evidence disagrees, it is listed under "GPT · 계정 모름" instead of being guessed.
+  - What could not be read is shown as "못 읽음", and requests without a token count as "토큰 기록 없음", not as zero.
+  - New file `dashboard/calls.py` (keep it next to `server.py`), new options `--codex-log` and `--codex-dir`;
+    `--no-tokens` turns this off too.
 - **Dashboard: the per-project panel starts with the bars.** The line under its title that added up requests with no
   transcript by evidence grade is gone. The small text under each bar (calling bot, task name, amounts per grade)
   and the server responses are unchanged.

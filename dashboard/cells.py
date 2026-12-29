@@ -503,6 +503,10 @@ class Cells:
                     None, None, ("px", dev or "?", client, "swap"), None, model or "?", False, True, None,
                     tuple(call))))
                 c.add(at, key, i, o, cw, cr, self._cost(model or "", i, o, cr, cw, cw1h))
+        self._put(fresh)
+
+    def _put(self, fresh: dict[int, dict[str, Cell]]) -> None:
+        """새로 읽은 칸으로 갈아 끼운다."""
         self.loads += len(fresh)
         for t, row in fresh.items():
             for c in row.values():         # 두 갈래에서 온 행을 시각순으로(이분 탐색의 전제)
@@ -569,6 +573,42 @@ class Cells:
                                 " ORDER BY at, src LIMIT 1", (label, since))
             out = [r for r in head if r[0] < runs[n][0]] + out
         return out
+
+
+class CallCells(Cells):
+    """구독 프로바이더 호출 기록(calls.py 의 call_log)의 칸. 라벨 자리에 기록의 종류(kind)가 들어간다.
+
+    키 = (계정 표시, 주간 창, 대화, 도구, 모델, 토큰 기록 상태, 단가를 아는가). 이 표는 calls.py 만 쓰므로
+    트리거 대신 쓴 쪽이 note() 로 바뀐 시각을 알린다.
+    """
+
+    def __init__(self, db: Any, price: Callable[..., float | None]):
+        super().__init__(db, tuple, *(None,) * 5)      # type: ignore[arg-type]
+        self._price = price
+        self._changed: set[int] = set()
+
+    def note(self, ats: Iterable[int]) -> None:
+        with self.lock:
+            self._changed.update(at - at % CELL for at in ats)
+
+    def sync(self) -> int:
+        with self.lock:
+            if self._changed:
+                for t in self._changed:
+                    self._drop(t)
+                self._changed.clear()
+                self.rev += 1
+            return self.rev
+
+    def _load(self, a: int, b: int | None) -> None:
+        fresh: dict[int, dict[str, Cell]] = {t: {} for t in range(a, b, CELL)} if b is not None else {}
+        for at, kind, mark, win, conv, client, model, tier, used, i, cr, cw, o in self.db.read(
+                "SELECT at, kind, mark, win, conv, client, model, tier, used, input, cache_read, cache_write, output"
+                " FROM call_log WHERE at >= ? AND at < ? ORDER BY at", (a, 1 << 62 if b is None else b)):
+            cost = self._price(model, tier, i, cr, cw, o)
+            key = self._no(self.keys, self._key_no, (mark, win, conv, client, model, used, cost is not None))
+            fresh.setdefault(at - at % CELL, {}).setdefault(kind, Cell()).add(at, key, i, o, cw, cr, cost or 0.0)
+        self._put(fresh)
 
 
 def _sort(rows: array, width: int) -> None:
