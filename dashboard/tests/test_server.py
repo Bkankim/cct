@@ -3357,6 +3357,9 @@ def test_probe_failure_alert_names_the_cause(app):
     assert len(sent) == 3
     assert "401" in sent[0] and "확인 못 함" in sent[1] and "해석 실패" in sent[2]
     assert app.state.alerts_view(1)["events"][0]["status"] == "parse_error"
+    app._update_alerts("main", {"state": "ok", "windows": {}})
+    app._update_alerts("main", {"state": "no_response", "windows": None, "probe": {"denied": "403"}})
+    assert sent[3].endswith("(403)") and "네트워크" not in sent[3] and "(" not in sent[1]     # 답이 왔으면 그 코드를 적는다
 
 
 def test_run_log_merges_repeated_lookups_but_not_actions(tmp_path):

@@ -194,7 +194,7 @@ def valid_label(label: Any) -> bool:
 # 조회 실패의 원인별 문구. 할 일이 서로 달라 뭉뚱그리지 않는다(401 만 토큰 문제다).
 PROBE_FAIL_TEXT = {
     "token_invalid": "토큰 무효(401) - 다시 발급해 교체",
-    "no_response": "조회 응답 없음 - 네트워크나 API 문제, 토큰은 확인 못 함",
+    "no_response": "사용률을 재지 못함 - 토큰이 무효인지는 확인 못 함",
     "parse_error": "조회 출력 해석 실패 - 서버 로그 확인",
 }
 
@@ -203,7 +203,8 @@ def alert_text(item: dict) -> str:
     """알림 센터·이력용 한 줄. 라벨·창·퍼센트만 담는다(토큰·경로 없음)."""
     label, win, level = item.get("label"), item.get("win"), item.get("level")
     if win == "probe":
-        return "%s %s" % (label, PROBE_FAIL_TEXT.get(item.get("status"), PROBE_FAIL_TEXT["no_response"]))
+        text = PROBE_FAIL_TEXT.get(item.get("status"), PROBE_FAIL_TEXT["no_response"])
+        return "%s %s" % (label, text) + (" (%s)" % item["code"] if item.get("code") else "")
     util = item.get("util")
     pct = ("%d%%" % round(util * 100)) if isinstance(util, (int, float)) else "-"
     if item.get("status") == "rejected":
@@ -3352,6 +3353,10 @@ class App:
         if usage.get("state") in PROBE_FAIL_TEXT:
             new[label + "|probe"] = {"label": label, "win": "probe", "level": "crit",
                                      "util": None, "status": usage.get("state")}
+            # 403(모델별 권한일 수 있음)이나 529(과부하)는 답이 온 것이다 - 응답이 없던 것과 섞이지 않게 코드를 붙인다
+            code = (usage.get("probe") or {}).get("denied")
+            if usage.get("state") == "no_response" and isinstance(code, str) and code.isdigit():
+                new[label + "|probe"]["code"] = code
         windows = usage.get("windows") or {}
         for win, key in (("5h", "5h"), ("7d", "7d"), ("7f", "7d_oi")):
             w = windows.get(key)
