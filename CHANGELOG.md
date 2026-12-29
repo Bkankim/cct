@@ -4,11 +4,13 @@
 
 - **Dashboard: much faster, and it says when a value is old.** Usage is folded into 15-minute cells in memory and only
   the cells a write touched are read again; finished responses are kept and answered with 304 while nothing changed.
-  Measured on one machine with 480k transcript rows and 315k proxy rows (median): the largest account detail went from 2,575 ms to
-  0.3 ms, the 30-day token totals from 106 ms to 0.4 ms, the first account card in the browser from 134 ms to 7 ms.
+  Measured on one machine with 480k transcript rows and 315k proxy rows (median): the largest account detail went from 2,771 ms to
+  0.3 ms, the 30-day token totals from 109 ms to 0.4 ms, the first account card in the browser from 134 ms to 7 ms.
   Totals and counts are unchanged. The first read after a restart still takes 2 to 4 s; it runs in the background at
   start. The HTML page alone takes about 1 ms longer because it now carries the first screen's data.
   If one source fails, the rest keeps updating and the top bar names the part that is old and its age.
+  If `cct ls` times out, the page says it could not read the account list and retries at once; before, it said that no
+  account was registered.
   Pressing a switch shows `전환 중` at once, but the card turns active only after the server confirms it; a switch
   pressed during another job waits up to 10 s, then is dropped with a notice. The session list loads its first 10
   rows and shows the count and cost of the rest. A hidden tab stops polling. New files `dashboard/cells.py` and

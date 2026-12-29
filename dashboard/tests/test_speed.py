@@ -706,6 +706,15 @@ def test_watched_failed_refresh_keeps_last_good_value():
     assert seen[0] == "good" and seen[-1] == "back" and "bad" not in seen
 
 
+def test_watched_failed_value_gives_way_to_a_newer_one():
+    seq, end = iter(["bad"]), time.monotonic() + 5
+    w = pb.Watched(lambda: next(seq, "bad: 일부는 읽음"), lambda: 0, 60, good=lambda v: "bad" not in v)
+    assert w.get()[0] == "bad"
+    while w.get()[0] == "bad" and time.monotonic() < end:      # 지킬 값이 없으면 덜 실패한 새 값이라도 받는다
+        time.sleep(0.01)
+    assert w.get()[0] == "bad: 일부는 읽음" and w.get()[2]
+
+
 def test_watched_reader_crash_does_not_block_others():
     n = [0]
 

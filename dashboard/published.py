@@ -131,7 +131,7 @@ class Watched:
             self._cond.notify_all()
 
     def _run(self, gen: int, keep_old: bool = False) -> tuple:
-        """한 번 읽는다. self._running 은 부른 쪽이 잡아 두었다. keep_old 면 실패한 읽기로 옛 값을 덮지 않는다."""
+        """한 번 읽는다. self._running 은 부른 쪽이 잡아 두었다. keep_old 면 실패한 읽기로 성공한 옛 값을 덮지 않는다."""
         made = None
         try:
             t0, wall, sig = time.monotonic(), time.time(), self._signature()
@@ -144,7 +144,8 @@ class Watched:
             return made
         finally:
             with self._cond:
-                if made is not None and gen == self.gen and (made[5] or not keep_old):
+                spare = keep_old and self._made is not None and self._made[5]      # 지킬 만한 옛 값이 있다
+                if made is not None and gen == self.gen and (made[5] or not spare):
                     self._made = made
                 if self._running == gen:
                     self._running = None
