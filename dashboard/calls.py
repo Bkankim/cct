@@ -31,7 +31,7 @@ log = logging.getLogger("cct-dash.calls")
 GPT = "openai"
 UNKNOWN = GPT + "-unknown"          # 카드로 잇지 못한 요청이 모이는 자리의 id
 GPT_RE = re.compile(r"^(?:openai|chatgpt|openai-multi)(?:-(?:main|(p[0-9a-f]{6})))?$")
-MAIL_RE = re.compile(r"[^\s/@]+@[^\s/@]+\.[A-Za-z]{2,}")      # 메일로 이름을 지은 폴더(클라우드 동기화 등)
+MAIL_RE = re.compile(r"[^\s/@]+@[^\s/@]+\.[^\W\d_]{2,}[^\s/@]*")      # 메일로 이름을 지은 폴더(클라우드 동기화 등)
 MARK_RE = re.compile(r"^p[0-9a-f]{6}$")
 NAME_RE = re.compile(r"^[\w.:/+ -]{1,80}$")       # 모델, 도구, 등급 이름. 메일처럼 생긴 글은 남기지 않는다
 CHUNK = 32 << 20                    # 한 번에 이어 읽는 양 - 첫 적재가 다른 일을 오래 막지 않게 나눠 읽는다
@@ -39,7 +39,7 @@ TAIL = 8192                         # 읽은 자리 바로 앞의 이만큼이 �
 SESSIONS_GAP = 30                   # 세션 기록을 다시 훑는 최소 간격(초)
 LATE = 900                          # 짝이 될 요청이 아직 없는 응답을 기다리는 한도(초)
 MATCH_BACK = 7200                   # 응답 시각에서 요청 시작까지 거슬러 볼 한도(초)
-FIRST_CALL = 30                     # 세션을 만든 계정으로 볼 첫 요청의 한도(세션 시작부터 초). 그 뒤에는 계정을 바꿨을 수 있다
+FIRST_CALL = 30                     # 세션을 만든 계정과 견줄 첫 요청의 한도(세션 시작부터 초)
 WEEK_MIN = 10080
 
 # API 단가(USD / 1M 토큰): 입력, 출력, 캐시 읽기, 캐시 쓰기(30분), 그리고 긴 문맥(입력이 LONG 을 넘는 요청 전체)의 같은 네 값.
@@ -392,7 +392,8 @@ class CallLog:
                 if st.st_mtime < since or (ino, pos, mtime) == (st.st_ino, st.st_size, st.st_mtime_ns):
                     continue
                 with open(f, "rb") as fh:
-                    if pos and (ino != st.st_ino or pos > st.st_size or _tail(fh, pos) != tail):
+                    # 크기는 그대로인데 고친 시각이 다르면 덧붙인 것이 아니라 고쳐 쓴 것이다
+                    if pos and (ino != st.st_ino or pos >= st.st_size or _tail(fh, pos) != tail):
                         self._forget(conv, moved=True)
                         pos, conv = 0, None
                     self._read_session(f, fh, st, pos, conv)
@@ -450,7 +451,7 @@ class CallLog:
             if got:
                 seen.append((pos, *got))
             pos += len(raw)
-        ats = []
+        ats, st = [], os.fstat(fh.fileno())        # 읽는 사이에 붙은 줄은 크기가 달라 다음 번에 읽는다
         with self.db.write() as conn:
             if session:
                 conn.execute(
@@ -480,10 +481,39 @@ class CallLog:
     def relink(self) -> None:
         """(계정 표시, 주간 창) -> 카드 id. 같은 계정이라고 볼 근거끼리 묶고, 카드가 하나만 든 묶음만 그 카드로 본다.
 
-        근거: 요청의 계정 표시와 그 응답의 주간 창 / 카드가 조회한 주간 창 / 표시 없는 요청(codex 본 계정)으로 시작한 세션을
-        만든 계정과 그 첫 요청의 창(그런 세션이 둘 이상일 때) / 카드 계정과 세션을 만든 계정이 같음. 한 묶음에 카드가 둘이거나 카드가 아닌 계정이
-        만든 세션이 있으면 어느 쪽도 믿지 않는다. 두 계정 id 는 같은 값(chatgpt_account_id)이다.
+        잇는 근거: 요청의 계정 표시와 그 응답의 주간 창 / 카드가 조회한 주간 창.
+        버리는 근거: 표시 없는 요청(codex 본 계정)으로 시작한 세션을 만든 계정이 둘인 창, 또는 그 계정이 카드의 계정이 아닌 창.
+        세션을 만든 계정(카드의 계정 id 와 같은 chatgpt_account_id)으로 잇지는 않는다. 만든 뒤에 계정을 바꿨을 수 있다.
         """
+        makers: dict[int, set[str]] = {}
+        for win, creator in self.db.read(
+                "SELECT DISTINCT l.win, s.creator FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
+                " WHERE s.creator IS NOT NULL AND l.kind = ? AND l.mark = '' AND l.win IS NOT NULL"
+                " AND l.at BETWEEN s.started - 5 AND s.started + ?"
+                " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv)", (GPT, FIRST_CALL)):
+            makers.setdefault(win, set()).add(creator)
+        marks = self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,))
+        seen = self.db.read("SELECT acct, win FROM call_windows")
+        cards = {acct: pid for pid, acct, _win in self._cards or ()}
+        wins = {win for _mark, win in marks if len(makers.get(win, ())) < 2}
+        while True:
+            groups = self._groups(marks, seen, wins)
+            odd = {win for g in groups if len(g["card"]) == 1 for win in g["win"] if makers.get(win, set()) - g["card"]}
+            if not odd:
+                break
+            wins -= odd                            # 어긋난 창을 빼고 다시 묶는다
+        out: dict[tuple, str] = {}
+        for g in groups:
+            pid = cards.get(next(iter(g["card"]))) if len(g["card"]) == 1 else None
+            if pid:
+                out.update({(kind, x): pid for kind in ("mark", "win") for x in g[kind]})
+        if out != self._links:
+            self._links = out
+            self.links_rev += 1
+
+    @staticmethod
+    def _groups(marks: list[tuple], seen: list[tuple], wins: set[int]) -> list[dict[str, set]]:
+        """이어진 것끼리의 묶음: {"card": 계정들, "mark": 표시들, "win": 창들}. wins 에 든 창만 쓴다."""
         up: dict[tuple, tuple] = {}
 
         def find(x: tuple) -> tuple:
@@ -491,46 +521,16 @@ class CallLog:
                 x = up[x]
             return x
 
-        def tie(a: tuple, b: tuple) -> None:
-            up[find(a)] = find(b)
-
-        makers: dict[int, dict[str, int]] = {}
-        for win, creator, count in self.db.read(
-                "SELECT l.win, s.creator, COUNT(*) FROM call_sessions s JOIN call_log l ON l.conv = s.conv"
-                " WHERE s.creator IS NOT NULL AND l.kind = ? AND l.mark = '' AND l.win IS NOT NULL"
-                " AND l.at BETWEEN s.started - 5 AND s.started + ?"
-                " AND l.at = (SELECT MIN(at) FROM call_log WHERE conv = s.conv) GROUP BY 1, 2", (GPT, FIRST_CALL)):
-            makers.setdefault(win, {})[creator] = count
-        wins: set[int] = set()
-        for mark, win in self.db.read("SELECT DISTINCT mark, win FROM call_log WHERE kind = ? AND win IS NOT NULL", (GPT,)):
-            if len(makers.get(win, ())) < 2:       # 두 계정이 만든 세션이 한 창에 있으면 그 창은 근거로 쓰지 않는다
-                wins.add(win)
-                tie(("win", win), ("mark", mark) if mark else ("win", win))
-        for win in makers.keys() & wins:
-            (creator, count), = makers[win].items()
-            # 세션 하나만으로는 잇지 않는다(만든 직후에 계정을 바꿨을 수 있다). 어긋나는지를 보는 데만 쓴다
-            tie(("win", win), ("maker", creator) if count > 1 else ("hint", (creator, win)))
-        for acct, win in self.db.read("SELECT acct, win FROM call_windows"):
+        for mark, win in marks:
+            if win in wins:
+                up[find(("win", win))] = find(("mark", mark) if mark else ("win", win))
+        for acct, win in seen:
             for near in {win + d for d in range(-2, 3)} & wins:      # 조회마다 초 단위로 조금 흔들린다
-                tie(("card", acct), ("win", near))
-        cards = {acct: pid for pid, acct, _win in self._cards or ()}
-        for acct in cards:
-            if ("maker", acct) in up:
-                tie(("card", acct), ("maker", acct))
+                up[find(("card", acct))] = find(("win", near))
         groups: dict[tuple, dict[str, set]] = {}
         for x in list(up):
-            groups.setdefault(find(x), {}).setdefault(x[0], set()).add(x[1])
-        out: dict[tuple, str] = {}
-        for g in groups.values():
-            accts = g.get("card", set())
-            if len(accts) != 1 or (g.get("maker", set()) | {a for a, _win in g.get("hint", ())}) - accts:
-                continue
-            pid = cards.get(next(iter(accts)))
-            if pid:
-                out.update({(kind, x): pid for kind in ("mark", "win") for x in g.get(kind, ())})
-        if out != self._links:
-            self._links = out
-            self.links_rev += 1
+            groups.setdefault(find(x), {"card": set(), "mark": set(), "win": set()})[x[0]].add(x[1])
+        return list(groups.values())
 
     def card_of(self, mark: str, win: int | None) -> str:
         return self._links.get(("mark", mark) if mark else ("win", win), UNKNOWN)

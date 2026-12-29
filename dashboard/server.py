@@ -5319,7 +5319,7 @@ FAKE_CALLS = [("/work/.orca/bots/bot-1", "openai", "", "orca_desktop", "gpt-6.3-
               ("/tmp/review", "openai", "", "codex_exec", "gpt-6.3-astra", 8),
               ("/work/.orca/bots/bot-2", "openai-2", "pa1b2c3", "orca_desktop", "gpt-6.3-astra", 22),
               ("/work/cct/dashboard", "openai-2", "", "codex_exec", "gpt-6.2-astra", 6),
-              ("/work/blog", "openai-2", "", "codex_exec", "gpt-example-preview", 5),
+              ("/work/blog", "openai-2", "pa1b2c3", "codex_exec", "gpt-example-preview", 5),
               (None, "openai-2", "pa1b2c3", "codex_exec", "gpt-6-luna", 7),
               (None, "openai", "", "codex_exec", "gpt-6.3-astra", 14)]
 
@@ -5358,7 +5358,7 @@ def seed_fake_calls(db: DashDB, root: Path) -> tuple[Path, Path]:
                     "type": "token_count", "info": {"last_token_usage": {
                         "input_tokens": total, "cached_input_tokens": cached, "output_tokens": out}},
                     "rate_limits": {"secondary": None, "primary": {
-                        "window_minutes": 10080, "used_percent": 20.0, "resets_at": now - now % 86400 + (2 if slot == "openai-2" else 1) * 86400}}}})
+                        "window_minutes": 10080, "used_percent": 20.0, "resets_at": pv.fake_week(slot)}}}})
             requests.append(req)
         if cwd:
             (sessions / ("rollout-%d.jsonl" % n)).write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")

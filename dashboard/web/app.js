@@ -1537,10 +1537,10 @@ function pcTrouble(src){
 function pcCardLine(id){
   if(!PC_SUMS) return PC_STALE ? '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>못 읽음</b></span>' : '';
   var t = PC_SUMS.totals[id], src = PC_SUMS.source, tied = t && PC_SUMS.linked.indexOf(id) >= 0, v;
-  if(src.state === 'reading' && !tied) v = '읽는 중';
-  else if(!src.since) v = src.state === 'ok' && !src.bad_lines ? '기록 없음' : '못 읽음';
-  else if(!tied) v = pcTrouble(src) ? '못 읽음' : '이어진 기록 없음'+(src.bad_lines ? ' (못 읽은 것 있음)' : PC_STALE ? ' (갱신 실패)' : '');
-  else v = pcBrief(t, src);
+  if(tied) v = pcBrief(t, src);
+  else if(src.state === 'reading') v = '읽는 중';
+  else if(pcTrouble(src) || src.bad_lines && !src.since) v = '못 읽음';
+  else v = (src.since ? '이어진 기록 없음' : '기록 없음')+(src.bad_lines ? ' (못 읽은 것 있음)' : PC_STALE ? ' (갱신 실패)' : '');
   return '<span class="mi">'+PC_CARD_DAYS+'일 API 환산 <b>'+v+'</b></span>';
 }
 // 카드와 그 아래 한 줄에 적는 금액. 빠진 것이 있으면 온전한 합계처럼 보이지 않게 한다

@@ -415,12 +415,10 @@ def test_label_carries_to_requests_without_a_session(w):
     assert requests(w) == {"openai": 0, "openai-2": 3, ca.UNKNOWN: 1}
 
 
-def test_session_maker_ties_past_weeks(w):
-    """카드가 본 적 없는 지난 창도, 그 창에서 세션을 만든 계정이 카드의 계정이면 잇는다."""
-    linked(w, ("a", "openai", W3, "acct-one"))
-    assert requests(w)["openai"] == 0                      # 세션 하나로는 만든 직후에 계정을 바꿨는지 모른다
-    linked(w, ("b", "openai", W3, "acct-one"))
-    assert requests(w)["openai"] == 2
+def test_session_maker_alone_does_not_link(w):
+    """세션을 만든 계정이 카드의 계정이어도, 카드가 그 창을 본 적이 없으면 잇지 않는다. 만든 뒤에 계정을 바꿨을 수 있다."""
+    linked(w, ("a", "openai", W3, "acct-one"), ("b", "openai", W3, "acct-one"))
+    assert requests(w) == {"openai": 0, "openai-2": 0, ca.UNKNOWN: 2}
 
 
 def test_card_remembers_windows_it_saw(w):
@@ -445,6 +443,11 @@ def test_session_made_by_another_account_is_a_conflict(w):
     """카드가 본 창이어도, 그 창에서 세션을 만든 계정이 카드의 계정이 아니면 믿지 않는다."""
     linked(w, ("a", "openai", W1, "acct-other"), ("b", "openai", W2, "acct-two"))
     assert requests(w) == {"openai": 0, "openai-2": 1, ca.UNKNOWN: 1}
+
+
+def test_conflicting_window_does_not_take_the_others_down(w):
+    linked(w, ("a", "openai-pa1b2c3", W1, None), ("b", "openai-pa1b2c3", W3, None), ("c", "openai", W3, "acct-other"))
+    assert requests(w) == {"openai": 2, "openai-2": 0, ca.UNKNOWN: 1}
 
 
 def test_untouched_window_is_not_evidence(w):
@@ -571,9 +574,12 @@ def test_session_file_rewritten_in_place(w):
     """번호와 크기가 그대로여도 내용이 바뀌면 다시 읽는다."""
     w.write(w.line(sid="a"))
     f = w.session("a", "/work/a", [(NOW - HOUR + 30, 1000, 400, 50, W1)])
+    with open(f, "a", encoding="utf-8") as fh:             # 끝의 지문만으로는 앞이 바뀐 것을 모른다
+        fh.write("{}\n" * 9000)
     w.read()
     old, ino = f.read_text(), f.stat().st_ino
     f.write_text(old.replace(str(W1), str(W2)))
+    os.utime(f, (NOW + 9, NOW + 9))
     assert (f.stat().st_ino, f.stat().st_size) == (ino, len(old))
     w.calls.read_sessions()
     w.calls.read_sessions()
@@ -638,6 +644,7 @@ def test_nothing_private_is_stored_or_sent(w):
     w.write(w.line(sid="sess-private", prompt="PRIVATE words", email="someone@example.com", accountEmail="someone@example.com"))
     f = w.session("sess-private", "/work/orca/workspaces/shop/otter", [(NOW - HOUR + 30, 1000, 400, 50, W1)], "acct-one")
     w.session("other", "/work/Drive-someone@example.com/docs")
+    w.session("other2", "/work/someone@example.한국/docs")
     with open(f, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": "message", "payload": {"text": 'PRIVATE "token_count" words'}}) + "\n")
     w.read()
@@ -768,10 +775,11 @@ def test_card_line(w, tmp_path):
     assert "7일 API 환산 읽는 중" in text(cards.pop())
     lost = json.loads(json.dumps(full))
     lost["source"]["state"] = "unreadable"
+    empty["source"].update(state="ok", sessions_ok=True)
     two = dict(card, id="openai-2")
-    odd = text(" / ".join(html(tmp_path, cards=[[lost, two], [full, card, True], [full, two, True], [None, card, True]])["cards"]))
+    odd = text(" / ".join(html(tmp_path, cards=[[lost, two], [full, card, True], [full, two, True], [None, card, True], [empty, card, True]])["cards"]))
     assert re.findall(r"7일 API 환산 (.+?) (?:갱신|/)", odd.replace("(갱신 실패)", "(실패)")) == [
-        "못 읽음", "$0.01 (실패)", "이어진 기록 없음 (실패)", "못 읽음"]
+        "못 읽음", "$0.01 (실패)", "이어진 기록 없음 (실패)", "못 읽음", "기록 없음 (실패)"]
     assert "$0.01 (못 읽은 것 있음)" in text(cards[4])
     assert all("7일 API 환산 못 읽음" in text(c) for c in cards[5:])
     assert "7일 API 환산 못 읽음" in text(cards[0])

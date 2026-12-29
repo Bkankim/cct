@@ -890,6 +890,11 @@ class ProviderManager:
         return self.slots[provider].get("name") or self._spec(provider)["name"]
 
 
+def fake_week(pid: str) -> int:
+    """픽스처의 GPT 칸이 본 주간 창의 초기화 시각. 요청 기록 픽스처(server.seed_fake_calls)도 같은 값을 쓴다."""
+    return now_i() // 86400 * 86400 + (2 if pid == "openai-2" else 1) * 86400
+
+
 class FakeProviderManager(ProviderManager):
     """--fake 모드: 픽스처 파일만 읽고 네트워크·저장소를 건드리지 않는다."""
 
@@ -929,7 +934,7 @@ class FakeProviderManager(ProviderManager):
         return out
 
     def gpt_accounts(self) -> list[tuple[str, str, int | None]]:
-        return [(pid, hashlib.sha256(("fake-" + pid).encode()).hexdigest(), None) for pid in SLOTS
+        return [(pid, hashlib.sha256(("fake-" + pid).encode()).hexdigest(), fake_week(pid)) for pid in SLOTS
                 if self._kind(pid) == "openai" and self._connected.get(pid)]
 
     @staticmethod
