@@ -213,7 +213,7 @@ BREAKS = [
     ("readme_pair", "README.md", "bash install.sh\n", "bash install.sh --all\n"),
     ("readme_pair", "README.md", "| `cct active` |", "| `cct newcmd` | 새 명령 |\n| `cct active` |"),
     ("changelog", "CHANGELOG.md", "## Unreleased - local proxy", "## 1.0.0\n\n- x\n\n## Unreleased - local proxy"),
-    ("changelog", "CHANGELOG.md", "- **Dashboard: much faster", "- 대시보드가 빨라졌다.\n- **Dashboard: much faster"),
+    ("changelog", "CHANGELOG.md", "- **Dashboard: faster refresh", "- 대시보드가 빨라졌다.\n- **Dashboard: faster refresh"),
     ("guide_targets", "README.md", "\n## 계정 폴백", "\n## 폴백"),
     ("guide_targets", "AGENTS.md", "`docs/proxy-plan.md`", "`docs/gone.md`"),
     ("guide_targets", "AGENTS.md", "\n## README 길잡이", "\n- `cct.sh` 65행\n\n## README 길잡이"),
