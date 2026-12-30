@@ -308,7 +308,7 @@ def test_projects_table_escapes_and_folds(tmp_path):
     rows = [{"project": "p%d" % i, "cost": 100.0 - i, "task": None, "bots": []} for i in range(10)]
     rows[0].update(project="<b>x", task="<i>t", bots=["helper"])
     out = run_mode(tmp_path, {"projects": rows}, "projects")
-    assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t / 부른 봇 helper" in out["short"] and "<b>x" not in out["short"]
+    assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t, 부른 봇 helper" in out["short"] and "<b>x" not in out["short"]
     assert "p7" in out["short"] and "p8" not in out["short"] and "나머지 2개 펼치기" in out["short"]
     assert "p9" in out["all"] and "접기" in out["all"]
 
@@ -484,5 +484,5 @@ def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
             {"project": "plain", "cost": 9.0, "bots": [], "grades": {}, "callers": []}]
     out = run_mode(tmp_path, {"projects": rows}, "projects")["all"]
     assert "대화 기록에 없는 요청" not in out                    # 패널 위 합계 줄은 두지 않는다
-    assert "실측 $3.00, 추정 $2.00 / 부른 봇 helper(추정)" in out
-    assert "실측 $1.00 / 부른 봇 a, b(일부 추정), c(모름) 외 1" in out
+    assert "실측 $3.00, 추정 $2.00, 부른 봇 helper(추정)" in out
+    assert "실측 $1.00, 부른 봇 a, b(일부 추정), c(모름) 외 1" in out

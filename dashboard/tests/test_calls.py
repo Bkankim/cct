@@ -813,14 +813,14 @@ def test_page_tells_unknown_from_zero(w, tmp_path):
     mine = w.view()
     page, own, none = html(tmp_path, pages=[{"id": ca.UNKNOWN, "data": other}, {"id": "openai", "data": mine}, {"id": "openai-2", "data": w.view("openai-2")}])["pages"]
     assert "단가 없음" in text(page) and "토큰 읽기 실패 1건" in text(page) and "$0.00" not in text(page)
-    assert "읽지 못한 줄이 1개" in text(page) and "다른 기기, 웹, 앱" in text(page) and "2026-12-29 확인" in text(page)
+    assert "못 읽은 줄 1개" in text(page) and "다른 기기, 웹, 앱" in text(page) and "2026-12-29 확인" in text(page)
     assert "shop / otter" in own and "Fix login" in own and 'aria-pressed="true">7일' in own
-    assert "0이 아니라 모르는 상태" in text(none)
+    assert "0이 아니라 모름" in text(none)
 
 
 @needs_node
 @pytest.mark.parametrize("state,words", [("missing", "파일을 찾지 못했습니다"), ("unreadable", "읽지 못했습니다"),
-                                         ("reading", "아직 집계가 끝나지 않았습니다"), ("off", "꺼져 있습니다")])
+                                         ("reading", "집계가 끝나지 않았습니다"), ("off", "요청 기록 읽기 꺼져 있음")])
 def test_page_says_why_it_has_no_numbers(w, tmp_path, state, words):
     w.calls.tick()
     data = w.view()

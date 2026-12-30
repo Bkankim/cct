@@ -51,14 +51,14 @@ def test_card_shows_7d_rejected_when_5h_window_missing(tmp_path):
     assert "7d 차단" in html
     assert "100%" in html
     assert '<span class="badge">미확인</span>' not in html
-    assert "아직 프로브하지 않았습니다" not in html
+    assert "아직 프로브 전" not in html
     assert "창 없음" in html            # 5h 칸만 사유 표시
 
 
 def test_card_unprobed_when_no_windows(tmp_path):
     html = render_cards(tmp_path, [account("fresh", {"5h": None, "7d": None})])["fresh"]
     assert '<span class="badge">미확인</span>' in html
-    assert "아직 프로브하지 않았습니다" in html
+    assert "아직 프로브 전" in html
 
 
 def render_fallback(tmp_path: Path, data: dict) -> dict:
@@ -238,7 +238,7 @@ def test_diag_line_only_when_there_is_a_problem(tmp_path):
     assert clean == ""
     assert "진단 경고 1" in w and "lock: busy" in w
     assert "진단 실패 1" in both and "진단 경고 1" in both and "mode: &lt;644&gt; 외 1건" in both
-    assert "결과를 받지 못했습니다" in empty              # 결과 없음은 정상이 아니다
+    assert "cct doctor 결과 수신 실패" in empty              # 결과 없음은 정상이 아니다
 
 
 def test_blocked_badge_survives_invalid_check(tmp_path):
@@ -395,7 +395,7 @@ def test_force_switch_says_why_it_is_off(tmp_path):
     a = account("main", {"7d": {"utilization": 0.1, "reset": int(time.time()) + 86400, "status": "allowed"}})
     a["active"] = True
     html = render_cards(tmp_path, [a])["main"]
-    assert '<span class="hint write-hint">강제 전환은 편집 모드에서 쓸 수 있습니다.</span>' in html
+    assert '<span class="hint write-hint">강제 전환: 편집 모드 필요</span>' in html
     a["active"] = False
     assert "강제 전환" not in render_cards(tmp_path, [a])["main"]
     assert 'title="7일 프리미엄 (7f)"' in html                   # 카드의 7f 도 상세와 같은 이름
@@ -453,7 +453,7 @@ def test_service_menu_fallback_toggle(tmp_path):
     assert 'data-on="1"' in tog_off and 'aria-checked="false"' in tog_off
     tog_read = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["read"]).group(0)
     assert "disabled" in tog_read
-    assert "429 때 폴백 순서 따르기" in on["write"]
+    assert "429 때 폴백 순서 적용" in on["write"]
 
 
 def render_proxy(tmp_path: Path, px) -> dict:
@@ -474,12 +474,12 @@ def test_proxy_button(tmp_path):
     out = render_proxy(tmp_path, px)
     w = out["write"]
     assert "전역: alpha" in w
-    assert "pc-a - 적용 완료" in w and "pc-b - 대기" in w and "pc-c - 연결 끊김" in w   # 색만이 아니라 글자로
+    assert "pc-a: 적용 완료" in w and "pc-b: 대기" in w and "pc-c: 연결 끊김" in w   # 색만이 아니라 글자로
     assert 'data-act="proxy-use" data-l="beta" data-needs-write>' in w
     assert 'data-l="alpha" disabled aria-current="true"' in w                    # 지금 계정은 못 누름
     assert 'data-l="beta" data-needs-write disabled' in out["read"]             # 편집 모드 밖
     named = render_proxy(tmp_path, dict(px, names={"pc-a": "desk"}))["write"]
-    assert "desk - 적용 완료" in named and "pc-a - " not in named and "pc-b - 대기" in named   # 별칭 표에 있는 기기만 바꿈
+    assert "desk: 적용 완료" in named and "pc-a: " not in named and "pc-b: 대기" in named   # 별칭 표에 있는 기기만 바꿈
     assert render_proxy(tmp_path, {"installed": False})["write"] == ""          # 미설치면 숨김
     assert render_proxy(tmp_path, dict(px, proxy="down"))["write"] == ""     # 응답 없음이면 숨김(스펙 3절)
 
@@ -593,7 +593,7 @@ def test_refresh_not_started_is_not_reported_done(tmp_path, click):
         {"state": st(running=["a"]), "reply": {**START, "targets": ["a"]}, "click": {"act": "usage", "l": "a"}},
         {"reply": MERGED, "click": click},
         {"tick": 1}, {"state": st(), "tick": 2}])
-    assert "이미 다른 갱신이 진행 중" in texts(out)[0]
+    assert "다른 갱신 진행 중" in texts(out)[0]
     assert texts(out)[1:] == ["a 갱신 완료"]          # 앞선 a 는 끝까지 추적하고, 두 번째는 완료라 하지 않는다
 
 
@@ -611,7 +611,7 @@ def test_refresh_reports_failed_accounts(tmp_path):
         {"tick": 1}, {"state": st(failed=["b"]), "tick": 2},
         {"state": st(running=["b"]), "reply": {**START, "targets": ["b"]}, "click": {"act": "usage", "l": "b"}},
         {"tick": 1}, {"state": st(failed=["b"]), "tick": 2}])
-    assert out["toasts"] == [{"text": "전체 갱신 일부 실패: b", "bad": True}, {"text": "b 갱신 실패: 사용률 응답을 받지 못했습니다", "bad": True}]
+    assert out["toasts"] == [{"text": "전체 갱신 일부 실패: b", "bad": True}, {"text": "b 갱신 실패: 사용률 응답 없음", "bad": True}]
 
 
 @pytest.mark.parametrize("pid,name,key", [("openai", "GPT", "gpt"), ("xai", "Grok", "grok")])
@@ -725,7 +725,7 @@ def test_scan_progress_shows_when_period_is_empty(tmp_path):
     assert "스캔 중 (1/4)" in busy["tok-body"] and "첫 스캔" not in busy["tok-body"]
     assert "$5" in busy["kpi-30d"]                        # 30일 숫자는 남는다
     assert "첫 스캔 중 (1/4)" in first["tok-body"] and "$" not in first["kpi-30d"]
-    assert "집계된 사용 기록이 없습니다" in idle["tok-body"]
+    assert "집계 기록 없음" in idle["tok-body"]
 
 
 # ---------------------------------------------------------------- 추정 단가 표시
@@ -840,7 +840,7 @@ def test_screen_order(case, want):
     ("push_lost", {"early": 0, "gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
     ("push_hidden", {"used": True, "cut": True, "back": 1, "idle": False, "woke": True}),
     ("known", {"shown": True, "button": False,
-               "said": "전체 갱신: 새로 물을 계정 없음 - 방금 지나간 요청의 값 1개, 60초 안에 이미 조회 1개, 토큰 무효 1개"}),
+               "said": "전체 갱신: 새로 조회할 계정 없음, 방금 지나간 요청의 값 1개, 60초 내 조회 1개, 토큰 무효 1개"}),
     ("age_only", {"quiet": 0, "text": "2초 전", "moved": True, "swaps": 1}),
 ])
 def test_pushed_state(case, want):

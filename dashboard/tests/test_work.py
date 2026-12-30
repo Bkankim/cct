@@ -384,7 +384,7 @@ def test_page_shows_guesses_inside_and_unknown_last(w, tmp_path):
     assert "그중 추정 $" in text(cut) and "모름 $1,000" in text(cut[:cut.index("<table")])
     assert "단가 없음" in text(full) and "단가 없는 토큰 5" in text(full) and "$0.00" not in text(full)
     assert "불러오기 실패: 끊김" in failed
-    assert "기록이 없습니다" in empty and "아직 다 읽지 않았거나" in empty
+    assert "이 기간 사용 기록 없음" in empty and "읽기가 끝나지 않았거나" in empty
 
 
 @needs_node
@@ -406,4 +406,4 @@ def test_page_says_what_it_could_not_read(w, tmp_path):
     if a.calls._thread:
         a.calls._thread.join()
     page = text(html(tmp_path, {"data": work(a)})[0])
-    assert "GPT: opencodex 요청 기록 파일을 찾지 못했습니다" in page and "읽지 못한 줄 1개" in page and "토큰 읽기 실패 1건" in page
+    assert "GPT: opencodex 요청 기록 파일을 찾지 못했습니다" in page and "못 읽은 줄 1개" in page and "토큰 읽기 실패 1건" in page

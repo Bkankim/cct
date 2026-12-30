@@ -926,8 +926,8 @@ def test_agy_page(w, tmp_path):
 
 
 @needs_node
-@pytest.mark.parametrize("break_it,words", [("state", "agy 대화 기록 폴더를 찾지 못했습니다"), ("folders", "대화 목록을 읽지 못했습니다"),
-                                            ("callers", "부른 세션의 기록 일부를 읽지 못했습니다")])
+@pytest.mark.parametrize("break_it,words", [("state", "agy 대화 기록 폴더를 찾지 못했습니다"), ("folders", "대화 목록 읽기 실패"),
+                                            ("callers", "부른 세션 기록 일부 읽기에 실패했습니다")])
 def test_agy_page_says_what_is_missing(w, tmp_path, break_it, words):
     w.talk(1, {})
     w.read()

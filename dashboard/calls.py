@@ -114,7 +114,7 @@ def _tail(fh: Any, pos: int) -> str:
 
 def _num(v: Any) -> int:
     if type(v) is not int or not 0 <= v < 1 << 40:
-        raise ValueError("토큰 수가 아닙니다")
+        raise ValueError("토큰 수 아님")
     return v
 
 
@@ -129,7 +129,7 @@ def _tokens(u: dict) -> tuple[int, int, int, int]:
     else:
         cr = _num(_num(u.get("cachedInputTokens")) - cw)
     if cr + cw > total or _num(u.get("reasoningOutputTokens", 0)) > out or u.get("totalTokens", total + out) != total + out:
-        raise ValueError("토큰 수가 서로 맞지 않습니다")
+        raise ValueError("토큰 수 불일치")
     return total - cr - cw, cr, cw, out
 
 
@@ -391,7 +391,7 @@ class AgyLog:
                 except (ValueError, RecursionError):
                     uniq = "bad:" + digest("%s %d" % (key, pos))
                     row = row or (uniq, "?" + AGY, told.get(uniq, last), "", conv, "", "", "", "bad", 0, 0, 0, 0)
-                    log.warning("agy 대화 기록 한 줄을 읽지 못했습니다. 형식이 다릅니다.")
+                    log.warning("agy 대화 기록 한 줄 읽기 실패(다른 형식)")
             pos += 0 if half else len(raw)
             if row:
                 rows.append(row)
@@ -572,7 +572,7 @@ class CallLog:
         assert self.path is not None
         try:
             if self.path.is_symlink():
-                raise PermissionError("심볼릭 링크는 따라가지 않습니다")
+                raise PermissionError("심볼릭 링크 미추적")
             fh = open(self.path, "rb")
         except FileNotFoundError:
             self.state = "missing"
@@ -640,7 +640,7 @@ class CallLog:
         self._save(rows, {"ino": ino, "pos": pos, "tail": _tail(fh, pos)})
         self.state, self.read_at = "reading" if pos - start > CHUNK else "ok", int(time.time())
         if bad:
-            log.warning("GPT 요청 기록 %d줄을 읽지 못했습니다. 형식이 다릅니다.", bad)
+            log.warning("GPT 요청 기록 %d줄 읽기 실패(다른 형식)", bad)
         return count
 
     def _save(self, rows: list[tuple], pos: dict) -> None:
@@ -704,7 +704,7 @@ class CallLog:
                 lost += 1
         self.relink()
         if lost and self.sessions_ok:
-            log.warning("codex 세션 기록의 파일이나 폴더 %d개를 열지 못했습니다", lost)
+            log.warning("codex 세션 기록 파일, 폴더 %d개 열기 실패", lost)
         return not lost
 
     def _forget(self, conv: str | None, moved: bool = False) -> None:
@@ -740,7 +740,7 @@ class CallLog:
                 cwd, creator, began = p.get("cwd"), p.get("creator_account_id"), _stamp(p.get("timestamp"))
                 digest("%s %s" % (root, cwd))      # 저장할 수 없는 글자가 있으면 ValueError
                 if not re.fullmatch(r"[\w-]{1,80}", root):
-                    raise ValueError("세션 ID가 아닙니다")
+                    raise ValueError("세션 ID 아님")
                 cwd = MAIL_RE.sub("(메일)", cwd) if isinstance(cwd, str) else None
                 session = (conv, GPT, root, cwd, int(began) if began else None,
                            digest(creator) if isinstance(creator, str) and creator else None, int(root == sid))

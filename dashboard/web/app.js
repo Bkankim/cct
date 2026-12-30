@@ -63,7 +63,7 @@ function dstr(ts){ var d=new Date(ts); return d.getFullYear()+'-'+pad(d.getMonth
 function acc(l){ if(!S) return null; return S.accounts.filter(function(x){ return x.label===l; })[0]; }
 function fpKey(a){ return (a.org && a.w7 && a.w7.r) ? a.org+'|'+a.w7.r : null; }
 function dupMap(){ var m={}; S.accounts.forEach(function(a){ var k=fpKey(a); if(k){ (m[k]=m[k]||[]).push(a.label); } }); return m; }
-function validLabel(l){ if(!l) return '라벨이 비어 있습니다.'; if(!/^[a-z0-9_]+$/.test(l)) return '라벨은 영문 소문자, 숫자, _ 만 쓸 수 있습니다.'; if(RESERVED.indexOf(l)>=0) return l+' 라벨은 예약어(서브커맨드)라 쓸 수 없습니다.'; return ''; }
+function validLabel(l){ if(!l) return '라벨 미입력'; if(!/^[a-z0-9_]+$/.test(l)) return '라벨: a-z, 0-9, _만 허용'; if(RESERVED.indexOf(l)>=0) return l+': 예약어, 라벨 불가'; return ''; }
 function writeOn(){ return el('chk-write').checked; }
 
 // ── 모션 - 값이 바뀐 요소에만 재생한다 ─────────────────────────────
@@ -139,7 +139,7 @@ var FOLLOW = {};                         // 주소 -> 다시 읽어 화면에 �
 function entry(path){ return NET[path] || (NET[path] = {tries: 0}); }
 function api(path, body, low){ return body === undefined ? read(path, low) : write(path, body); }
 function parse(r){
-  return r.json().catch(function(){ return {error:{code:'bad_json',message:'응답을 해석할 수 없습니다 (HTTP '+r.status+')'}}; })
+  return r.json().catch(function(){ return {error:{code:'bad_json',message:'응답 해석 실패 (HTTP '+r.status+')'}}; })
     .then(function(j){ if(!r.ok || (j && j.error)) throw new Error((j && j.error && j.error.message) || ('HTTP '+r.status)); return j; });
 }
 function headers(){ return writeOn() ? {'X-CCT-Write': '1'} : {}; }
@@ -209,7 +209,7 @@ function sourceNotes(net, degraded, now){
 function renderSources(){
   var host = el('src-note'), rows = sourceNotes(NET, S && S.degraded, Date.now());
   host.hidden = !rows.length;
-  setHtml(host, rows.length ? '늦은 값: '+esc(rows.join(', '))+' - 나머지는 지금 값' : '');
+  setHtml(host, rows.length ? '늦은 값: '+esc(rows.join(', '))+' (나머지 지금 값)' : '');
 }
 
 // ── /api/state → 뷰모델 ───────────────────────────────────────────
@@ -347,7 +347,7 @@ function sparkline(label){
   if(!d5 && !d7) return '';
   var yw = (2+(1-WARN_AT/100)*30).toFixed(1), yc = (2+(1-CRIT_AT/100)*30).toFixed(1);
   var rng = HIST_HOURS>=168 ? '7d' : HIST_HOURS+'h';
-  return '<div class="spark" title="'+esc('최근 '+rng+' 사용률 - 하늘 7d, 연보라 5h, 가로선 임계값 '+WARN_AT+'/'+CRIT_AT+'%')+'">'
+  return '<div class="spark" title="'+esc('최근 '+rng+' 사용률: 하늘 7d, 연보라 5h, 가로선 임계값 '+WARN_AT+'/'+CRIT_AT+'%')+'">'
     + '<svg viewBox="0 0 240 34" preserveAspectRatio="none" aria-hidden="true" data-sk="a:'+esc(label)+'" data-sig="'+esc(rng+'|'+pts.length+'|'+pts[pts.length-1].join(','))+'">'
     + '<line class="gc" x1="0" y1="'+yc+'" x2="240" y2="'+yc+'"/>'
     + '<line class="gw" x1="0" y1="'+yw+'" x2="240" y2="'+yw+'"/>'
@@ -367,19 +367,19 @@ function renderTop(){
   var n = S.accounts.filter(function(a){ return a.token; }).length;
   var perDay = b.auto_min ? Math.round(n * (24*60/b.auto_min)) : 0;
   el('tmeta').innerHTML = '<span class="item">마지막 갱신 <b>'+(last ? ago(last)+' '+clock(last,false) : '없음')+'</b></span>';
-  el('probe-info').innerHTML = '오늘 프로브 <b>'+((b.usage_probes||0)+(b.check_probes||0))+'회, '+(b.est_tokens||0)+' tok</b> - '
+  el('probe-info').innerHTML = '오늘 프로브 <b>'+((b.usage_probes||0)+(b.check_probes||0))+'회, '+(b.est_tokens||0)+' tok</b>, '
     + (b.auto_min ? '자동 갱신 '+b.auto_min+'분'+(perDay ? ' <b>하루 '+perDay+'회</b>' : ' <b>대상 없음</b>') : '자동 갱신 <b>끔</b>');
   var sel = el('sel-auto'); if(String(b.auto_min) !== sel.value) sel.value = String(b.auto_min===undefined?0:b.auto_min);
   var rb = el('btn-refresh');
   rb.disabled = !!S.refreshing;
   rb.innerHTML = S.refreshing ? '<span class="spin"></span> 갱신 중' : '전체 갱신';
-  el('cards-hint').innerHTML = '<code>cct usage --all</code> - 사용률 '+WARN_AT+'% 이상 ▲ 주의, '+CRIT_AT+'% 이상 ■ 위험';
+  el('cards-hint').innerHTML = '<code>cct usage --all</code>, 사용률 '+WARN_AT+'% 이상 ▲ 주의, '+CRIT_AT+'% 이상 ■ 위험';
 }
 
 // 진단(cct doctor) - 문제가 있을 때만 한 줄로 보이고, 펼치면 전체 결과와 cct status 요약이 나온다.
 // 결과를 못 받은 것도 문제로 본다. 정상이면 줄 자체가 없다.
 function diagLine(d){
-  if(!d.length) return '<span class="badge bad">진단 실패</span><span class="dl-msg">cct doctor 결과를 받지 못했습니다</span>';
+  if(!d.length) return '<span class="badge bad">진단 실패</span><span class="dl-msg">cct doctor 결과 수신 실패</span>';
   var probs = d.filter(function(x){ return x.lv!=='PASS'; });
   if(!probs.length) return '';
   var bad = probs.filter(function(x){ return x.lv!=='WARN'; }), first = bad[0] || probs[0], nW = probs.length-bad.length;
@@ -433,12 +433,12 @@ function accountCard(a, dups, noActive){
   var top = headroom(a);
   var sw = SWT && SWT.label === a.label ? SWT : null, moving = sw && sw.phase !== 'fail';
   var cls = 'acct t c2' + (a.isActive?' is-active':'') + (moving?' is-pending':'');
-  var badges = moving ? '<span class="badge acc" role="status"><span class="spin"></span>'+(sw.phase==='wait' ? '앞 작업 뒤 전환' : sw.slow ? '아직 응답 없음, 계속 확인 중' : '전환 중')+'</span>' : '';
+  var badges = moving ? '<span class="badge acc" role="status"><span class="spin"></span>'+(sw.phase==='wait' ? '앞 작업 뒤 전환' : sw.slow ? '응답 없음, 계속 확인 중' : '전환 중')+'</span>' : '';
   if(a.asking) badges += '<span class="badge"><span class="spin" aria-hidden="true"></span>조회 중</span>';
   if(a.isActive) badges += '<span class="badge on">활성</span>';
-  if(a.isDefault) badges += '<span class="badge">'+(noActive ? '활성 없음, 기본으로 실행' : '기본')+'</span>';
+  if(a.isDefault) badges += '<span class="badge">'+(noActive ? '활성 없음, 기본 실행' : '기본')+'</span>';
   if(a.plan && a.plan.name) badges += '<span class="badge plan" title="'+esc(a.plan.auto
-      ? '자동 판정: 최근 조회에 '+(a.plan.window==='7d' ? '5h 창이 없습니다 (주간 한도만).' : '5h 창이 있습니다.')+' 상세에서 월 구독료를 입력하면 그 값을 씁니다.'
+      ? '자동 판정: 최근 조회에 '+(a.plan.window==='7d' ? '5h 창 없음(주간 한도만)' : '5h 창 있음')+', 상세에서 월 구독료 입력 시 적용'
       : '월 구독료 설정 기준')+'">'+esc(a.plan.name)+(a.plan.auto ? '' : ' ✓')+'</span>';
   var rej = [['5h',a.w5],['7d',a.w7],['7f',a.wf]].filter(function(p){ return p[1] && p[1].s==='rejected'; })
                                                  .map(function(p){ return p[0]; });
@@ -452,25 +452,25 @@ function accountCard(a, dups, noActive){
   var k = fpKey(a);
   if(k && dups[k].length>1){
     var others = dups[k].filter(function(l){ return l!==a.label; });
-    badges += '<span class="badge warn" title="org, 7d_reset 값이 같으면 같은 계정입니다.">중복 '+esc(others.join(','))+'</span>';
+    badges += '<span class="badge warn" title="org, 7d_reset 일치 시 같은 계정">중복 '+esc(others.join(','))+'</span>';
   }
 
   var body, note = '';
   if(!a.token){
     body = naMetric('5h','미등록') + naMetric('7d','미등록') + naMetric('7f','미등록');
-    note = '<div class="ac-note">지갑에 토큰이 없습니다. 편집 모드에서 등록하거나 터미널에서 실행하세요: <code>cct add '+esc(a.label)+'</code></div>';
+    note = '<div class="ac-note">지갑에 토큰 없음, 등록: 편집 모드 또는 터미널 <code>cct add '+esc(a.label)+'</code></div>';
   } else if(a.state==='no_response'){
     body = naMetric('5h','응답 실패') + naMetric('7d','응답 실패') + naMetric('7f','응답 실패');
-    note = '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+' - 사용률을 조회하지 못했습니다. 잠시 뒤 다시 갱신하세요. 계속 실패하면 토큰을 점검하세요.</div>';
+    note = '<div class="ac-note bad">프로브 응답 실패'+(a.denied ? '('+esc(a.denied)+')' : '')+', 사용률 조회 실패. 잠시 뒤 다시 갱신하고 계속되면 토큰을 점검하세요.</div>';
   } else if(a.state==='token_invalid'){
     body = naMetric('5h','토큰 무효') + naMetric('7d','토큰 무효') + naMetric('7f','토큰 무효');
-    note = '<div class="ac-note bad">토큰이 거부됐습니다(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요. 그 전까지 전체 갱신은 이 계정을 건너뜁니다. 이 카드의 갱신을 누르면 다시 묻습니다.</div>';
+    note = '<div class="ac-note bad">토큰 거부(401). 재발급 후 <code>cct add '+esc(a.label)+'</code> 로 교체하세요. 교체 전 전체 갱신은 이 계정을 건너뛰고, 카드 갱신 시 다시 묻습니다.</div>';
   } else if(a.state==='parse_error'){
     body = naMetric('5h','해석 실패') + naMetric('7d','해석 실패') + naMetric('7f','해석 실패');
-    note = '<div class="ac-note bad">usage 출력 해석 실패 - 서버 로그를 확인하세요.</div>';
+    note = '<div class="ac-note bad">usage 출력 해석 실패, 확인: 서버 로그</div>';
   } else if(!hasWin(a)){
     body = naMetric('5h','미확인') + naMetric('7d','미확인') + naMetric('7f','미확인');
-    note = '<div class="ac-note">아직 프로브하지 않았습니다. 갱신을 누르면 <code>cct usage</code> 를 실행합니다.</div>';
+    note = '<div class="ac-note">아직 프로브 전, 갱신 시 <code>cct usage</code> 실행</div>';
   } else {
     // 5h 가 빠진 건 미지원이 아니라 지금 열린 창이 없다는 뜻이다
     body = (a.w5 ? metric('5h', a.w5, false, 'a:'+a.label+':5h')
@@ -480,7 +480,7 @@ function accountCard(a, dups, noActive){
   }
 
   if(sw && sw.phase === 'fail') note += '<div class="ac-note bad" role="alert">'
-    + (sw.unsure ? '전환됐는지 확인하지 못했습니다' : a.isActive ? '활성 계정은 바뀌었지만 전환 중 문제가 있었습니다' : '전환에 실패해 활성 계정은 그대로입니다')
+    + (sw.unsure ? '전환 여부 확인 실패' : a.isActive ? '활성 계정은 변경, 전환 중 오류' : '전환 실패, 활성 계정 유지')
     + ': '+esc(sw.msg)+'</div>';
   var probeTxt = a.probeAt ? agoTag(a.probeAt) : (a.token ? '<b>미확인</b>' : '<b>-</b>');
   var meta = '<div class="ac-meta"><span class="mi">조회 '+probeTxt+'</span>'+(hasWin(a) ? oldWins(a) : '')+'</div>';
@@ -489,10 +489,10 @@ function accountCard(a, dups, noActive){
   var force = a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label);
   var act = '<div class="ac-act">'
     + (force
-        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중인 세션을 이 계정으로 옮깁니다 (편집 모드)">강제 전환</button>'
+        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 전환 (편집 모드)">강제 전환</button>'
         : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+(moving ? ' disabled' : dis)+'>'+(moving ? '전환 중' : '이 계정으로 전환')+'</button>')
-    + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="cct usage - 실제 호출로 프로브하므로 사용량을 소비합니다.">갱신</button>'
-    + (force ? '<span class="hint write-hint">강제 전환은 편집 모드에서 쓸 수 있습니다.</span>' : '')
+    + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="실제 호출로 사용량 소비 (cct usage)">갱신</button>'
+    + (force ? '<span class="hint write-hint">강제 전환: 편집 모드 필요</span>' : '')
     + '</div>';
   return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'
     + (a.isActive ? '' : '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 (Alt+화살표)" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>')
@@ -508,7 +508,7 @@ function addCard(){
     + '<input id="add-token" type="password" placeholder="setup-token (화면과 로그 미표시)" autocomplete="off" required>'
     + '<label class="swlabel"><input type="checkbox" id="add-ow"><span class="note">기존 라벨 덮어쓰기</span></label>'
     + '<div class="row"><button class="btn link-accent" type="submit">등록</button>'
-    + '<span class="note">토큰은 stdin 으로만 전달하고 지갑 mode 600 을 유지합니다.</span></div>'
+    + '<span class="note">토큰은 stdin 으로만 전달, 지갑 mode 600 유지</span></div>'
     + '</form></article>';
 }
 function renderCards(){
@@ -518,11 +518,11 @@ function renderCards(){
   if(!S.accounts.length){
     host._list = null;
     if(S.degraded.indexOf('계정 목록') >= 0){
-      host.innerHTML = '<div class="empty t c6"><b>계정 목록 읽기 실패</b><span><code>cct ls</code> 가 끝나지 않았습니다. 곧 다시 읽습니다.</span></div>';
+      host.innerHTML = '<div class="empty t c6"><b>계정 목록 읽기 실패</b><span><code>cct ls</code> 미완료, 곧 다시 읽기</span></div>';
       return;
     }
     host.innerHTML = '<div class="empty t c6"><b>등록된 계정이 없습니다</b>'
-      + '<span>터미널에서 <code>cct add &lt;라벨&gt;</code> 로 setup-token 을 등록하면 여기에 카드가 생깁니다.</span></div>' + addCard();
+      + '<span>터미널 <code>cct add &lt;라벨&gt;</code> 로 setup-token 등록 시 카드 표시</span></div>' + addCard();
     return;
   }
   var dups = dupMap(), noActive = !S.accounts.some(function(a){ return a.isActive; });
@@ -548,7 +548,7 @@ function hiddenStrip(list, open){
           + (fail ? '<span class="badge bad">'+fail+'</span>' : '')
           + '<button class="btn sm ghost" type="button" data-act="unhide" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+'>다시 보이기</button></li>';
       }).join('')
-    + '</ul><p class="hint write-hint">편집 모드에서 다시 보이게 할 수 있습니다 (⋯ → 편집 모드).</p></details>';
+    + '</ul><p class="hint write-hint">다시 보이기: 편집 모드에서 가능 (⋯ → 편집 모드)</p></details>';
 }
 
 // ── 프로바이더(GPT·Grok·agy) - OAuth 온보딩 카드 + 사용률 미터 ───────────
@@ -570,7 +570,7 @@ function provLogo(id){ return '<span class="plogo p-'+esc(id)+'">'+(PROV_LOGOS[i
 function provJoinCard(p){
   var body;
   if(p.login_pending){
-    body = '<span class="hint">브라우저에서 로그인을 진행 중입니다. 완료하면 이 카드에 사용률을 표시합니다.</span>'
+    body = '<span class="hint">브라우저 로그인 진행 중, 완료 시 이 카드에 사용률 표시</span>'
       + '<form class="prov-code" data-p="'+esc(p.id)+'">'
       + '<input type="text" placeholder="화면에 코드가 나오면 붙여넣기" autocomplete="off">'
       + '<button class="btn sm" type="submit">확인</button></form>'
@@ -584,7 +584,7 @@ function provJoinCard(p){
     + '<span class="pname">'+esc(p.name)+'</span><span class="pvendor">'+esc(p.vendor)+'</span>'
     + body
     + (p.login_error ? '<span class="perr">'+esc(p.login_error)+'</span>' : '')
-    + '<span class="pnote">브라우저 OAuth 로그인입니다. 토큰은 이 기기(mode 600)에만 저장합니다. 비공식 조회라 정책 변경 시 끊길 수 있습니다.</span>'
+    + '<span class="pnote">브라우저 OAuth, 토큰 이 기기(mode 600)에만 저장, 비공식 조회라 정책 변경 시 끊길 수 있음</span>'
     + '</div></article>';
 }
 // agy 칸 - 로컬 CLI 가 준 두 묶음(5h·7d)을 보인다. OAuth 연결·해제가 없다.
@@ -600,7 +600,7 @@ function agyCard(p){
   var note = '';
   if(err){
     note = esc(err.message||'')
-      + (err.code==='agy_login' ? '<br>맥 화면의 터미널에서 <code>agy login</code> 을 실행하세요. SSH 접속에서 한 로그인은 서버에 안 보일 수 있습니다.' : '')
+      + (err.code==='agy_login' ? '<br>맥 화면 터미널에서 <code>agy login</code> 실행 (SSH 접속에서 한 로그인은 서버에 안 보일 수 있음)' : '')
       + (groups.length ? '<br>아래는 마지막 정상 값입니다 ('+clock(ms(p.usage_at), true)+').' : '');
     note = '<div class="ac-note'+(err.code==='agy_missing' || err.code==='agy_login' ? '' : ' bad')+'">'+note+'</div>';
   }
@@ -609,11 +609,11 @@ function agyCard(p){
   }).join('');
   if(!groups.length) body = naMetric('5h', label || '미확인', !!err) + naMetric('7d', label || '미확인', !!err);
   return '<article class="acct prov t c2"><div class="ac-head">'+provLogo('agy')
-    + '<a class="lbl" href="#/provider/'+encodeURIComponent(p.id)+'" title="프로젝트별, 모델별 사용량 보기">'+esc(p.name)+'</a><span class="ac-badges">'+badges+'</span></div>'
+    + '<a class="lbl" href="#/provider/'+encodeURIComponent(p.id)+'" title="프로젝트별, 모델별 사용량">'+esc(p.name)+'</a><span class="ac-badges">'+badges+'</span></div>'
     + note + '<div class="ac-metrics'+(err && groups.length ? ' old' : '')+'">'+body+'</div>'
     + '<div class="ac-meta"><span class="mi">'+(err ? '마지막 정상' : '조회')+' '+(p.usage_at?agoTag(ms(p.usage_at)):'<b>미확인</b>')+'</span>'
     + (err && err.at ? '<span class="mi">실패 '+agoTag(ms(err.at))+'</span>' : '') + pcCardLine(p.id) + '</div>'
-    + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬에서 agy usage 를 실행합니다. 몇 초 걸리며 사용량을 소비하지 않습니다."'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div></article>';
+    + '<div class="ac-act"><button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="로컬 agy usage (몇 초 소요, 사용량 소비 없음)"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div></article>';
 }
 function provCard(p){
   if(provKind(p)==='agy') return agyCard(p);
@@ -644,7 +644,7 @@ function provCard(p){
     + (p.email ? '<span class="mi">계정 <b>'+esc(p.email)+'</b></span>' : '')
     + (gpt ? pcCardLine(p.id) : '') + '</div>';
   var act = '<div class="ac-act">'
-    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터만 조회합니다. 사용량을 소비하지 않습니다."'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div>';
+    + '<button class="btn sm" data-act="prov-refresh" data-p="'+esc(p.id)+'" title="메타데이터만 조회, 사용량 소비 없음"'+(p.refreshing ? ' disabled' : '')+'>갱신</button></div>';
   var menu = '<details class="menu"><summary class="btn sm icon" title="프로바이더 메뉴" aria-label="프로바이더 메뉴" role="button">&#8943;</summary><div class="pop">'
     + '<button class="mi danger" type="button" data-act="prov-logout" data-p="'+esc(p.id)+'" data-n="'+esc(p.name)+'">연결 해제</button></div></details>';
   return '<article class="acct prov t c2"'+(gpt ? ' data-p="'+esc(p.id)+'"' : '')+'><div class="ac-head">'+provLogo(provKind(p))
@@ -660,10 +660,10 @@ function renderProviders(){
   if(PROV_SKIPPED) return;
   var P = S.providers || [];
   setHtml(host, P.length ? P.map(provCard).join('')
-    : '<div class="empty t c6"><b>프로바이더 추적이 꺼져 있습니다</b><span>서버를 --no-providers 없이 실행하면 GPT, Grok, Antigravity 카드가 보입니다.</span></div>');
+    : '<div class="empty t c6"><b>프로바이더 추적 끔</b><span>--no-providers 없이 서버 실행 시 GPT, Grok, Antigravity 카드 표시</span></div>');
   var rest = P.length && PC_SUMS && PC_SUMS.totals[PC_UNKNOWN];
   // 최근 7일에 없어도 더 긴 기간에는 있을 수 있어 길은 늘 남긴다
-  setHtml(el('prov-rest'), rest && PC_SUMS.sources.openai.since ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT (계정 모름)</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건'+(rest.requests ? ' - API 환산 '+pcBrief(rest, PC_SUMS.sources.openai) : '') : '');
+  setHtml(el('prov-rest'), rest && PC_SUMS.sources.openai.since ? '<a href="#/provider/'+PC_UNKNOWN+'">GPT (계정 모름)</a> 최근 '+PC_CARD_DAYS+'일 요청 '+rest.requests.toLocaleString('en-US')+'건'+(rest.requests ? ', API 환산 '+pcBrief(rest, PC_SUMS.sources.openai) : '') : '');
 }
 var provPoll = null;
 function startProvPoll(){
@@ -694,7 +694,7 @@ function agyPollEnd(){
   clearInterval(agyPoll); agyPoll = null;
   var p = agyView(), err = p && p.usage_error;
   if(agyManual!==null){
-    if(agyManual===agyStamp()) toast('사용률 갱신 결과를 확인하지 못했습니다', true);
+    if(agyManual===agyStamp()) toast('사용량 갱신 결과 확인 실패', true);
     else toast(err ? '사용률 갱신 실패: '+err.message : '사용률 갱신 완료', !!err);
   }
   agyManual = null;
@@ -738,7 +738,7 @@ function watchSettle(st, asked){
   if(!ended) return;
   renderTop();                                   // 헤더 버튼은 서버 상태를 다시 따른다
   loadHist();
-  if(msgs.length) toast(msgs.join(' / '), bad);  // 토스트는 한 칸이라 함께 끝난 결과는 한 번에 보인다
+  if(msgs.length) toast(msgs.join(', '), bad);  // 토스트는 한 칸이라 함께 끝난 결과는 한 번에 보인다
 }
 // 갱신 버튼은 수집 완료를 기다리지 않는다 - act() 의 전역 busy 를 잡지 않아 다른 버튼도 쓸 수 있다.
 function refreshAct(btn, label, fn, makeCheck){
@@ -747,8 +747,8 @@ function refreshAct(btn, label, fn, makeCheck){
     var started = res.started !== false;
     if(!started) btn.disabled = false;
     accept(res.state); render();
-    if(res.done){ btn.disabled = false; return toast(label+': 새로 물을 계정 없음 - '+known(res)); }
-    if(!started) toast('이미 다른 갱신이 진행 중입니다. '+label+' 요청은 시작하지 않았습니다.', true);
+    if(res.done){ btn.disabled = false; return toast(label+': 새로 조회할 계정 없음, '+known(res)); }
+    if(!started) toast('다른 갱신 진행 중, '+label+' 미실행', true);
     var check = makeCheck(res);
     // 시작하지 않은 요청은 화면만 따라가고 결과는 알리지 않는다.
     watchRefresh(started ? label : null, started ? check : function(st){ return check(st) && {}; }, started ? btn : null, res.state.seq);
@@ -760,7 +760,7 @@ function refreshAct(btn, label, fn, makeCheck){
 }
 // 묻지 않은 계정과 그 까닭. 새 값이 이미 있거나(프록시 헤더, 방금 한 조회) 토큰이 거부된 채 그대로다.
 function known(res){
-  return [['live', '방금 지나간 요청의 값 '], ['skipped', COOLDOWN+'초 안에 이미 조회 '], ['held', '토큰 무효 ']]
+  return [['live', '방금 지나간 요청의 값 '], ['skipped', COOLDOWN+'초 내 조회 '], ['held', '토큰 무효 ']]
     .filter(function(p){ return (res[p[0]] || []).length; }).map(function(p){ return p[1]+res[p[0]].length+'개'; }).join(', ');
 }
 function accountsRefresh(btn, label, body){
@@ -770,8 +770,8 @@ function accountsRefresh(btn, label, body){
       var run = st.refreshing_labels || [];
       if(res.started===false ? st.refreshing : targets.some(function(l){ return run.indexOf(l)>=0; })) return null;
       var failed = (st.refresh_failed || []).filter(function(l){ return targets.indexOf(l)>=0; });
-      if(!failed.length) return {msg: label+' 완료'+(known(res) ? ' - 조회 생략: '+known(res) : '')};
-      return {msg: label+(failed.length<targets.length ? ' 일부 실패: ' : ' 실패: ')+(body.label ? '사용률 응답을 받지 못했습니다' : failed.join(', ')), bad: true};
+      if(!failed.length) return {msg: label+' 완료'+(known(res) ? ', 조회 생략: '+known(res) : '')};
+      return {msg: label+(failed.length<targets.length ? ' 일부 실패: ' : ' 실패: ')+(body.label ? '사용률 응답 없음' : failed.join(', ')), bad: true};
     };
   });
 }
@@ -782,7 +782,7 @@ function providerRefresh(btn, pid){
     return function(st){
       var p = find(st.providers);
       if(p && p.refreshing) return null;
-      if(!p || !p.connected) return {msg: label+' 중단: 연결 해제', bad: true};
+      if(!p || !p.connected) return {msg: label+' 중단: 연결 끊김', bad: true};
       // 성공하면 usage_error 가 비므로, 남아 있으면 이번 조회의 실패다.
       return p.usage_error ? {msg: label+' 실패: '+p.usage_error.message, bad: true} : {msg: label+' 완료'};
     };
@@ -832,12 +832,12 @@ function renderLog(){
   var L = S.log;
   var sum = el('logblock').querySelector('summary .hint');
   var bad = L.slice(0,12).filter(function(x){ return x.rc!==0; }).length;
-  if(sum) sum.textContent = L.length ? '최근 ' + Math.min(L.length,12) + '건' + (bad ? ', 실패 '+bad+'건' : '') + ' - 토큰 값 미기록' : '기록 없음';
+  if(sum) sum.textContent = L.length ? '최근 ' + Math.min(L.length,12) + '건' + (bad ? ', 실패 '+bad+'건' : '') + ' (토큰 값 미기록)' : '기록 없음';
   setHtml(el('log'), L.length ? L.slice(0,12).map(function(x){
     var d=new Date(x.at);
     return '<li><span class="t">'+clock(x.at,false)+':'+pad(d.getSeconds())+'</span>'
       + '<span class="c"'+(x.n>1 && x.first ? ' title="'+esc(clock(x.first,false)+'부터 같은 결과 '+x.n+'번')+'"' : '')+'>'
-      + esc(x.cmd)+(x.note ? ' - '+esc(x.note) : '')+(x.n>1 ? ' ×'+x.n : '')+'</span>'
+      + esc(x.cmd)+(x.note ? ', '+esc(x.note) : '')+(x.n>1 ? ' ×'+x.n : '')+'</span>'
       + '<span class="rc'+(x.rc===0?'':' bad')+'">rc '+x.rc+'</span>'
       + '<span class="ms">'+x.ms+'ms</span></li>';
   }).join('') : '<li><span class="c">기록 없음</span></li>');
@@ -858,10 +858,10 @@ function pushThresholds(){
   var st = S.settings || {};
   var w = parseInt(el('in-warn').value, 10), c = parseInt(el('in-crit').value, 10);
   if(w===st.alert_warn && c===st.alert_crit) return;
-  if(!(w>=1 && w<c && c<=99)){ toast('임계값은 1 <= 주의 < 위험 <= 99 범위여야 합니다.', true); syncSettings(); return; }
+  if(!(w>=1 && w<c && c<=99)){ toast('임계값 범위: 1 <= 주의 < 위험 <= 99', true); syncSettings(); return; }
   api('/api/settings', {alert_warn:w, alert_crit:c}).then(function(r){
     if(r.state){ accept(r.state); render(menuOpen()); }
-    toast('임계값 변경: 주의 '+w+'%, 위험 '+c+'%');
+    toast('임계 갱신: 주의 '+w+'%, 위험 '+c+'%');
   }).catch(function(e){ toast('임계값 변경 실패: '+e.message, true); syncSettings(); });
 }
 
@@ -948,13 +948,13 @@ function renderTok(){
   var nums = costNums(TOK, TOK30, nowT);
   if(TOK.scanning && !T.entries){          // 고른 기간이 비어도 30일 숫자가 있으면 숫자는 남긴다
     var pr = TOK.progress || {};
-    host.innerHTML = '<div class="tok-note"><span class="spin"></span> '+(nums ? '스캔 중' : '첫 스캔 중')+' ('+(pr.done||0)+'/'+(pr.total||0)+') - JSONL 파일을 읽고 있습니다</div>';
+    host.innerHTML = '<div class="tok-note"><span class="spin"></span> '+(nums ? '스캔 중' : '첫 스캔 중')+' ('+(pr.done||0)+'/'+(pr.total||0)+'), JSONL 파일 읽는 중</div>';
     hostM.innerHTML = '<p class="hint">스캔이 끝나면 표시됩니다</p>';
     renderTokKpis(nums, '첫 스캔 중'); motion(); return;
   }
   if(!days.length){
     host.innerHTML = '<p class="hint">'+(TOK.error ? '스캔 오류: '+esc(TOK.error)
-      : '집계된 사용 기록이 없습니다. 재스캔으로 ~/.claude/projects 를 읽어 보세요.')+'</p>';
+      : '집계 기록 없음, 재스캔으로 ~/.claude/projects 읽기')+'</p>';
     hostM.innerHTML = '<p class="hint">집계 없음</p>';
     renderTokKpis(nums, TOK.error ? '스캔 오류' : '집계 기록 없음'); motion(); return;
   }
@@ -986,7 +986,7 @@ function renderTok(){
   host.innerHTML =
       '<div class="tok-chart">'+bars+'</div>'
     + '<div class="tok-axis"><span>'+esc(dstr(nowT-(dw-1)*86400e3).slice(5))+'</span><span>오늘</span></div>'
-    + (T.unknown ? '<p class="hint tok-unk">단가 없는 항목 '+T.unknown+'건의 비용은 합계에서 제외합니다.</p>' : '')
+    + (T.unknown ? '<p class="hint tok-unk">단가 없음 '+T.unknown+'건, 비용 합계에서 제외</p>' : '')
     + (TOK.error ? '<p class="hint tok-unk">스캔 오류: '+esc(TOK.error)+'</p>' : '');
   hostM.innerHTML =
       '<table class="tok-table"><thead><tr><th>모델</th><th>입력</th><th>출력</th>'
@@ -1066,7 +1066,7 @@ function fallbackList(data, write){
   return order.map(function(o){
     var l = esc(o.label);
     var blocked = o.blocked
-      ? '<span class="badge bad" title="'+esc(o.blocked.reason)+'">막힘 - '+esc(fbUntil(o.blocked))+'</span>'
+      ? '<span class="badge bad" title="'+esc(o.blocked.reason)+'">막힘: '+esc(fbUntil(o.blocked))+'</span>'
         + '<button class="btn sm ghost" type="button" data-fb="unblock" data-l="'+l+'" data-needs-write'+dis+'>막힘 해제</button>'
       : '';
     return '<li class="fb-row" data-l="'+l+'">'
@@ -1079,7 +1079,7 @@ function fallbackList(data, write){
 }
 function switchList(data, write){
   var runs = (data && data.runs) || [];
-  if(!runs.length) return '<li class="hint">cct 로 켠 실행 중인 세션이 없습니다.</li>';
+  if(!runs.length) return '<li class="hint">cct 로 켠 실행 중 세션 없음</li>';
   return runs.map(function(r){
     var id = esc(r.run);
     var pending = r.force ? ' <span class="badge acc">전환 대기 '+esc(r.force)+'</span>' : '';
@@ -1129,7 +1129,7 @@ function fbMove(li, dir, statusId){
   var move = Object.hasOwn(Element.prototype, 'moveBefore')
     ? function(n){ list.moveBefore(n, null); } : function(n){ list.append(n); };
   rows.forEach(move);
-  el(statusId || 'fb-status').textContent = li.getAttribute('data-l')+' 항목을 '+(j+1)+'번째로 옮겼습니다.';
+  el(statusId || 'fb-status').textContent = li.getAttribute('data-l')+' 항목 '+(j+1)+'번째로 이동';
 }
 // ── 카드 끌어 옮기기 (편집 모드) ───────────────────────────────────
 // 손잡이만 끈다(카드 본문은 누르면 상세, 휴대폰은 스크롤). 끄는 동안 카드는 제자리에서 포인터를 따라가고
@@ -1245,7 +1245,7 @@ function cardSaveMove(label, refLabel, item, refEl, liftedFrom){
   var shown = new Promise(function(res){ cardFlip(cardEls(), rects, liftedFrom, item, res); })
     .then(function(){ item.classList.remove('lifted'); });
   el('cards-status').textContent = '';
-  setTimeout(function(){ el('cards-status').textContent = label+' 카드를 '+pos+'번째로 옮겼습니다.'; }, 500);
+  setTimeout(function(){ el('cards-status').textContent = label+' 카드 '+pos+'번째로 이동'; }, 500);
   var saved = api('/api/card-order', {labels: order});
   return Promise.all([saved, shown]).then(function(rs){
     var r = rs[0];
@@ -1342,7 +1342,7 @@ function swSend(btn, body){
   if(!writeOn()) return;
   fbInflight(btn, api('/api/fallback/switch', body)).then(function(r){
     var res = r.result || {}, n = (res.marked || []).length, sk = (res.skipped || []).length;
-    toast(n+'개 세션 → '+SW_LABEL+' 전환 예약'+(sk ? ', '+sk+'개는 실행 중이 아니라 제외' : '')+' - 둘째 요청부터 적용', !r.ok);
+    toast(n+'개 세션 → '+SW_LABEL+' 전환 예약'+(sk ? ', '+sk+'개 실행 중이 아니라 제외' : '')+' (둘째 요청부터 적용)', !r.ok);
     el('dlg-switch').close();
   }).catch(function(e){ toast('강제 전환 실패: '+e.message, true); swSync(); });
 }
@@ -1354,7 +1354,7 @@ function showErr(m){
   var e=el('err');
   if(!m){ e.hidden=true; e.innerHTML=''; return; }
   e.hidden=false;
-  e.innerHTML = '<b>서버 통신 실패</b><span>'+esc(m)+' - 로컬 서버(<span class="mono">uv run --script server.py</span>)가 실행 중인지 확인하세요. 화면 값은 마지막으로 받은 상태입니다.</span>';
+  e.innerHTML = '<b>서버 통신 실패</b><span>'+esc(m)+'. 로컬 서버(<span class="mono">uv run --script server.py</span>)가 떠 있는지 확인하세요. 화면 값은 마지막으로 받은 것입니다.</span>';
   var dot = el('conn').querySelector('.dot'); if(dot) dot.className = 'dot off';
 }
 
@@ -1421,7 +1421,7 @@ function renderProxy0(){ var h = el('proxy-host'); if(!(h && h.querySelector('de
 var QUEUED = null;                       // 다른 작업이 도는 동안 누른 전환(마지막 하나)
 var QUEUE_MS = 10e3;                     // 이보다 오래 밀린 전환은 실행하지 않는다 - 잊었을 때 계정이 바뀌지 않게
 function act(btn, label, fn){
-  if(busy){ toast('앞 작업이 끝난 뒤 다시 눌러 주세요. '+label+' 요청은 시작하지 않았습니다.', true); return Promise.resolve(); }
+  if(busy){ toast('앞 작업 끝난 뒤 재시도, '+label+' 미실행', true); return Promise.resolve(); }
   busy = true;
   var old = btn ? btn.innerHTML : null;
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
@@ -1435,7 +1435,7 @@ function runQueued(){
   var q = QUEUED; QUEUED = null;
   if(!q) return;
   if(Date.now() - q.at <= QUEUE_MS) return useRun(q.label, q.path);
-  SWT = {label: q.label, phase: 'fail', msg: '앞 작업이 '+Math.round(QUEUE_MS/1000)+'초 넘게 걸려 시작하지 않았습니다. 다시 눌러 주세요'};
+  SWT = {label: q.label, phase: 'fail', msg: '앞 작업이 '+Math.round(QUEUE_MS/1000)+'초 넘게 걸려 미실행, 다시 시도'};
   if(S) renderCards();
 }
 function copy(s){ if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(s).then(function(){ toast('복사 완료: '+s); }, function(){ toast(s); }); } else toast(s); }
@@ -1460,7 +1460,7 @@ document.addEventListener('click', function(e){
         var url = r.login && r.login.auth_url;
         if(url){
           var w = window.open(url, '_blank');
-          if(!w) toast('팝업이 차단되었습니다. 브라우저에서 팝업을 허용하세요.', true);
+          if(!w) toast('팝업 차단, 브라우저에서 팝업 허용', true);
           startProvPoll();
         }
         return r;
@@ -1479,7 +1479,7 @@ document.addEventListener('click', function(e){
   }
   if(a==='prov-logout'){
     var pid3 = b.getAttribute('data-p'), pname3 = b.getAttribute('data-n') || pid3;
-    if(!confirm(pname3+' 연결을 해제할까요?\n저장된 토큰을 삭제합니다. 다시 로그인해야 추적할 수 있습니다.')) return;
+    if(!confirm(pname3+' 연결을 해제할까요?\n저장 토큰을 삭제합니다. 다시 로그인해야 추적됩니다.')) return;
     return act(b, '연결 해제', function(){ return api('/api/providers/logout', {provider: pid3}); });
   }
   if(a==='copy'){ copy('cct '+l); return; }
@@ -1494,7 +1494,7 @@ document.addEventListener('click', function(e){
   if(a==='rename'){
     var n = prompt('새 라벨 (a-z0-9_)', l); if(n===null) return; n=n.trim().toLowerCase();
     var err = validLabel(n); if(err){ toast(err, true); return; }
-    if(acc(n)){ toast(n+' 계정이 이미 있습니다.', true); return; }
+    if(acc(n)){ toast(n+' 계정 이미 있음', true); return; }
     return act(b, '이름 변경', function(){ return api('/api/rename', {old:l, 'new':n}); });
   }
   if(a==='svc-fb'){
@@ -1509,7 +1509,7 @@ document.addEventListener('click', function(e){
   if(a==='svc-use'){
     if(!writeOn()) return;
     var svc = b.getAttribute('data-svc');
-    if(!confirm(l ? svc+' 서비스가 다음 호출부터 '+l+' 계정을 쓰게 할까요?' : svc+' 서비스의 계정 지정을 해제할까요?\n서비스 기본값(자체 설정)으로 돌아갑니다.')) return;
+    if(!confirm(l ? svc+' 서비스가 다음 호출부터 '+l+' 계정을 쓰게 할까요?' : svc+' 서비스 계정 지정을 해제할까요?\n서비스 기본값(자체 설정)으로 돌아갑니다.')) return;
     return act(null, svc+' 계정 '+(l ? '→ '+l : '해제'), function(){
       return api('/api/svc-use', l ? {service:svc, label:l} : {service:svc, clear:true})
         .then(function(r){ SVC = r.services || SVC; renderServices(); return null; });
@@ -1523,7 +1523,7 @@ document.addEventListener('click', function(e){
     return act(b, l+' 다시 보이기', function(){ return api('/api/hide', {label:l, hidden:false}); });
   }
   if(a==='rm'){
-    if(!confirm(l+' 계정을 삭제할까요?\n지갑을 백업한 뒤 잠금 트랜잭션으로 삭제합니다.')) return;
+    if(!confirm(l+' 계정을 삭제할까요?\n지갑 백업 후 잠금 트랜잭션으로 삭제합니다.')) return;
     return act(b, l+' 삭제', function(){ return api('/api/rm', {label:l}); });
   }
 });
@@ -1538,7 +1538,7 @@ document.addEventListener('submit', function(e){
     var pid = e.target.getAttribute('data-p');
     var input = e.target.querySelector('input');
     var codeVal = input.value.trim();
-    if(!codeVal){ toast('코드가 비어 있습니다.', true); return; }
+    if(!codeVal){ toast('코드 미입력', true); return; }
     input.value = '';
     var btn = e.target.querySelector('button[type=submit]');
     act(btn, '코드 확인', function(){ return api('/api/providers/code', {provider: pid, code: codeVal}); });
@@ -1550,7 +1550,7 @@ document.addEventListener('submit', function(e){
   var body = {label:l, token: el('add-token').value, overwrite: ow};
   el('add-token').value='';
   var err = validLabel(l); if(err){ toast(err, true); return; }
-  if(!body.token){ toast('토큰이 비어 있습니다.', true); return; }
+  if(!body.token){ toast('토큰 미입력', true); return; }
   var btn = e.target.querySelector('button[type=submit]');
   act(btn, l+' 등록', function(){ return api('/api/add', body); }).then(function(){ body.token=null; el('add-label').value=''; });
 });
@@ -1559,26 +1559,26 @@ el('btn-refresh').addEventListener('click', function(){
 });
 el('btn-off').addEventListener('click', function(){
   closeMenus(null);
-  if(!confirm('cct off - 활성 계정을 해제할까요?\n라벨 없는 cct/claude 는 기본 계정으로 실행됩니다.')) return;
+  if(!confirm('활성 계정을 해제할까요? (cct off)\n라벨 없는 cct/claude 는 기본 계정으로 실행됩니다.')) return;
   act(null, '활성 해제', function(){ return api('/api/off', {}); });
 });
 el('sel-auto').addEventListener('change', function(){
   var v = +this.value;
   act(null, '자동 갱신 설정', function(){ return api('/api/settings', {auto_min:v}); })
-    .then(function(){ toast(v===0 ? '자동 갱신 끔 - 수동 갱신만' : '자동 갱신 '+v+'분 (프로브가 사용량을 소비하므로 하한 15분)'); });
+    .then(function(){ toast(v===0 ? '자동 갱신 끔 (수동만)' : '자동 갱신 '+v+'분 (하한 15분: 프로브 사용량 소비)'); });
 });
 el('chk-write').addEventListener('change', function(){
   document.body.classList.toggle('write', this.checked);
   syncWrite();
   renderServices();
   try { sessionStorage.setItem('cct-write', this.checked ? '1':'0'); } catch(_){}
-  toast(this.checked ? '편집 모드를 켰습니다. 토큰 값은 화면이나 로그에 표시하지 않습니다.' : '편집 모드를 껐습니다 (읽기 전용).');
+  toast(this.checked ? '편집 모드 켬 (토큰 값 화면과 로그 미표시)' : '편집 모드 끔 (읽기 전용)');
 });
 el('sel-hist').addEventListener('change', function(){ HIST_HOURS = +this.value || 24; loadHist(); });
 el('sel-tok-days').addEventListener('change', function(){ TOK_DAYS = +this.value || 30; loadTok(); });
 el('btn-tok-scan').addEventListener('click', function(){
   this.disabled = true;
-  api('/api/tokens/scan', {}).then(function(){ toast('재스캔 시작 - 디스크 읽기만, 프로브 0회'); return loadTok(); })
+  api('/api/tokens/scan', {}).then(function(){ toast('재스캔 시작 (디스크 읽기만, 프로브 0회)'); return loadTok(); })
     .catch(function(e){ toast('재스캔 실패: '+e.message, true); renderTokMeta(); });
 });
 el('in-warn').addEventListener('blur', pushThresholds);
@@ -1611,13 +1611,13 @@ function loadPc(){
 }
 // 기록을 지금 읽지 못하는 까닭. 읽고 있으면 빈 글
 function pcTrouble(src, id){
-  var last = src.read_at ? ' 아래는 '+mdhm(src.read_at*1000)+'까지 읽은 값입니다.' : src.since ? ' 아래는 전에 읽어 둔 값입니다.' : '';
+  var last = src.read_at ? ' 아래는 '+mdhm(src.read_at*1000)+'까지 읽은 값입니다.' : src.since ? ' 아래는 전에 읽은 값입니다.' : '';
   if(src.state === 'missing') return pcLog(id)+(pcAgy(id) ? ' 폴더를' : ' 파일을')+' 찾지 못했습니다.'+last;
   if(src.state === 'unreadable') return pcLog(id)+'을 읽지 못했습니다.'+last;
-  if(src.state === 'off') return '요청 기록 읽기가 꺼져 있습니다 (--no-tokens).'+last;
-  if(src.state === 'reading') return '기록을 읽는 중입니다. 아직 집계가 끝나지 않았습니다.';
-  if(pcAgy(id)) return src.sessions_ok ? '' : 'agy 대화 목록을 읽지 못했습니다. 새 대화의 폴더를 잇지 못했습니다.';
-  return src.sessions_ok ? '' : 'codex 세션 기록을 읽지 못했습니다. 새 요청의 봇, 작업 이름, 계정을 잇지 못했습니다.';
+  if(src.state === 'off') return '요청 기록 읽기 꺼져 있음(--no-tokens).'+last;
+  if(src.state === 'reading') return '기록을 읽는 중이라 집계가 끝나지 않았습니다.';
+  if(pcAgy(id)) return src.sessions_ok ? '' : '새 대화 폴더를 잇지 못했습니다(agy 대화 목록 읽기 실패).';
+  return src.sessions_ok ? '' : '새 요청의 봇, 작업 이름, 계정을 잇지 못했습니다(codex 세션 기록 읽기 실패).';
 }
 // 카드의 한 줄: 최근 7일 API 환산
 function pcCardLine(id){
@@ -1644,14 +1644,14 @@ function pcNotes(r){
           r.rough ? '토큰 수 어림 '+r.rough+'건' : ''].filter(Boolean).join(', ');
 }
 function pcTable(rows, key, title, name, sub){
-  if(!rows.length) return '<p class="hint">이 기간에 이어진 요청이 없습니다.</p>';
+  if(!rows.length) return '<p class="hint">이 기간 이어진 요청 없음</p>';
   function td(label, v, cls){ return '<td role="cell" data-k="'+label+'"'+(cls ? ' class="'+cls+'"' : '')+'>'+v+'</td>'; }
   var rest = rows.length - PC_SHOW, heads = [title, '요청', '입력', '캐시 읽기', '출력', 'API 환산'];
   // 폰에서는 줄을 쌓아 보이느라 display 가 바뀐다. 표의 뜻이 사라지지 않게 role 을 함께 적는다
   return '<div class="dt-scroll" tabindex="0" role="region" aria-label="'+title+'별 표"><table class="tok-table dt-table pc-table" role="table"><thead><tr role="row">'
     + heads.map(function(h){ return '<th role="columnheader">'+h+'</th>'; }).join('')+'</tr></thead><tbody role="rowgroup">'
     + (PC_ALL[key] ? rows : rows.slice(0, PC_SHOW)).map(function(r){
-      var known = pcTokens(r) > 0, blank = r.unread ? '읽기 실패' : '-', note = [esc(sub ? sub(r) : ''), pcNotes(r)].filter(Boolean).join(' - ');
+      var known = pcTokens(r) > 0, blank = r.unread ? '읽기 실패' : '-', note = [esc(sub ? sub(r) : ''), pcNotes(r)].filter(Boolean).join(', ');
       return '<tr role="row"><td role="rowheader" class="tm">'+esc(name(r))+(note ? '<small class="dim">'+note+'</small>' : '')+'</td>'
         + td('요청', r.requests.toLocaleString('en-US')) + td('입력', known ? fmtTok(r.input+r.cache_create) : blank)
         + td('캐시 읽기', known ? fmtTok(r.cache_read) : blank) + td('출력', known ? fmtTok(r.output) : blank)
@@ -1668,9 +1668,9 @@ function pcSub(r){
 function pcCallers(){
   var g = PC.grades, all = GRADES.reduce(function(t, k){ return t+g[k]; }, 0);
   return (all ? '<p>누가 불렀나: '+GRADES.map(function(k){ return k+' '+g[k].toLocaleString('en-US')+'건'; }).join(', ')+'. ' : '<p>')
-    + '실측은 폴더나 Orca의 파견 기록, '+(pcAgy(PC_ID) ? '호출 기록(cct-call)의 PID로 이은 것이고'
-        : '호출 기록(cct-call)으로 이은 것입니다. 호출 기록은 호출 뒤 20초 안에 대화가 열리고 그사이에 다른 세션의 호출이 없을 때만 씁니다')+(pcAgy(PC_ID) ? ', ' : '. ')+'추정은 대화가 열리기 전 1분 안에 이 도구를 부른 세션이 하나뿐인 것입니다. 후보가 없거나 여럿이면 모름으로 두고 봇을 적지 않습니다.'
-    + (PC.callers_ok ? '' : ' <span class="bad">부른 세션의 기록 일부를 읽지 못했습니다.</span>')+'</p>';
+    + '실측은 폴더나 Orca 파견 기록, '+(pcAgy(PC_ID) ? '호출 기록(cct-call) 프로세스 번호로 이은 것이고'
+        : '호출 기록(cct-call)으로 이은 것입니다. 호출 기록은 이후 20초 내 열린 대화이고 그 사이 다른 세션이 한 호출이 없을 때만 씁니다')+(pcAgy(PC_ID) ? ', ' : '. ')+'추정은 대화가 열리기 전 1분 내 이 도구를 부른 세션이 하나뿐일 때입니다. 후보가 없거나 여럿이면 모름이고 봇을 적지 않습니다.'
+    + (PC.callers_ok ? '' : ' <span class="bad">부른 세션 기록 일부 읽기에 실패했습니다.</span>')+'</p>';
 }
 // 상세의 기간 단추
 function daysSeg(who, now){
@@ -1685,26 +1685,26 @@ function pcHtml(card){
     + (usage && usage.plan ? '<span class="badge acc">'+esc(usage.plan)+'</span>' : '')+'</div><div class="tctl">'+seg+'</div></header>';
   if(!PC) return head+'<p class="hint dt-loading">'+(PC_ERR ? '불러오기 실패: '+esc(PC_ERR) : '불러오는 중…')+'</p>';
   var t = PC.summary, src = PC.source, days = '최근 '+daysTxt(PC.days), span = days+', API 환산';
-  var trouble = [PC_ERR ? '새 값을 불러오지 못했습니다: '+esc(PC_ERR) : '', esc(pcTrouble(src, PC_ID)),
-                 src.bad_lines ? '형식이 달라 읽지 못한 줄이 '+src.bad_lines+'개 있습니다. '+(agy ? '' : '어느 계정인지 알 수 없어 ')+'아래 집계에서 뺐습니다.' : '',
-                 PC_ID !== PC_UNKNOWN && !agy && src.since && PC.linked.indexOf(PC_ID) < 0 ? '이 카드의 계정으로 이을 근거를 아직 찾지 못했습니다. 0이 아니라 모르는 상태입니다. 요청은 <a href="#/provider/'+PC_UNKNOWN+'">계정 모름</a>에 있습니다.' : ''].filter(Boolean);
+  var trouble = [PC_ERR ? '새 값 불러오기 실패: '+esc(PC_ERR) : '', esc(pcTrouble(src, PC_ID)),
+                 src.bad_lines ? '형식이 달라 못 읽은 줄 '+src.bad_lines+'개 있습니다. '+(agy ? '' : '계정을 몰라 ')+'집계에서 뺐습니다.' : '',
+                 PC_ID !== PC_UNKNOWN && !agy && src.since && PC.linked.indexOf(PC_ID) < 0 ? '이 카드 계정으로 이을 근거를 아직 못 찾았습니다. 0이 아니라 모름이며, 요청은 <a href="#/provider/'+PC_UNKNOWN+'">계정 모름</a>에 있습니다.' : ''].filter(Boolean);
   var known = pcTokens(t) > 0, notes = pcNotes(t), blank = t.unread || trouble.length ? '미집계' : '-';
   return head + (trouble.length ? '<p class="pc-warn" role="status">'+trouble.join('<br>')+'</p>' : '')
     + '<div class="dt-tiles">' + (w['5h'] ? utilTile('5h', provWin(w['5h']), false) : '') + (w['7d'] ? utilTile('7d', provWin(w['7d']), true) : '')
     + tile('API 환산', !known ? blank : t.cost || !t.unpriced ? usd(t.cost) : '단가 없음', '', (known && t.unpriced ? '단가 없는 토큰 '+fmtTok(t.unpriced)+' 제외, ' : '')+'실제 청구액 아님')
     + tile('요청', t.requests || !trouble.length ? t.requests.toLocaleString('en-US') : blank, '', notes || days)
     + tile('토큰', known ? fmtTok(pcTokens(t)) : blank, '', !known ? days : '입력 '+fmtTok(t.input+t.cache_create)+', 캐시 읽기 '+fmtTok(t.cache_read)+', 출력 '+fmtTok(t.output)) + '</div>'
-    + (PC_ID === PC_UNKNOWN ? '<p class="hint dt-foot">연결된 카드로 이을 근거가 없는 요청입니다. 카드에 없는 계정을 썼거나, 세션 기록을 남기지 않은 호출이거나, 거부된 요청입니다. 어느 계정인지 추측하지 않습니다.</p>' : '')
+    + (PC_ID === PC_UNKNOWN ? '<p class="hint dt-foot">카드 연결 근거 없는 요청(카드 외 계정, 세션 기록 없는 호출, 거부된 요청), 계정 추측 없음</p>' : '')
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">'+span+'</span></div><div class="p-body">'
     + pcTable(PC.projects, 'proj', '프로젝트', function(r){ return r.project; }, pcSub) + '</div></section>'
     + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">'+span+'</span></div><div class="p-body">'
     + pcTable(PC.models, 'model', '모델', function(r){ return r.model; }) + '</div></section>'
-    + '<div class="hint dt-foot"><p>이 맥의 '+pcLog(PC_ID)+'에 있는 것만 셉니다'+(src.since ? '('+mdhm(src.since*1000)+'부터)' : '')+'. 다른 기기, 웹, 앱에서 쓴 것은 여기에 없습니다. Claude 총액에도 더하지 않습니다.</p>'
-    + (agy ? '<p>agy 기록에는 어느 계정으로 썼는지가 없습니다. 이 맥에서 계정을 바꿔 썼다면 그 기록까지 합한 값입니다.</p>'
-           : '<p>응답의 주간 한도 초기화 시각이 카드 조회 값과 같은지로 계정을 가립니다. 인증 파일은 열지 않습니다.</p>')
+    + '<div class="hint dt-foot"><p>이 맥의 '+pcLog(PC_ID)+'에 있는 것만 셉니다'+(src.since ? '('+mdhm(src.since*1000)+'부터)' : '')+'. 다른 기기, 웹, 앱에서 쓴 것은 빠집니다. 클로드 총액에도 더하지 않습니다.</p>'
+    + (agy ? '<p>agy 기록에는 사용 계정 정보가 없습니다. 이 맥에서 계정을 바꿔 썼다면 모두 합한 값입니다.</p>'
+           : '<p>응답과 카드 조회의 주간 한도 초기화 시각 일치로 계정을 가리며 인증 파일은 열지 않습니다.</p>')
     + pcCallers()
-    + '<p>API 환산은 <a href="'+esc(PC.prices.url)+'" target="_blank" rel="noopener">'+esc(PC.prices.name)+' 공개 단가</a>('+esc(PC.prices.date)+' 확인)로 계산합니다. 입력에는 캐시 읽기가, 출력에는 추론 토큰이 겹치지 않게 한 번만 들어갑니다. '+(agy ? '캐시를 보관하는 요금은 기록에 없어 빠져 있습니다.' : '캐시 쓰기는 기록에 수가 있을 때만 더합니다.')+'</p>'
-    + (t.rough ? '<p>토큰 수 어림: 기록이 캐시 읽기 수를 재지 못했거나 토큰 수를 어림한 요청입니다. 캐시 할인 없이 계산하므로 실제는 이보다 작을 수 있습니다.</p>' : '')+'</div>';
+    + '<p>API 환산은 <a href="'+esc(PC.prices.url)+'" target="_blank" rel="noopener">'+esc(PC.prices.name)+' 공개 단가</a>('+esc(PC.prices.date)+' 확인) 기준이며 입력의 캐시 읽기, 출력의 추론 토큰은 한 번만 셉니다. '+(agy ? '캐시 보관료는 기록에 없어 뺐습니다.' : '캐시 쓰기는 수가 기록된 때만 더합니다.')+'</p>'
+    + (t.rough ? '<p>토큰 수 어림: 캐시 읽기 미측정이나 토큰 어림 요청입니다. 캐시 할인 없이 계산해 실제는 더 작을 수 있습니다.</p>' : '')+'</div>';
 }
 function renderPc(){
   setHtml(el('detail'), pcHtml(S && S.providers.filter(function(p){ return p.id === PC_ID; })[0]));
@@ -1724,7 +1724,7 @@ function wkSeen(){
 function wkStamp(){
   var n = wkSeen();
   if(!WK || !n.at || !(WK_ERR || Date.now() - n.at > 10e3)) return '';
-  return '<span class="dt-meta'+(WK_ERR ? ' bad">'+clock(n.at, true)+' 값' : '">'+agoTag(n.at)+' 값 - 불러오는 중')+'</span>';
+  return '<span class="dt-meta'+(WK_ERR ? ' bad">'+clock(n.at, true)+' 값' : '">'+agoTag(n.at)+' 값, 불러오는 중')+'</span>';
 }
 function loadWk(){
   var path = wkPath();
@@ -1742,7 +1742,7 @@ function wkCost(c){ return !c.tokens ? '-' : c.cost || !c.unpriced ? usd(c.cost)
 function wkNotes(c){ return [c.guessed ? '그중 추정 '+usd(c.guessed) : '', c.unpriced ? '단가 없는 토큰 '+fmtTok(c.unpriced) : ''].filter(Boolean); }
 function wkRow(r){
   var name = r.kind === 'work' ? r.task || r.place : r.kind === 'bot' ? '작업 없음' : r.kind === 'out' ? '작업공간과 봇 밖' : '모름';
-  var note = r.kind === 'work' ? (r.task ? r.place : '') : r.kind === 'out' ? '다른 폴더나 서비스에서 쓴 것' : r.kind === 'unknown' ? '폴더도 부른 이도 기록에 없는 것' : '';
+  var note = r.kind === 'work' ? (r.task ? r.place : '') : r.kind === 'out' ? '다른 폴더나 서비스에서 쓴 몫' : r.kind === 'unknown' ? '폴더, 부른 이 기록 없음' : '';
   function td(c, label, notes, cls){ return '<td role="cell"'+(cls || '')+' data-k="'+label+'">'+wkCost(c)+(notes.length ? '<small class="dim">'+notes.join('<br>')+'</small>' : '')+'</td>'; }
   return '<tr role="row"><td role="rowheader" class="tm">'+esc(name)+(note ? '<small class="dim">'+esc(note)+'</small>' : '')+'</td>'
     + '<td role="cell" class="wk-bot" data-k="부른 봇">'+(esc(callerTxt(r.bots, ' ').trim()) || '<span class="dim">'+(r.kind === 'unknown' ? '모름' : '기록 없음')+'</span>')+'</td>'
@@ -1754,11 +1754,11 @@ function wkHtml(){
   if(!WK) return head+'<p class="hint dt-loading">'+(WK_ERR ? '불러오기 실패: '+esc(WK_ERR) : '불러오는 중…')+'</p>';
   var t = WK.total, rest = WK.rows_total - WK_SHOW, lost = WK.unknown, days = '최근 '+daysTxt(WK.days), from = Date.now()/1000 - WK.days*86400;
   function src(c){ return WK.sources[c[0]]; }
-  var trouble = [WK_ERR ? '새 값을 불러오지 못했습니다: '+esc(WK_ERR) : '',
-    WK.claude_ready ? '' : 'Claude 대화 기록을 아직 다 읽지 않았거나 읽기가 꺼져 있습니다(--no-tokens). Claude 비용이 실제보다 작을 수 있습니다.']
+  var trouble = [WK_ERR ? '새 값 불러오기 실패: '+esc(WK_ERR) : '',
+    WK.claude_ready ? '' : 'Claude 대화 기록 읽기가 끝나지 않았거나 꺼져 있어(--no-tokens) Claude 금액이 실제보다 작을 수 있습니다.']
     .concat(WK_COLS.slice(1).map(function(c){
       var why = pcTrouble(src(c), c[0]), bad = src(c).bad_lines;
-      return why || bad ? c[1]+': '+esc(why)+(bad ? ' 형식이 달라 읽지 못한 줄 '+bad+'개는 집계에서 뺐습니다.' : '') : '';
+      return why || bad ? c[1]+': '+esc(why)+(bad ? ' 형식이 달라 못 읽은 줄 '+bad+'개 제외했습니다.' : '') : '';
     })).filter(Boolean);
   function sum(name, c, note){
     return tile(name, wkCost(c), '', wkNotes(c).concat(c.unread ? '<span class="bad">토큰 읽기 실패 '+c.unread+'건</span>' : '', note).filter(Boolean).join(', ') || days);
@@ -1773,12 +1773,12 @@ function wkHtml(){
     + (WK.rows.length || lost ? '<div class="dt-scroll" tabindex="0" role="region" aria-label="작업별 비용 표"><table class="tok-table dt-table pc-table wk-table" role="table"><thead><tr role="row">'
         + ['작업', '부른 봇'].concat(WK_COLS.map(function(c){ return c[1]; }), '합계').map(function(h){ return '<th role="columnheader">'+h+'</th>'; }).join('')
         + '</tr></thead><tbody role="rowgroup">'+(WK_ALL ? WK.rows : WK.rows.slice(0, WK_SHOW)).concat(lost || []).map(wkRow).join('')+'</tbody></table></div>'
-        : '<p class="hint">이 기간에 쓴 기록이 없습니다.</p>')
+        : '<p class="hint">이 기간 사용 기록 없음</p>')
     + (rest > 0 ? '<button class="btn sm ghost" type="button" data-wk-more aria-expanded="'+WK_ALL+'">'+(WK_ALL ? '접기' : '나머지 '+rest+'개 펼치기')+'</button>' : '')
     + '</div></section><div class="hint dt-foot">'
-    + '<p>작업은 Orca 작업공간 하나입니다. 작업공간에서 일하던 세션이 부른 것은 그 작업에 넣습니다. 봇이 작업공간 밖에서 쓴 것은 봇마다 "작업 없음"으로 모읍니다.</p>'
-    + '<p>추정은 누가 불렀는지를 시각이나 출처표로 미루어 이은 비용입니다. 합계에 들어 있습니다. 모름은 나눠 넣지 않습니다.</p>'
-    + '<p>각 상세의 비용을 작업별로 다시 묶은 것이라 다른 총액에 더하지 않습니다. Claude는 모든 계정 상세의 합이어서, 이 맥의 대화 기록만 세는 첫 화면의 비용과 다릅니다. 실제 청구액이 아닙니다.</p></div>';
+    + '<p>작업은 Orca 작업공간 단위입니다. 작업공간 세션이 부른 것은 그 작업에, 봇이 작업공간 밖에서 쓴 것은 봇별 "작업 없음"에 모읍니다.</p>'
+    + '<p>추정: 시각이나 출처표로 부른 이를 미루어 이은 비용(합계 포함), 모름은 분배 없음</p>'
+    + '<p>상세 비용의 작업별 재집계(다른 총액 합산 없음), Claude는 전 계정 상세 합이라 이 맥 대화 기록만 세는 첫 화면 비용과 다른 값, 실제 청구액 아님</p></div>';
 }
 function renderWk(){ setHtml(el('detail'), wkHtml()); tickAgo(); }
 // ── 계정 상세 (#/account/<라벨>) ─────────────────────────────────────
@@ -1860,7 +1860,7 @@ function splitBar(parts, other, peak, cls, x){
   var legend = rows.filter(function(r){ return Math.round(r.v) > 0; }).map(function(r){
     return '<span><i class="'+(r.ext ? 'ext' : '')+'" style="'+segStyle(r)+'"></i>'+esc(name(r))+' <b>'+Math.round(r.v)+'%</b></span>';
   }).join('');
-  if((other === null || other === undefined) && !rows.some(function(r){ return r.unknown; })) legend += '<span class="dim" title="세션 기록(훅) 시작 전 구간이거나, 끝난 창이 아직 없어 1%당 토큰을 계산하지 못합니다(7d 창은 첫 주).">그 외 모름</span>';
+  if((other === null || other === undefined) && !rows.some(function(r){ return r.unknown; })) legend += '<span class="dim" title="세션 기록(훅) 시작 전이거나 끝난 창이 아직 없어 1%당 토큰 계산 불가(7일 창은 첫 주)">그 외 모름</span>';
   return '<div class="split '+(cls||'')+'"><div class="split-bar">'+segs+'</div>'+(legend ? '<div class="split-lg">'+legend+'</div>' : '')+'</div>';
 }
 // 외부 서비스 계정 지정(cct svc-ls, 오프라인). 서비스마다 상단 버튼 하나. 토큰은 오지 않는다.
@@ -1888,15 +1888,15 @@ function servicesHtml(svc, accs, write){
         + (cur ? ' aria-current="true"' : '')+'>'+esc(a.label)+(cur ? ' <span class="mono">지금</span>' : '')+'</button>';
     }).join('');
     return '<details class="menu svc"><summary class="btn'+(warn ? ' warn' : '')+'" role="button" title="'
-      + esc(s.name+' 서비스가 쓸 계정을 고릅니다 (cct svc-use, 프로브 0회).'+(fb ? ' 429 때 cct 폴백 순서를 따릅니다.' : ''))+'">'
+      + esc(s.name+' 서비스 계정 지정(cct svc-use, 프로브 0회)'+(fb ? ', 429 때 cct 폴백 순서 적용' : ''))+'">'
       + esc(s.name)+': '+esc(svcLabelText(s))+(fb ? ' ↻' : '')+'</summary><div class="pop">'
-      + (warn ? '<p class="note">지정한 토큰이 지갑과 다릅니다(재발급 뒤 등). 다시 지정하세요.</p>' : '')
+      + (warn ? '<p class="note">지정 토큰 지갑 불일치(재발급 뒤 등), 재지정 필요</p>' : '')
       + (items || '<p class="note">지정할 계정이 없습니다.</p>')
       + '<div class="sep"></div><button class="mi" type="button" role="menuitemcheckbox" aria-checked="'+(fb ? 'true' : 'false')
       + '" data-act="svc-fb" data-svc="'+esc(s.name)+'" data-on="'+(fb ? '0' : '1')+'" data-needs-write'+dis+'>'
-      + (fb ? '✓ ' : '')+'429 때 폴백 순서 따르기 <span class="mono">cct 폴백</span></button>'
+      + (fb ? '✓ ' : '')+'429 때 폴백 순서 적용 <span class="mono">cct 폴백</span></button>'
       + '<button class="mi" type="button" data-act="svc-use" data-svc="'+esc(s.name)+'" data-l="" data-needs-write'+dis+'>지정 해제 <span class="mono">서비스 기본값</span></button>'
-      + '<p class="note">계정을 고르면 해당 서비스의 다음 호출부터 그 계정을 씁니다.'+(fb ? ' 429를 받으면 폴백 순서의 다음 계정으로 전환합니다.' : '')+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+      + '<p class="note">선택 시 서비스 다음 호출부터 적용'+(fb ? ', 429 때 폴백 순서 다음 계정 전환' : '')+(write ? '' : ', 편집 모드에서 변경 가능')+'</p>'
       + '</div></details>';
   }).join('');
 }
@@ -1911,10 +1911,10 @@ var ASK = null;                          // 확인창에서 묻는 전환 {label
 function switchTo(b, l, path){
   var px = PX && PX.installed && PX.epoch;
   ASK = {label: l, path: path};
-  el('use-title').textContent = l+' 계정으로 전환할까요?';
+  el('use-title').textContent = l+' 로 전환할까요?';
   el('use-text').textContent = px
-    ? '이 기기의 활성 계정과 전 기기 전역 계정을 함께 바꿉니다. 프록시를 거치는 런타임은 다음 요청부터 적용합니다. 서비스 지정 계정은 유지하고, 프롬프트 캐시는 새로 시작합니다.'
-    : '활성 계정으로 기록합니다. 새 셸은 이 계정을 바로 씁니다. 열린 터미널은 cct refresh 가 필요합니다.';
+    ? '이 기기 활성, 전 기기 전역 계정 동시 변경(프록시 경유 런타임은 다음 요청부터), 서비스 지정 계정 유지, 프롬프트 캐시 새로 시작'
+    : '활성 계정으로 기록, 새 셸 자동 적용, 열린 터미널은 cct refresh 필요';
   el('dlg-use').showModal();
 }
 // 갱신이나 다른 작업이 도는 중에 눌러도 버리지 않는다. 바로 "앞 작업 뒤 전환"을 보이고 끝나면 이어서 한다.
@@ -1938,10 +1938,10 @@ function useRun(l, path){
     impact(l);
     // 안내가 있으면 오래 띄운다. 끝났다는 말은 서버 응답 뒤인 여기서만 한다
     var extra = done.notes || [];
-    toast((done.message || ('활성 계정: '+l))+(extra.length ? ' - '+extra.join(', ') : ' - 열린 터미널에서는 cct refresh'), false, extra.length ? 9000 : 0);
+    toast((done.message || ('활성: '+l))+(extra.length ? ', '+extra.join(', ') : ', 열린 터미널은 cct refresh'), false, extra.length ? 9000 : 0);
   }).catch(function(e){
     var bad = SWT = {label: l, phase: 'fail', msg: e.message, unsure: true};
-    toast(l+' 계정 전환 실패: '+e.message, true);
+    toast(l+' 전환 실패: '+e.message, true);
     // 일부만 바뀌었거나 답만 끊겼을 수 있어 실제 상태를 다시 읽는다. 읽기 전에는 그대로라고 말하지 않는다
     return api('/api/state').then(function(st){ bad.unsure = false; accept(st); render(); }, function(){}).then(function(){ return load(); })
       .catch(function(){}).then(function(){ if(S) renderCards(); });
@@ -1999,15 +1999,15 @@ function proxyHtml(px, accs, write, now){
   }).join('');
   var dev = names.map(function(n){
     var st = proxyPeerState(peers[n], px, now);
-    return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(shown(n))+' - '+PX_STATE_TEXT[st]+'</p>';
+    return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(shown(n))+': '+PX_STATE_TEXT[st]+'</p>';
   }).join('');
   return '<details class="menu svc"><summary class="btn'+(down ? ' warn' : '')+'" role="button" title="'
-    + esc('전 기기 전역 계정을 고릅니다 (cct proxy use, 프로브 0회) - v'+px.version+(px.reason ? ', '+px.reason : ''))+'">'
+    + esc('전 기기 전역 계정 전환(cct proxy use, 프로브 0회), v'+px.version+(px.reason ? ', '+px.reason : ''))+'">'
     + '전역: '+esc(px.label || '-')+(down ? ' (프록시 응답 없음)' : '')+dots+'</summary><div class="pop">'
     + (items || '<p class="note">고를 계정이 없습니다.</p>')
     + (dev ? '<div class="sep"></div>'+dev : '')
     + proxyErrorsHtml(px.errors)
-    + '<p class="note">계정을 고르면 카드의 "이 계정으로 전환"과 같게 동작합니다. 이 기기의 활성 계정을 바꾸고, 프록시를 거치는 모든 기기의 런타임은 다음 요청부터 이 계정을 씁니다. 서비스 지정 계정은 유지합니다.'+(write ? '' : ' 편집 모드에서 바꿀 수 있습니다.')+'</p>'
+    + '<p class="note">카드 "이 계정으로 전환"과 동일: 이 기기 활성 계정 변경, 프록시 경유 전 기기 런타임은 다음 요청부터 적용, 서비스 지정 계정 유지'+(write ? '' : ', 편집 모드에서 변경 가능')+'</p>'
     + switchNotesHtml(LAST_SWITCH)
     + '</div></details>';
 }
@@ -2085,8 +2085,8 @@ function prefetch(l){
 function detStamp(){
   var n = NET[detPath(DET_LABEL, DET_ALL)] || {}, at = n.at;
   if(!DET || !at) return '';
-  if(DET_ERR) return '<span class="dt-meta bad">'+clock(at, true)+' 값 - 다시 확인하지 못했습니다</span>';
-  return Date.now() - at > 10e3 && n.wait ? '<span class="dt-meta">'+agoTag(at)+' 값 - 불러오는 중</span>' : '';
+  if(DET_ERR) return '<span class="dt-meta bad">'+clock(at, true)+' 값, 다시 불러오기 실패</span>';
+  return Date.now() - at > 10e3 && n.wait ? '<span class="dt-meta">'+agoTag(at)+' 값, 불러오는 중</span>' : '';
 }
 function tile(k, v, bar, d){
   return '<div class="dt-tile"><span class="k">'+k+'</span><span class="v">'+v+'</span>'+(bar||'')+'<span class="d">'+d+'</span></div>';
@@ -2112,14 +2112,14 @@ function detHead(a){
   return '<header class="topbar dt-top"><a class="dt-back" href="#">← 대시보드</a>'
     + '<div class="dt-acct">'+provLogo('claude')+'<h1>'+esc(l)+'</h1>'+badges+meta+detStamp()+'</div>'
     + '<div class="tctl"><button class="btn sm" data-act="check" data-l="'+esc(l)+'"'+dis+'>토큰 점검</button>'
-    + '<button class="btn sm" data-act="usage" data-l="'+esc(l)+'"'+dis+' title="사용률을 갱신합니다 (cct usage, 프로브라 사용량을 소비합니다).">갱신</button></div></header>';
+    + '<button class="btn sm" data-act="usage" data-l="'+esc(l)+'"'+dis+' title="사용률 프로브, 사용량 소비(cct usage)">갱신</button></div></header>';
 }
 function detTiles(a){
   var ins = DET ? DET.insights : {}, sum = DET ? DET.summary : null;
   var eta = ins && ins.eta_5h ? ms(ins.eta_5h) : null;
   var etaTile = eta
-    ? tile(detWinName()+' 도달 예상', mdhm(eta), '', '최근 조회 두 번의 속도 유지 시')
-    : tile(detWinName()+' 도달 예상', '-', '', '이 속도면 초기화 전에 닿지 않거나 조회 기록이 부족합니다.');
+    ? tile(detWinName()+' 도달 예상', mdhm(eta), '', '최근 2회 조회 속도 유지 시')
+    : tile(detWinName()+' 도달 예상', '-', '', '이 속도면 초기화 전 미도달이나 조회 기록 부족');
   return '<div class="dt-tiles">'
     + utilTile('5h', a && a.w5, false) + utilTile('7d', a && a.w7, true) + utilTile(WIN7F, a && a.wf, true)
     + etaTile + planTile(sum)
@@ -2133,7 +2133,7 @@ function planTile(sum){
   var form = '<form class="dt-plan"><span>월 구독료 $</span><input type="number" min="1" max="10000" step="1" value="'+(p.usd||'')+'" placeholder="미입력" aria-label="월 구독료(USD)">'
     + '<button class="btn sm" type="submit">저장</button></form>';
   return tile('이번 달 API 환산', usd(p.month_cost), '',
-    (p.usd ? '구독료 $'+p.usd.toLocaleString('en-US')+mult : '구독료를 입력하면 배수를 보여줍니다')
+    (p.usd ? '구독료 $'+p.usd.toLocaleString('en-US')+mult : '구독료 입력 시 배수 표시')
     + (sum ? '<br>최근 '+DET_DAYS+'일 요청 '+sum.requests+', 세션 '+sum.sessions : '') + form);
 }
 // 사용률 선 + 모델별 토큰 막대 + 외부 사용 음영 + 한도 도달 점
@@ -2247,7 +2247,7 @@ function detChart(){
     s += '<text x="'+X(k[0])+'" y="'+(Hh-7)+'" fill="var(--fg-dim)" font-size="10" text-anchor="middle">'+k[1]+'</text>';
   });
   if(!hist.some(function(h){ return h.at >= t0; }))
-    s += '<text class="dt-empty" x="'+(L+iw/2)+'" y="'+(T+18)+'" text-anchor="middle">이 기간에 사용률 조회 기록이 없습니다. 카드의 갱신이나 자동 갱신으로 쌓입니다.</text>';
+    s += '<text class="dt-empty" x="'+(L+iw/2)+'" y="'+(T+18)+'" text-anchor="middle">이 기간 사용률 조회 기록 없음(카드 갱신이나 자동 갱신으로 누적)</text>';
   s += '<rect class="dt-hit" x="'+L+'" y="'+T+'" width="'+iw+'" height="'+ih+'" fill="transparent"/>';
   function hatch(id, color){
     return '<pattern id="'+id+'" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
@@ -2261,16 +2261,16 @@ function detChart(){
     var r = host.querySelector('svg').getBoundingClientRect(), t = t0 + (e.clientX - r.left - L)/iw*(now-t0);
     var b = bk.filter(function(x){ return x.at*1000 <= t && t < x.at*1000 + bsec; })[0];
     var h = null; hist.forEach(function(x){ if(x.at <= t) h = x; });
-    var rows = '<b>'+mdhm(t)+'</b>'+(h ? ' - '+(d7 ? '7d ' : '5h ')+pct(h.u)+' <span class="hint">('+ago(h.at)+' 조회)</span>' : '');
+    var rows = '<b>'+mdhm(t)+'</b>'+(h ? ', '+(d7 ? '7d ' : '5h ')+pct(h.u)+' <span class="hint">('+ago(h.at)+' 조회)</span>' : '');
     if(b){
       var tp = DET_STACK === 'origin' ? (b.origins || {}) : b.models;
-      rows += '<br>'+Object.keys(tp).map(function(m){ return (DET_STACK === 'origin' ? esc(m) : modelName(m))+' '+fmtTok(tp[m]); }).join(', ')+' - '+usd(b.cost);
+      rows += '<br>'+Object.keys(tp).map(function(m){ return (DET_STACK === 'origin' ? esc(m) : modelName(m))+' '+fmtTok(tp[m]); }).join(', ')+', '+usd(b.cost);
     }
     var eb = b ? ext[b.at*1000] : ext[Math.floor(t/bsec)*bsec];
     if(eb){
       var es = (DET.ext_attr || {})[String((b ? b.at*1000 : Math.floor(t/bsec)*bsec)/1000)] || [];
       rows += '<br><span class="warn">외부 사용 추정 ≈ '+fmtTok(eb)+'</span> <span class="hint">'
-        + (es.length ? '- 장부 활동: '+es.map(esc).join(', ') : '(사용률 증가 중 이 맥 토큰으로 설명할 수 없는 몫, 장부 활동 없음 = 그 외)')+'</span>';
+        + (es.length ? '장부 활동: '+es.map(esc).join(', ') : '(사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫, 장부 활동 없음 = 그 외)')+'</span>';
     }
     tip.innerHTML = rows; tip.hidden = false;
     tip.style.left = Math.min(e.clientX+12, innerWidth-260)+'px'; tip.style.top = (e.clientY+12)+'px';
@@ -2300,20 +2300,20 @@ function moreRow(total, key, cols, rows){
   var rest = rows ? DET.summary.cost - rows.slice(0, DET_SHOW).reduce(function(t, r){ return t+r.cost; }, 0) : 0;
   var got = rows && DET_MORE[key] && rows.length < total;       // 펼쳤지만 나머지 줄이 아직 오는 중
   return '<tr class="dt-more"><td colspan="'+cols+'"><button class="btn sm ghost" type="button" data-more="'+key+'">'
-    + (got ? '<span class="spin"></span> 나머지 '+(total-rows.length)+'개 불러오는 중' : DET_MORE[key] ? '접기' : '나머지 '+(total-DET_SHOW)+'개 펼치기'+(rest > 0.005 ? ' ('+usd(rest)+')' : ''))+'</button></td></tr>';
+    + (got ? '<span class="spin"></span> 나머지 '+(total-rows.length)+'개 받는 중' : DET_MORE[key] ? '접기' : '나머지 '+(total-DET_SHOW)+'개 펼치기'+(rest > 0.005 ? ' ('+usd(rest)+')' : ''))+'</button></td></tr>';
 }
 // 지금 열린 5h 창을 어디서 썼는지. 지난 창은 아래 구간 표의 막대로 본다.
 function detOrigin(){
   var w = DET && (DET.windows || []).filter(function(x){ return x.active; })[0];
   var body;
-  if(!w || !(w.peak > 0)) body = '<p class="hint">지금 열린 '+detWinName()+' 창의 사용률 기록이 없습니다. 대화 중이거나 갱신하면 나타납니다.</p>';
+  if(!w || !(w.peak > 0)) body = '<p class="hint">지금 열린 '+detWinName()+' 창 사용률 기록 없음(대화 중이거나 갱신 시 표시)</p>';
   else body = splitBar(w.origin_pct, w.external_pct, w.peak, 'lg', {untracked: w.untracked_pct, est: w.origin_est, extSplit: w.ext_split})
     + (DET.insights && DET.insights.per_pct_basis === 'active'
-        ? '<p class="hint warn">끝난 '+detWinName()+' 창 기록이 아직 없어 그 외(웹, 앱 등)를 가를 수 없습니다. 기기별 몫은 기록 뒤 증가분을 토큰 비율로 나눈 값입니다.</p>' : '')
+        ? '<p class="hint warn">끝난 '+detWinName()+' 창 기록이 아직 없어 그 외(웹, 앱 등) 구분 불가, 기기별 몫은 기록 뒤 증가분의 토큰 비율 배분</p>' : '')
     + '<p class="hint">이 창 최고 '+Math.round(w.peak*100)+'%, 초기화 '+mdhm(w.reset*1000)
-    + (w.proxy_from ? ' - 실선 = 프록시 기록의 사용률 증가분을 그사이 끝난 요청의 실행 기기와 도구별로 배분한 값('+mdhm(w.proxy_from*1000)+'부터)' : '')
-    + ' - (추정) = '+(w.proxy_from ? '그 전 구간의 ' : '')+'이 맥 대화 기록 토큰을 1%당 토큰('+(DET.insights && DET.insights.tokens_per_pct ? fmtTok(DET.insights.tokens_per_pct) : '-')+')으로 나눈 추정 - 그 외 = 웹, 앱, 프록시 밖 실행</p>';
-  return '<section class="panel"><div class="p-head"><h3>지금 '+detWinName()+' 창 출처</h3><span class="hint">출처 = 실행한 기기(SSH로 조작한 기기가 아닙니다), (장부 추정) = 토큰 장부에 그 시간 활동이 있던 출처</span></div><div class="p-body">'+body+'</div></section>';
+    + (w.proxy_from ? ', 실선: 프록시 기록 사용률 증가분을 그사이 끝난 요청의 실행 기기, 도구에 배분('+mdhm(w.proxy_from*1000)+'부터)' : '')
+    + ', (추정): '+(w.proxy_from ? '그 전 구간의 ' : '')+'이 맥 대화 기록 토큰을 1%당 토큰('+(DET.insights && DET.insights.tokens_per_pct ? fmtTok(DET.insights.tokens_per_pct) : '-')+')으로 나눈 추정, 그 외: 웹, 앱, 프록시 밖</p>';
+  return '<section class="panel"><div class="p-head"><h3>지금 '+detWinName()+' 창 출처</h3><span class="hint">출처: 실행 기기(SSH 조작 기기 아님), (장부 추정): 그 시각 토큰 장부 활동 출처</span></div><div class="p-body">'+body+'</div></section>';
 }
 function detWindows(){
   var all = DET.windows.filter(function(w){ return w.requests || w.peak > 0; });
@@ -2327,8 +2327,8 @@ function detWindows(){
       + '<td class="dt-wsplit" data-k="출처">'+(w.peak > 0 ? splitBar(w.origin_pct, ext, w.peak, 'xs', {untracked: w.untracked_pct, est: w.origin_est, extSplit: w.ext_split}) : '<span class="dim">-</span>')+'</td>'
       + '<td data-k="API 환산">'+usd(w.cost)+'</td></tr>';
   }).join('');
-  return rows ? '<div class="dt-scroll" tabindex="0" role="region" aria-label="'+detWinName()+' 창 기록 표"><table class="tok-table dt-table"><thead><tr><th>창</th><th>최고</th><th>한도</th><th>세션</th><th>로컬 토큰</th><th>출처 (그 외 = 웹, 앱 등)</th><th>API 환산</th></tr></thead><tbody>'+rows+moreRow(all.length, 'win', 7)+'</tbody></table></div>'
-    : '<p class="hint">조회 기록이 없습니다. 카드에서 갱신하거나 자동 갱신을 켜면 쌓입니다.</p>';
+  return rows ? '<div class="dt-scroll" tabindex="0" role="region" aria-label="'+detWinName()+' 창 기록 표"><table class="tok-table dt-table"><thead><tr><th>창</th><th>최고</th><th>한도</th><th>세션</th><th>로컬 토큰</th><th>출처(그 외: 웹, 앱 등)</th><th>API 환산</th></tr></thead><tbody>'+rows+moreRow(all.length, 'win', 7)+'</tbody></table></div>'
+    : '<p class="hint">조회 기록 없음(카드 갱신이나 자동 갱신으로 누적)</p>';
 }
 function mixBar(models){
   var tot = 0; Object.keys(models).forEach(function(m){ tot += models[m]; });
@@ -2345,7 +2345,7 @@ function reqTable(sid){
     + '</tbody></table>';
 }
 function detSessions(){
-  if(!DET.sessions.length) return '<p class="hint">이 계정에 귀속된 세션이 아직 없습니다. 세션 훅을 설치한 뒤 <code>cct</code> 로 실행한 세션부터 집계합니다.</p>';
+  if(!DET.sessions.length) return '<p class="hint">귀속 세션 아직 없음(세션 훅 설치 뒤 <code>cct</code>로 실행한 세션부터 집계)</p>';
   var now = Date.now();
   return '<div class="dt-scroll" tabindex="0" role="region" aria-label="세션 표"><table class="tok-table dt-table dt-ses"><thead><tr><th>시작</th><th>출처</th><th>작업</th><th>시간</th><th>모델</th><th>요청</th><th>입력</th><th>출력</th><th>캐시 읽기</th><th>API 환산</th><th>한도 오류</th></tr></thead><tbody>'
     + moreRows(DET.sessions, 'ses').map(function(s){
@@ -2354,7 +2354,7 @@ function detSessions(){
       return '<tr class="dt-row'+(open?' open':'')+'" data-sid="'+esc(s.session)+'"><td class="tm"><span class="caret">▸</span> '+mdhm(s.start*1000)
         + ' <span class="dim">'+esc(s.session.slice(0,8))+'</span></td>'
         + '<td class="dt-org" data-k="출처"><span class="org-dot" style="background:'+originColor(s.origin||ORIGIN_UNKNOWN)+'"></span>'+esc(s.origin||ORIGIN_UNKNOWN)
-        + (s.via ? ' <span class="dim" title="세션 훅이 읽은 SSH_CONNECTION 값입니다. SSH 셸에서 실행한 데몬(Orca 등)이 물려받은 값일 수도 있습니다.">SSH 표시 '+esc(s.via)+'</span>' : '')+'</td>'
+        + (s.via ? ' <span class="dim" title="세션 훅이 읽은 SSH_CONNECTION, SSH 셸에서 띄운 데몬(Orca 등)이 물려받은 값일 수 있음">SSH 표시 '+esc(s.via)+'</span>' : '')+'</td>'
         + '<td class="dt-task">'+(s.title ? '<b>'+esc(s.title)+'</b>' : '')
         + '<span class="tm dim">'+esc(s.project)+(s.task ? ', '+esc(s.task) : '')+(s.branch ? ', '+esc(s.branch) : '')
         + (s.bot ? ', 부른 봇 '+esc(s.bot) : '')+'</span></td>'
@@ -2375,8 +2375,8 @@ function callerTxt(list, word){
   return txt.length ? (word || '부른 봇 ')+txt.join(', ')+(names.length > 3 ? ' 외 '+(names.length-3) : '') : '';
 }
 function projSub(r){
-  if(Object.keys(r.grades || {}).length) return [gradeTxt(r.grades), callerTxt(r.callers || [])].filter(Boolean).join(' / ');
-  return [r.task].concat((r.bots || []).length ? ['부른 봇 '+r.bots.join(', ')] : []).filter(Boolean).join(' / ');
+  if(Object.keys(r.grades || {}).length) return [gradeTxt(r.grades), callerTxt(r.callers || [])].filter(Boolean).join(', ');
+  return [r.task].concat((r.bots || []).length ? ['부른 봇 '+r.bots.join(', ')] : []).filter(Boolean).join(', ');
 }
 function detProjects(){
   var all = DET.projects, rest = all.length - HB_SHOW;
@@ -2398,8 +2398,8 @@ function detInsights(){
   var ins = DET.insights, top = DET.top_cache;
   var hits = DET.windows.filter(function(w){ return w.hit_at; }).map(function(w){ return mdhm(w.hit_at*1000); });
   function card(k, v, d){ return '<div class="dt-card"><span class="k">'+k+'</span><span class="v">'+v+'</span><span class="d">'+d+'</span></div>'; }
-  return card(detWinName()+' 창 1%당 토큰', ins.tokens_per_pct ? '≈ '+fmtTok(ins.tokens_per_pct) : '-', '로컬 사용이 있는 창 중 외부 사용이 가장 적은 창 기준, 캐시 읽기 포함')
-    + card('외부 사용 비율', ins.external_share===null ? '-' : pct(ins.external_share), '끝난 '+detWinName()+' 창 사용률 중 이 맥 토큰으로 설명할 수 없는 몫 (웹, 앱, 다른 PC)')
+  return card(detWinName()+' 창 1%당 토큰', ins.tokens_per_pct ? '≈ '+fmtTok(ins.tokens_per_pct) : '-', '로컬 사용 창 중 외부 사용 최소 창 기준, 캐시 읽기 포함')
+    + card('외부 사용 비율', ins.external_share===null ? '-' : pct(ins.external_share), '끝난 '+detWinName()+' 창 사용률 중 이 맥 토큰으로 설명 안 된 몫(웹, 앱, 다른 PC)')
     + card('캐시 읽기 비중', ins.cache_read_share===null ? '-' : pct(ins.cache_read_share), top ? '최대 세션 '+esc(top.session.slice(0,8))+' '+fmtTok(top.cache_read) : '세션 없음')
     + card('한도 도달', ins.limit_hits+'회', hits.length ? hits.slice(0,3).join(', ') : '최근 '+DET_DAYS+'일 없음');
 }
@@ -2414,12 +2414,12 @@ function renderDetail(){
   var seg = '<span class="dt-seg"><button class="btn sm'+(DET_RANGE===24?' on':'')+'" data-range="24">24시간</button>'
           + '<button class="btn sm'+(DET_RANGE===168?' on':'')+'" data-range="168">7일</button></span>';
   var fresh = setHtml(host, detHead(a) + detTiles(a) + (est ? '<p class="hint dt-foot">'+est+'</p>' : '') + detOrigin()
-    + '<section class="panel"><div class="p-head"><h3>사용률과 토큰 타임라인</h3><span class="hint">선 = '+detWinName()+' 사용률(조회 시점), 막대 = 이 맥에서 '+esc(DET_LABEL)+' 계정으로 쓴 토큰(15분), 빗금 = 사용률 증가 중 이 맥 토큰으로 설명할 수 없는 몫(토큰 환산 추정)</span>'+seg+'</div>'
+    + '<section class="panel"><div class="p-head"><h3>사용률과 토큰 타임라인</h3><span class="hint">선: '+detWinName()+' 사용률(조회 시점), 막대: 이 맥 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분), 빗금 = 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
     + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'
-    + '<section class="panel"><div class="p-head"><h3>'+detWinName()+' 창 기록</h3><span class="hint">초기화 시각마다 끊은 창, 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
-    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+' 계정으로 실행한 세션입니다. 대화 내용은 표시하지 않습니다. 누르면 요청 단위로 펼칩니다.</span>'
-    + '<label class="swlabel dt-titles" title="Claude Code가 붙인 세션 제목(대화 요약 한 줄)을 보여줍니다."><input type="checkbox" data-titles'+(DET.show_titles ? ' checked' : '')+'><span>세션 제목 보기</span></label></div><div class="p-body">'+detSessions()+'</div></section>'
+    + '<section class="panel"><div class="p-head"><h3>'+detWinName()+' 창 기록</h3><span class="hint">초기화마다 끊은 창, 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
+    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+'(으)로 실행된 세션, 누르면 요청별 펼치기(대화 내용 미표시)</span>'
+    + '<label class="swlabel dt-titles" title="Claude Code가 붙인 대화 요약 한 줄 표시"><input type="checkbox" data-titles'+(DET.show_titles ? ' checked' : '')+'><span>세션 제목 보기</span></label></div><div class="p-body">'+detSessions()+'</div></section>'
     + '<div class="cols dt-cols"><section class="panel"><div class="p-head"><h3>출처</h3><span class="hint">최근 '+DET_DAYS+'일, API 환산</span></div><div class="p-body">'
     + hbars(DET.origins || [], function(r){ return r.origin; }, function(r){ return originColor(r.origin); }) + '</div></section>'
     + '<section class="panel"><div class="p-head"><h3>모델별</h3><span class="hint">최근 '+DET_DAYS+'일, API 환산</span></div><div class="p-body">'
@@ -2427,8 +2427,8 @@ function renderDetail(){
     + '<section class="panel"><div class="p-head"><h3>프로젝트별</h3><span class="hint">최근 '+DET_DAYS+'일, API 환산</span></div><div class="p-body">'
     + detProjects() + '</div></section></div>'
     + '<section class="panel"><div class="p-head"><h3>분석</h3><span class="hint">최근 '+DET_DAYS+'일, 추정치</span></div><div class="p-body dt-cards">'+detInsights()+'</div></section>'
-    + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+' - ' : '세션 기록 없음 (훅 미설치) - ')
-    + '이 맥 대화 기록(<code>cct</code> 로 실행한 세션)과 로컬 프록시 기록(다른 기기와 도구 포함)은 계정별로 나뉩니다. 웹, 앱 등 프록시 밖 사용은 사용률 선과 외부 사용 추정으로만 보입니다.</p>');
+    + '<p class="hint dt-foot">'+(DET.tracking_since ? '세션 기록 시작 '+mdhm(DET.tracking_since*1000)+', ' : '세션 기록 없음(훅 미설치), ')
+    + '이 맥 대화 기록(<code>cct</code> 실행)과 로컬 프록시 기록(다른 기기, 도구 포함)은 계정별 분류, 프록시 밖(웹, 앱 등)은 사용률 선과 외부 사용 추정으로만 표시</p>');
   tickAgo();
   if(fresh || DET_DRAWN !== DET){ DET_DRAWN = DET; detChart(); }
 }
@@ -2470,14 +2470,14 @@ el('detail').addEventListener('change', function(e){
   if(!t.matches || !t.matches('input[data-titles]')) return;
   var on = t.checked;
   api('/api/settings', {show_titles: on})
-    .then(function(){ toast(on ? '세션 제목 표시 - Claude Code가 붙인 요약 한 줄' : '세션 제목 표시 해제'); return loadDetail(); })
+    .then(function(){ toast(on ? '세션 제목 표시(Claude Code 요약 한 줄)' : '세션 제목 끄기'); return loadDetail(); })
     .catch(function(err){ t.checked = !on; toast('설정 저장 실패: '+err.message, true); });
 });
 el('detail').addEventListener('submit', function(e){
   if(!e.target.classList.contains('dt-plan')) return;
   e.preventDefault();
   var raw = e.target.querySelector('input').value.trim(), v = raw==='' ? null : +raw;
-  if(v!==null && !(v>0 && v<=10000)){ toast('구독료는 1-10000 사이의 숫자로 입력하세요.', true); return; }
+  if(v!==null && !(v>0 && v<=10000)){ toast('구독료는 1-10000 사이 숫자', true); return; }
   var l = DET_LABEL;
   document.activeElement.blur();
   api('/api/settings', {plan_usd: {label: l, usd: v}})
@@ -2539,13 +2539,13 @@ el('fb-save').addEventListener('click', function(){
   }).filter(Boolean);
   if(!fbCanSave(labels.length, writeOn())) return;
   fbInflight(this, api('/api/fallback/order', {labels: labels}))
-    .then(function(r){ fbRender(r.fallback); toast('폴백 순서 저장 완료. 실행 중인 세션은 다음 429 때부터 적용합니다.'); })
+    .then(function(r){ fbRender(r.fallback); toast('폴백 순서 저장(실행 중 세션은 다음 429부터)'); })
     .catch(function(e){ toast('폴백 순서 저장 실패: '+e.message, true); });
 });
 el('fb-reset').addEventListener('click', function(){
   if(!writeOn()) return;
   fbInflight(this, api('/api/fallback/order', {reset: true}))
-    .then(function(r){ fbRender(r.fallback); toast('폴백 순서 되돌리기 완료 (이름순 전체 포함)'); })
+    .then(function(r){ fbRender(r.fallback); toast('이름순 전체 포함 복원 완료'); })
     .catch(function(e){ toast('폴백 순서 되돌리기 실패: '+e.message, true); });
 });
 // 카드 순서 창
@@ -2562,9 +2562,9 @@ el('co-list').addEventListener('click', function(e){
 });
 el('co-save').addEventListener('click', function(){
   var labels = Array.prototype.map.call(el('co-list').querySelectorAll('li.fb-row'), function(li){ return li.getAttribute('data-l'); });
-  coSend(this, {labels: labels}, '카드 순서 저장 완료');
+  coSend(this, {labels: labels}, '카드 순서 저장');
 });
-el('co-reset').addEventListener('click', function(){ coSend(this, {reset: true}, '카드 순서 되돌리기 완료 (기본 순서)'); });
+el('co-reset').addEventListener('click', function(){ coSend(this, {reset: true}, '카드 기본 순서 복원 완료'); });
 // 강제 전환 창
 el('sw-cancel').addEventListener('click', function(){ el('dlg-switch').close(); });
 el('sw-list').addEventListener('change', swSync);
