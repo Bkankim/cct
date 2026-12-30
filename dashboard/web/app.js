@@ -2270,7 +2270,7 @@ function detChart(){
     if(eb){
       var es = (DET.ext_attr || {})[String((b ? b.at*1000 : Math.floor(t/bsec)*bsec)/1000)] || [];
       rows += '<br><span class="warn">외부 사용 추정 ≈ '+fmtTok(eb)+'</span> <span class="hint">'
-        + (es.length ? '장부 활동: '+es.map(esc).join(', ') : '(사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫, 장부 활동 없음 = 그 외)')+'</span>';
+        + (es.length ? '장부 활동: '+es.map(esc).join(', ') : '(사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫, 장부 활동 없음: 그 외)')+'</span>';
     }
     tip.innerHTML = rows; tip.hidden = false;
     tip.style.left = Math.min(e.clientX+12, innerWidth-260)+'px'; tip.style.top = (e.clientY+12)+'px';
@@ -2414,7 +2414,7 @@ function renderDetail(){
   var seg = '<span class="dt-seg"><button class="btn sm'+(DET_RANGE===24?' on':'')+'" data-range="24">24시간</button>'
           + '<button class="btn sm'+(DET_RANGE===168?' on':'')+'" data-range="168">7일</button></span>';
   var fresh = setHtml(host, detHead(a) + detTiles(a) + (est ? '<p class="hint dt-foot">'+est+'</p>' : '') + detOrigin()
-    + '<section class="panel"><div class="p-head"><h3>사용률과 토큰 타임라인</h3><span class="hint">선: '+detWinName()+' 사용률(조회 시점), 막대: 이 맥 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분), 빗금 = 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
+    + '<section class="panel"><div class="p-head"><h3>사용률과 토큰 타임라인</h3><span class="hint">선: '+detWinName()+' 사용률(조회 시점), 막대: 이 맥 '+esc(DET_LABEL)+'(으)로 쓴 토큰(15분), 빗금: 사용률 증가 중 이 맥 토큰으로 설명 안 되는 몫(토큰 환산 추정)</span>'+seg+'</div>'
     + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'
     + '<section class="panel"><div class="p-head"><h3>'+detWinName()+' 창 기록</h3><span class="hint">초기화마다 끊은 창, 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
