@@ -59,7 +59,14 @@
   - `cct proxy state [--json]`: 상태 파일과 `/_cct/status`(기기별 마지막 접속, 적용 버전) 출력(토큰 없음, 무응답 시 `"proxy":"down"`)
   - `cct proxy pair <기기> --master <URL> --out <파일>`: 기기 키와 client_key 생성 뒤 원격 설정 JSON 전체를 `--out`(mode `600`, 기존 파일 거부)에 기록(화면 미출력), 마스터 `<지갑>.fallback/proxy-devices`에 `기기<TAB>sha256(키)<TAB>만든 시각` 기록(동명 기기 교체)
   - `cct proxy unpair <기기>`, `cct proxy devices [--json]`: 등록 기기 해제와 목록 조회
-  - `cct proxy install`, `cct proxy uninstall`: macOS `~/Library/LaunchAgents/com.cct.proxy.plist`(RunAtLoad, KeepAlive, 로그 `~/Library/Logs/cct-proxy.log`), Linux `~/.config/systemd/user/cct-proxy.service`(Restart=always) 관리, 설치 시점 `command -v uv` 절대 경로(미발견 시 rc 1), `~/.claude/cct-proxy.py` 절대 경로, `serve --config <CCT_PROXY_CONFIG 절대 경로>` 사용(대시보드 `--proxy-config`, 기본 `~/.claude/cct-proxy.json`을 `CCT_PROXY_CONFIG`로 전달), 설정 없으면 마스터 설정 생성, `uninstall`은 서비스 중지, plist와 unit 삭제, 설정 `.bak` 보관, 테일넷 노출(`tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782`, 해제 `tailscale serve --tcp=8782 off`만)은 안내만 출력, 테스트는 `CCT_PROXY_LAUNCHCTL`, `CCT_PROXY_SYSTEMCTL` 대체
+  - `cct proxy install`, `cct proxy uninstall`:
+    - macOS `~/Library/LaunchAgents/com.cct.proxy.plist`(RunAtLoad, KeepAlive, 로그 `~/Library/Logs/cct-proxy.log`)
+    - Linux `~/.config/systemd/user/cct-proxy.service`(Restart=always) 관리
+    - 설치 시점 `command -v uv` 절대 경로(미발견 시 rc 1), `~/.claude/cct-proxy.py` 절대 경로, `serve --config <CCT_PROXY_CONFIG 절대 경로>` 사용(대시보드 `--proxy-config`, 기본 `~/.claude/cct-proxy.json`을 `CCT_PROXY_CONFIG`로 전달)
+    - 설정 없으면 마스터 설정 생성
+    - `uninstall`은 서비스 중지, plist와 unit 삭제, 설정 `.bak` 보관
+    - 테일넷 노출(`tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782`, 해제 `tailscale serve --tcp=8782 off`만)은 안내만 출력
+    - 테스트는 `CCT_PROXY_LAUNCHCTL`, `CCT_PROXY_SYSTEMCTL` 대체
   - `proxy` 예약어: `cct.sh` `_cct_reserved_label`(183~185행), `dashboard/server.py`, `dashboard/web/app.js` `RESERVED` 동시 수정(저장소 테스트에 `proxy` 라벨 없음 확인)
 - **내부 입구**: `cct-fallback.sh` `case "$sub"`(19~25행), 머리 주석(토큰 출력 규칙 `proxy-snapshot` 추가), `cct.sh` `_cct_fb_main`(2966행) 수정
   - `proxy-snapshot`: 폴백 잠금 내 상태 파일(없으면 생성), 순서, 지갑, 막힘을 JSON 한 줄 출력(`{"epoch","version","label","label_since","updated","reason","order":[포함 라벨, 순서대로],"tokens":{지갑 전체 라벨: 토큰},"fp":{라벨: 지문},"blocked":{라벨: 해제 epoch, 0=무기한}}`), 수동 전환과 통과 모드용으로 폴백 제외 라벨 포함, `[A-Za-z0-9_.-]` 외 토큰 라벨 제외, 마스터 프로세스 파이프 전용
@@ -117,7 +124,17 @@
 - **요청과 응답 재구성**: 본문(Content-Length, chunked) 전량 읽기, 홉별 헤더(`connection`과 지목 헤더, `keep-alive`, `transfer-encoding`, `te`, `trailer`, `upgrade`, `proxy-*`, `host`) 제거 후 `host`를 upstream으로 교체, 본문 있으면 `Content-Length` 재부착(chunked 요청 길이 변환), `Accept-Encoding`은 클라이언트 gzip 허용 시 usage 읽기용 `gzip`, 아니면 `identity`, 응답도 홉별과 `Connection` 지목 헤더 제거 후 `Content-Length`, `Transfer-Encoding` 재부착
 - **응답 전달**: 상태 수신 뒤 429 우선 판정, 아니면 상태와 헤더 전송, upstream `Content-Length`는 그대로, 없으면 chunked 재포장(HEAD, 204, 304 무본문), 본문은 `read1(65536)` 무버퍼 flush, 클라이언트 단절 시 upstream 닫기
 - **계정 결정과 upstream 401**: 로컬 429 override((epoch, version) 결속)는 마스터 (epoch, version) 일치 시만 사용, 아니면 마스터 라벨, upstream 401은 자동 전환 없이 기록 후 그대로 반환
-- **프록시 기록(`~/.claude/cct-proxy-log.jsonl`)**: mode `600`, 20MB 초과 시 `.1` 1세대 회전(5MB는 하루 만에 돌아 원인 추적 불가), 필드 `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","cw1h","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode","client","sid","parent","err"}`, `sid`(`x-claude-code-session-id`), `parent`(base URL `/_cct/from/<세션 ID>/…`, 앞부분 제거 후 upstream 미전송, 2026-12-29)는 UUID 형식만 기록, `path`는 쿼리 제외, `rid`는 upstream `request-id`(`[A-Za-z0-9_-]{1,80}`), `fp`는 토큰 sha256 앞 12자, usage는 `zlib.decompressobj` 스트림 해제로 추출(원본 바이트 전달), SSE는 줄 버퍼로 이벤트 모아 `message_start`의 `message.usage`(입력, 캐시)와 `message_delta`의 `usage`(출력, 누적 덮어쓰기), 비스트림 JSON은 끝 `usage`, 사용률은 `anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}` 헤더(토큰, 본문, 프롬프트, 쿼리 미기록)
+- **프록시 기록(`~/.claude/cct-proxy-log.jsonl`)**:
+  - mode `600`, 20MB 초과 시 `.1` 1세대 회전(5MB는 하루 만에 돌아 원인 추적 불가)
+  - 필드 `{"ts","label","fp","device","path","rid","model","status","dur_ms","in","out","cr","cw","cw1h","u5h","u7d","s5h","s7d","r5h","r7d","retry_from","mode","client","sid","parent","err"}`
+  - `sid`(`x-claude-code-session-id`), `parent`(base URL `/_cct/from/<세션 ID>/…`, 앞부분 제거 후 upstream 미전송, 2026-12-29)는 UUID 형식만 기록
+  - `path`는 쿼리 제외
+  - `rid`는 upstream `request-id`(`[A-Za-z0-9_-]{1,80}`)
+  - `fp`는 토큰 sha256 앞 12자
+  - usage는 `zlib.decompressobj` 스트림 해제로 추출(원본 바이트 전달)
+  - SSE는 줄 버퍼로 이벤트 모아 `message_start`의 `message.usage`(입력, 캐시)와 `message_delta`의 `usage`(출력, 누적 덮어쓰기)
+  - 비스트림 JSON은 끝 `usage`
+  - 사용률은 `anthropic-ratelimit-unified-{5h,7d}-{utilization,status,reset}` 헤더(토큰, 본문, 프롬프트, 쿼리 미기록)
 - **원격 전송**: 로컬 기록, 마스터 연결 시 batch 전송(메모리 버퍼 2,000줄, 초과 시 오래된 줄 폐기해 대시보드 귀속 누락)
 
 ## 3. 대시보드
