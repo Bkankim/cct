@@ -390,7 +390,8 @@ function diagLine(d){
 
 function checkWord(a){
   if(!a.check) return ['', '미확인'];
-  return a.check.res==='valid' ? ['ok','유효'] : a.check.res==='invalid' ? ['bad','무효'] : ['warn','토큰 없음'];
+  // unknown: 한도, 과부하, 연결 실패로 답을 못 받은 것. 토큰이 없는 것(missing)과 다르다
+  return {valid: ['ok','유효'], invalid: ['bad','무효'], missing: ['warn','토큰 없음']}[a.check.res] || ['warn','확인 못 함'];
 }
 // 토큰이 거부된 응답(401, token_invalid)만 무효다. 403 은 모델별 권한일 수 있고, 과부하나 연결 실패는 토큰 탓이 아니다.
 // 조회 실패·토큰 무효 이름. 카드 배지와 숨긴 계정 줄이 같이 쓴다. 없으면 ''.
@@ -409,7 +410,7 @@ function cardMenu(a){
   var dis = a.token ? '' : ' disabled';
   return '<details class="menu"><summary class="btn sm icon" title="계정 메뉴" aria-label="계정 메뉴" role="button">&#8943;</summary>'
     + '<div class="pop">'
-    + '<button class="mi" type="button" data-act="check" data-l="'+esc(a.label)+'"'+dis+'>토큰 점검 <span class="mono">cct check</span></button>'
+    + '<button class="mi" type="button" data-act="check" data-l="'+esc(a.label)+'"'+dis+'>토큰 점검 <span class="mono">cct usage</span></button>'
     + '<button class="mi" type="button" data-act="copy" data-l="'+esc(a.label)+'">명령 복사 <span class="mono">cct '+esc(a.label)+'</span></button>'
     + '<div class="sep write-only"></div>'
     + (canForce(a) ? '<button class="mi write-only" type="button" data-act="fb-force" data-l="'+esc(a.label)+'" title="실행 중 세션을 이 계정으로 전환">강제 전환</button>' : '')
@@ -2008,7 +2009,7 @@ function proxyHtml(px, accs, write, now){
     return '<p class="note pxrow"><span class="pxdot '+st+'" aria-hidden="true"></span>'+esc(shown(n))+': '+PX_STATE_TEXT[st]+'</p>';
   }).join('');
   return '<details class="menu svc"><summary class="btn'+(down ? ' warn' : '')+'" role="button" title="'
-    + esc('전 기기 전역 계정 전환(cct proxy use, 프로브 0회), v'+px.version+(px.reason ? ', '+px.reason : ''))+'">'
+    + esc('전 기기 전역 계정 전환(cct use, 프로브 0회), v'+px.version+(px.reason ? ', '+px.reason : ''))+'">'
     + '전역: '+esc(px.label || '-')+(down ? ' (프록시 응답 없음)' : '')+dots+'</summary><div class="pop">'
     + (items || '<p class="note">고를 계정이 없습니다.</p>')
     + (dev ? '<div class="sep"></div>'+dev : '')
@@ -2598,7 +2599,7 @@ if(window.__cctTest){
   window.__cctTest.workHtml = function(c){ WK = c.data; WK_ERR = c.err || ''; WK_ALL = !!c.all; WK_DAYS = c.data ? c.data.days : 7; return wkHtml(); };
   window.__cctTest.callsCard = function(sums, card, stale){ PC_SUMS = sums; PC_STALE = !!stale; return provCard(card); };
   window.__cctTest.hiddenStrip = hiddenStrip; window.__cctTest.diagLine = diagLine; window.__cctTest.activeFirst = activeFirst;
-  window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu;
+  window.__cctTest.costNums = costNums; window.__cctTest.cardDropSpot = cardDropSpot; window.__cctTest.cardMenu = cardMenu; window.__cctTest.detHead = function(a){ DET_LABEL = a.label; DET = null; return detHead(a); };
   window.__cctTest.cardOrderList = cardOrderList; window.__cctTest.splitBar = splitBar;
   window.__cctTest.detailHtml = function(det){ DET = det; DET_LABEL = 'main'; return {insights: detInsights(), windows: detWindows(), sessions: detSessions(), tiles: detTiles(null)}; };
   window.__cctTest.usd = usd; window.__cctTest.extBuckets = extBuckets; window.__cctTest.projectsHtml = function(det, more){ DET = det; DET_MORE = {proj: more}; return detProjects(); }; window.__cctTest.cardOrderAfterMove = cardOrderAfterMove;

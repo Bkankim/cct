@@ -137,6 +137,11 @@ if(process.argv[4] === 'order'){
   process.stdout.write(JSON.stringify({ shown: T.activeFirst(v.accounts).map(a => a.label), saved: v.accounts.map(a => a.label) }));
   process.exit(0);
 }
+// 상세 머리글: {라벨: HTML}
+if(process.argv[4] === 'dethead'){
+  process.stdout.write(JSON.stringify(Object.fromEntries(v.accounts.map(a => [a.label, T.detHead(a)]))));
+  process.exit(0);
+}
 // 숨김 모드: {hidden: 숨김 라벨, strip: 접힌 줄 HTML, menus: {라벨: ⋯ 메뉴 HTML}}
 if(process.argv[4] === 'hidden'){
   const hid = v.accounts.filter(a => a.hidden);

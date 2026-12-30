@@ -56,30 +56,25 @@ cct personal                  # switch to the personal account
 | `cct [claude args...]` | Launch active label, or `CCT_DEFAULT_LABEL` (default `main`) if unset |
 | `cct <label> [claude args...]` | Launch named account, forwarding all Claude args |
 | `cct run <label> [claude args...]` | Launch reserved label like `rm` without conflict |
-| `cct use <label>` | Switch active label without launching claude (on proxy master, also switches global account on all machines and running helper sessions, rejecting blocked accounts) |
+| `cct use <label>` | Switch active label without launching claude (on proxy master, also switches global account on all machines and running helper sessions, rejecting blocked accounts, with `CCT_STICKY=0` a master switches only the global account) |
 | `cct active` | Show current active label |
 | `cct refresh` | Apply active-label change from another terminal to this shell |
 | `cct off` | Clear active state and cct auth vars in this shell |
-| `cct ls`, `cct list` | List registered accounts (no tokens shown) |
+| `cct ls` | List registered accounts (no tokens shown) |
 | `cct add <label>` | Register or replace setup-token (hidden input) |
 | `cct rm <label> [--force]` | Delete account after `[y/N]` prompt |
 | `cct rename <old> <new>` | Rename label, keeping token |
 | `cct status` | Show wallet path, mode, account count, active and default labels, Claude version (offline) |
 | `cct doctor` | Check wallet, permissions, backup, lock, shell as `PASS/WARN/FAIL` (offline) |
-| `cct check [label]` | Validate tokens with a real call |
-| `cct fp [label]`, `cct who [label]` | Check duplicate accounts via real-call fingerprints |
-| `cct usage [--json] [label\|--all]` | Query 5h, 7d, 7f utilization and reset times (probe ~33 tokens, `--json` prints one NDJSON line per label) |
-| `cct label-of < token` | Print matching wallet label for stdin token only (offline, for outside service attribution) |
+| `cct usage [--json] [label\|--all]` | Query 5h, 7d, 7f utilization, reset times, and rejected tokens (401) (probe ~33 tokens). `--all` marks labels sharing both organization and 7d reset time as duplicate accounts, `--json` prints one NDJSON line per label |
 | `cct svc-use <service> <label\|--clear>` | Assign or clear outside service account (offline, `auth/` convention in [Service account assignment](#service-account-assignment)) |
 | `cct svc-ls [--json]` | List assignable services, label, state (`ok`, `unmatched`, `unset`), 429 fallback status (offline) |
 | `cct svc-fallback <service> on\|off` | Turn outside service 429 fallback on or off (offline, off by default) |
-| `cct svc-429 <service> <label> <epoch>` | Handle service 429 report, switching to next account if enabled and in current assignment (1 probe) |
 | `cct fallback [--json]` | Show fallback order (included, excluded, blocked with release time) and running cct sessions (offline) |
 | `cct fallback order <label>... \| --reset` | Include only listed labels in order, exclude rest (`--reset` includes all alphabetically) |
 | `cct fallback switch <label> <run-id>... \| --all` | Force running sessions onto account (breaks prompt cache reuse) |
 | `cct fallback unblock <label>` | Clear account block |
 | `cct proxy [state [--json]]` | Show local proxy and global account state (optional, offline) |
-| `cct proxy use <label>` | Same as `cct use` (writes global state even without proxy config, skips only the active label if `CCT_STICKY=0`) |
 | `cct proxy pair <machine> --master <URL> --out <file>`, `unpair <machine>`, `devices [--json]` | Issue, revoke, and list remote machine keys |
 | `cct proxy install`, `uninstall` | Register or remove proxy service (macOS launchd, Linux systemd user) |
 | `cct proxy restart` | Hand over proxy to new code without dropping in-flight requests (macOS, Linux) |
@@ -93,8 +88,8 @@ Labels match `[a-z0-9_][a-z0-9_]*` (lowercase ASCII, digits, underscores), and s
 Default exit codes (except below):
 
 - `0`: Success
-- `1`: Runtime failure (missing account or token, canceled, save failed, invalid token, blocked account on `fallback switch`, inactive run)
-- `2`: Usage or label-format error (including unknown or duplicate labels in `fallback order`)
+- `1`: Runtime failure (missing account or token, canceled, save failed, blocked account on `fallback switch`, inactive run)
+- `2`: Usage or label-format error (including unknown or duplicate labels in `fallback order`), or a removed command (`check`, `fp`, `who`, `list`, `proxy use`)
 
 Command exceptions:
 
@@ -102,13 +97,10 @@ Command exceptions:
 |---|---|
 | `cct`, `cct <label>`, `cct run` | claude's own exit code |
 | `cct doctor` | `1` when any FAIL exists |
-| `cct check` | `2` when token missing or 0 accounts, `1` if any label fails in all-label mode |
-| `cct fp`, `cct who`, `cct usage` | `0` (missing token or failed probe reported in output only) |
-| `cct label-of` | `1` on no match (missing or empty wallet included), `3` on unreadable wallet (symlink or non-regular file) |
+| `cct usage` | `0` even for a missing token, rejected token, or failed probe (check `state` in `--json`: `ok`, `no_token`, `token_invalid`, `no_response`) |
 | `cct svc-use` | `1` on failure (missing token, missing `auth/`, symlink, write or fallback lock error) |
 | `cct svc-fallback` | `1` on failure (same as `cct svc-use`, including non-regular target) |
-| `cct svc-429` | `0` when handled (switched, stayed, off, ignored), `1` on failure (wallet read, lock, block write, token or assignment write error) |
-| `cct use`, `cct proxy use` | `0` when that account is already global, `1` on failure (missing token, blocked account on master, lock or write error, `CCT_STICKY=0` on `cct use`) |
+| `cct use` | `0` when that account is already global, `1` on failure (missing token, blocked account on master, lock or write error, `CCT_STICKY=0` on a non-master machine) |
 | `cct proxy pair`, `unpair`, `install` | `1` if `--out` exists (`pair`), unknown machine (`unpair`), or uv missing or service install failed (`install`) |
 
 ### Defaults and environment variables
@@ -187,7 +179,7 @@ Optional feature sharing one global account across machines. Switching via dashb
 
 ```sh
 cct proxy install                  # register the master + local proxy on this Mac (launchd, KeepAlive)
-cct use work                       # switch the active account and the global account on every machine (cct proxy use does the same)
+cct use work                       # switch the active account and the global account on every machine
 cct proxy state                    # global account, version, and per-machine applied state
 ```
 
@@ -196,8 +188,8 @@ cct proxy state                    # global account, version, and per-machine ap
 - **Layout**: Each machine runs `cct-proxy.py` (stdlib, `uv run --script`) on `127.0.0.1:8781`. Runtimes set `ANTHROPIC_BASE_URL` to it, and the proxy swaps only `Authorization` to the global token, forwards to `api.anthropic.com`, and streams responses.
 - **Master**: Mac proxy doubles as master (`127.0.0.1:8782`), keeping global state in `<wallet>.fallback/proxy` (epoch, version, label). Remote proxies long-poll labels and tokens in memory only.
   - Keeps serving the last account when master is absent (Mac asleep), only switching stops.
-- **Unified switch path**: `cct use`, `cct proxy use`, dashboard card "이 계정으로 전환", and proxy bar menu run the same switch. Under fallback lock, updates global account (`version+1`, reason `use`), marks running helper sessions (started while proxy was down) for forced switch, and writes active label (blocked account unchanged).
-  - Master when config exists and `"master"` is `"local"` or omitted, remote or uninstalled machines change only active label. Writes state and warns even when proxy is down (the proxy uses that account when it comes back).
+- **Unified switch path**: `cct use`, dashboard card "이 계정으로 전환", and proxy bar menu run the same switch. Under fallback lock, updates global account (`version+1`, reason `use`), marks running helper sessions (started while proxy was down) for forced switch, and writes active label (blocked account unchanged).
+  - Master when config exists and `"master"` is `"local"` or omitted, remote or uninstalled machines change only active label. When the proxy first starts on an uninstalled machine, that active account becomes the global account. Writes state and warns even when proxy is down (the proxy uses that account when it comes back).
   - Responds after proxy applies change (waits up to ~5s, reports unapplied machines, exit code `0`).
   - `cct <label>` never moves global account, preventing flapping from scripts or services.
 - **Automatic 429 switch and manual switch priority**: On 429 before client output, resends on next fallback account so the turn succeeds, records block on master (with probe), and aligns global account across machines. If global account changed mid-request, resends on that account instead.
@@ -269,7 +261,7 @@ uv run --script dashboard/server.py --fake --port 8799   # fixture mode (zero re
 Outside services using a cct token (such as a memory server's claude CLI) can attribute to that account with real token counts and appear as `<name> · 서비스` in the "source" bar when writing both files below under `~/.claude/cct-services/<name>/` (`<name>` `[a-z0-9_-]{1,32}`, dirs `700`, files `600`, override `--services-dir`).
 
 - **`projects/**/*.jsonl`**: Claude Code transcript format allowing only top-level `type`, `timestamp`, `sessionId`, `requestId`, `uuid`, `isApiErrorMessage`, `error`, `model`, `costUSD`, `cwd`, `gitBranch`, `quotaLimits` (`rateLimitType`, `resetsAt`), plus `message.id`, `message.model`, `message.usage`. Exclude body fields (`content`, `toolUseResult`, `aiTitle`), preserve line order, and produce deterministic copies.
-- **`sessions.jsonl`**: Format `{"ts":<epoch>,"session_id":"<ID>","label":"<label>","origin":"svc:<name>"}`, dropping lines whose `origin` differs from folder name. Label uses `assign.jsonl` (at session start), falling back to `cct label-of`.
+- **`sessions.jsonl`**: Format `{"ts":<epoch>,"session_id":"<ID>","label":"<label>","origin":"svc:<name>"}`, dropping lines whose `origin` differs from folder name. Label uses `assign.jsonl` (at session start), falling back to a token match (for programs, `cct label-of < token`: prints the wallet label for a stdin token, offline, `0` match, `1` no match or missing wallet, `3` unreadable wallet).
 
 ### Service account assignment
 
@@ -278,7 +270,7 @@ When a service creates `<name>/auth/` (dir `700`, never created by cct), assign 
 - **`auth/token` (`600`)**: Writes chosen setup-token as one line to temp `.token.XXXXXX` in same dir and replaces atomically with `mv`. Service reads it per call, and `--clear` removes it to restore service default.
 - **`assign.jsonl` (`600`)**: Appends `{"ts":<epoch>,"label":"<label>"}` on assign and `{"ts":<epoch>,"label":null}` on clear (no tokens, for session attribution).
 - **Status checks and principles**: `cct svc-ls` compares `auth/token` to wallet and shows `ok` (match), `unmatched` (mismatch), or `unset`. `cct add` does not auto-update it, so reassign on `unmatched`, and cct never auto-switches on utilization.
-- **429 fallback (optional, off by default)**: `cct svc-fallback <name> on` (or button menu "429 때 폴백 순서 적용") creates `<name>/fallback` (`600`, `on <epoch turned on>`). Service detects 429 and watcher calls `cct svc-429 <name> <label> <429 time>`.
+- **429 fallback (optional, off by default)**: `cct svc-fallback <name> on` (or button menu "429 때 폴백 순서 적용") creates `<name>/fallback` (`600`, `on <epoch turned on>`). Service detects 429 and watcher calls `cct svc-429 <name> <label> <429 time (epoch)>` (for programs, `0` when switched, stayed, off, or ignored, `1` on wallet read, lock, or write failure).
   - Acts only for current assignment (matches last label, token equals `auth/token`, 429 at least 30s after both assignment and fallback enable), records block in shared cct fallback blocks (1 background probe extends to reset), switches `auth/token` to next account, and appends `{"ts","label","reason":"rate_limit","from":"<failed label>"}` to `assign.jsonl`. Stays put if all blocked, never auto-reverts after reset.
 - **Serialization and record rules**: Assign, toggle, and fallback switch serialize on one cct fallback lock (one service folder is assumed to be used with one wallet). Human `cct-sessions.jsonl` wins on duplicate session ID, service logs never move "tracking started" earlier, and symlinks are never followed.
 - **Known limits**: 429 within 30s of assignment is ignored (possible old-token call), while an old-token 429 after 30s can trigger one extra switch. Service's own fallback (such as another LLM) may briefly handle requests right after switching, and large clock skew can misclassify.

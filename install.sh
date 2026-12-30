@@ -484,5 +484,5 @@ echo "휴대용 Claude 계정 지갑 설치 완료, 새 터미널 또는 source 
 echo "계정 등록:  cct add main   →   cct add alt1 ...   ('claude setup-token'으로 발급)"
 echo "계정 선택:  cct <라벨> (등록 계정, OAuth 재로그인 없이 수동 전환)"
 echo "상태, 진단: cct status, cct doctor"
-echo "목록, 점검: cct ls, cct check, cct fp, cct help"
+echo "목록, 점검: cct ls, cct usage --all, cct help"
 echo "(선택) claude 단축 alias:  alias cc='claude --dangerously-skip-permissions'"

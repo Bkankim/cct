@@ -83,13 +83,12 @@ PREFETCH_DAY_MAX = 80      # 미리 하는 조회의 하루 상한(칸 하나 = 
 
 # cct 호출 타임아웃(초)
 TIMEOUT_USAGE = 60      # curl 25초 x 2 + 여유
-TIMEOUT_CHECK = 45
 TIMEOUT_DEFAULT = 15
 
 # 프로브 1회 토큰: 입력 + 출력 1 (입력은 2026-12-29 count_tokens 실측. 프리미엄 32, 폴백 10)
 TOK_PER_USAGE = 33
 TOK_PER_FALLBACK = 11
-TOK_PER_CHECK = 1
+TOK_PER_CHECK = TOK_PER_USAGE      # 점검도 cct usage 한 번이다
 
 # 히스토리·알림·토큰 분석 (0.2.0)
 HIST_RETAIN_DAYS = 90        # 사용률 히스토리 보관 일수
@@ -2292,7 +2291,7 @@ class Cct:
 
     def base_env(self) -> dict:
         # 서버 자신의 env(특히 ANTHROPIC_*, CLAUDE_*)를 상속시키지 않는다.
-        # ~/.local/bin 은 cct check 가 claude 바이너리를 찾는 데 필요하다.
+        # ~/.local/bin 은 cct status 가 claude 바이너리를 찾는 데 필요하다.
         # 예외는 기본 라벨 하나다 - 없으면 cct 가 main 으로 보고 doctor 가 늘 실패한다. 형식은 cct 가 검사한다.
         default_label = os.environ.get("CCT_DEFAULT_LABEL")
         return {
@@ -2402,14 +2401,15 @@ class Cct:
         r = self.run(["usage", "--json", label], timeout=TIMEOUT_USAGE)
         return parse_usage_line(r.out, label), r
 
-    def check(self, label: str) -> tuple[str, CctResult]:
-        r = self.run(["check", label], timeout=TIMEOUT_CHECK)
-        result = {0: "valid", 1: "invalid", 2: "missing"}.get(r.rc, "unknown")
-        return result, r
+    def check(self, label: str) -> tuple[str, str, CctResult]:
+        """토큰만 판정한다. 거부(401)만 무효다 - 한도, 과부하, 끊긴 연결은 토큰 탓이 아니라 확인 못 한 것(unknown)이다."""
+        usage, r = self.usage(label)
+        state = usage["state"]
+        return {"ok": "valid", "token_invalid": "invalid", "no_token": "missing"}.get(state, "unknown"), state, r
 
     # -- 전환·쓰기
     def use(self, label: str) -> CctResult:
-        # base_env 의 CCT_STICKY=0 을 그대로 두면 WP1 계약상 use 가 rc 1 로 거부된다.
+        # base_env 의 CCT_STICKY=0 을 그대로 두면 활성 계정을 쓰지 않는다(마스터는 전역 계정만, 그 밖은 rc 1).
         # 활성 전환은 sticky 기록이 목적이므로 이 호출에서만 1 로 올린다.
         return self.run(["use", label], env_extra={"CCT_STICKY": "1"})
 
@@ -2509,7 +2509,6 @@ class FakeCct(Cct):
         for item in wallet["accounts"]:
             self.accounts[item["label"]] = {
                 "has_token": bool(item.get("has_token", True)),
-                "check_rc": int(item.get("check_rc", 0)),
             }
             self.order.append(item["label"])
         self.usage_lines: dict[str, dict] = {}
@@ -2625,7 +2624,7 @@ class FakeCct(Cct):
         if cmd == "doctor":
             rc = 1 if any(l.startswith("FAIL") for l in self.doctor_lines) else 0
             return rc, self._doctor_text(), ""
-        if cmd in ("ls", "list"):
+        if cmd == "ls":
             return 0, self._ls_text(), ""
         if cmd == "usage":
             labels = [a for a in rest if a != "--json"]
@@ -2636,16 +2635,6 @@ class FakeCct(Cct):
             if not valid_label(labels[0]):
                 return 2, "", "❌ 라벨 형식 오류"
             return 0, self._usage_text(labels[0]), ""
-        if cmd == "check":
-            if not rest:
-                rc, body = 0, "전체 토큰 점검 (실제 호출, 계정당 수 초)\n"
-                for label in self.order:
-                    one_rc, text, _ = self._check_one(label)
-                    body += text
-                    if one_rc != 0:
-                        rc = 1
-                return rc, body, ""
-            return self._check_one(rest[0])
         if cmd == "use":
             return self._use(rest)
         if cmd == "off":
@@ -2680,16 +2669,6 @@ class FakeCct(Cct):
                       "version": p["version"], "device": "mac", "master": "local",
                       "peers": json.loads(json.dumps(self.proxy_peers))}
             return 0, json.dumps(dict(p, installed=True, proxy="up", status=status)) + "\n", ""
-        if len(rest) == 2 and rest[0] == "use":
-            label = rest[1]
-            if not valid_label(label):
-                return 2, "", "❌ 라벨 형식 오류"
-            if label not in self.accounts or not self.accounts[label]["has_token"]:
-                return 1, "", "❌ '%s' 토큰 없음" % label
-            rc, out, err = self._proxy_switch(label)
-            if rc == 0:
-                self.active = label              # cct proxy use 도 sticky 를 같이 옮긴다
-            return rc, out, err
         return 2, "", "사용법: cct proxy ..."
 
     # 픽스처 서비스 하나(중립 이름). 지정 상태만 메모리에 둔다.
@@ -2736,16 +2715,6 @@ class FakeCct(Cct):
             self.svc_fb.discard(name)
         return 0, "✅ %s: 429 폴백 %s\n" % (name, "켜짐" if mode == "on" else "꺼짐"), ""
 
-    def _check_one(self, label: str) -> tuple[int, str, str]:
-        if not valid_label(label):
-            return 2, "", "❌ 라벨 형식 오류"
-        acc = self.accounts.get(label)
-        if acc is None or not acc["has_token"]:
-            return 2, "  %s : ❓ 토큰 없음\n" % label, ""
-        if acc["check_rc"] == 0:
-            return 0, "  %s : ✅ 유효\n" % label, ""
-        return 1, "  %s : ❌ 무효나 실패 (재발급 필요 가능성)\n" % label, ""
-
     def _use(self, rest: list[str]) -> tuple[int, str, str]:
         if len(rest) != 1:
             return 2, "", "사용법: cct use <라벨>"
@@ -2791,7 +2760,7 @@ class FakeCct(Cct):
             answer = lines[1].strip().lower() if len(lines) > 1 else ""
             if answer != "y":
                 return 1, "", "취소됨 (기존 토큰 유지)"
-        self.accounts[label] = {"has_token": True, "check_rc": 0}
+        self.accounts[label] = {"has_token": True}
         if label not in self.order:
             self.order.append(label)
         self.usage_lines.pop(label, None)
@@ -4049,10 +4018,10 @@ class App:
             return err
         if label not in self.labels():
             return self._err(404, "unknown_label", "지갑에 %s 없음" % label)
-        result, r = self.cct.check(label)
+        result, state, r = self.cct.check(label)
         self.state.set_check(label, result)
         self.state.bump_check(1)
-        self.state.log_add(r.cmd, r.rc, r.ms)
+        self.state.log_add(r.cmd, r.rc, r.ms, note=None if result in ("valid", "missing") else state)
         self.state.save()
         return self._ok({"label": label, "result": result})
 

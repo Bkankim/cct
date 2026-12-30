@@ -55,7 +55,7 @@
   - `label_since`: 현재 전역 라벨이 된 version(늦은 429 필터용, 4절)
 - **초기화와 지갑 변경**: 상태 파일 없으면 `proxy-snapshot`이 생성(유효 토큰 활성 라벨, 없으면 `_cct_svc_pick_next ""` 첫 계정, 지갑 비면 빈 라벨로 `ok:false`, 503), rename이 전역 라벨을 바꾸면 새 이름으로, rm이 전역 라벨을 지우면 `_cct_svc_pick_next` 다음 계정(후보 없으면 빈 라벨, 사유 `wallet`)
 - **`cct proxy` 서브커맨드** (오프라인, 대시보드 공용):
-  - `cct proxy use <라벨>`: 전역 전환, 상태 파일만 기록(미존재 시 생성), 막힌 계정 거부(rc 1, `fallback switch` 동일), 토큰 없음 rc 1, 형식 오류 rc 2, 2026-12-11 변경으로 `cct use`와 통합(마스터 기기 `cct use`도 전역 전환, 헬퍼 런과 활성 계정 포함, [구조와 계정 전환](../README.md#구조와-계정-전환))
+  - 전역 전환은 `cct use <라벨>`(마스터 기기, 헬퍼 런과 활성 계정 포함, `CCT_STICKY=0`이면 전역 계정만): 막힌 계정과 토큰 없음 rc 1, 형식 오류 rc 2([구조와 계정 전환](../README.md#구조와-계정-전환)). 처음 있던 별도 명령 `proxy use`는 2026-12-30 제거
   - `cct proxy state [--json]`: 상태 파일과 `/_cct/status`(기기별 마지막 접속, 적용 버전) 출력(토큰 없음, 무응답 시 `"proxy":"down"`)
   - `cct proxy pair <기기> --master <URL> --out <파일>`: 기기 키와 client_key 생성 뒤 원격 설정 JSON 전체를 `--out`(mode `600`, 기존 파일 거부)에 기록(화면 미출력), 마스터 `<지갑>.fallback/proxy-devices`에 `기기<TAB>sha256(키)<TAB>만든 시각` 기록(동명 기기 교체)
   - `cct proxy unpair <기기>`, `cct proxy devices [--json]`: 등록 기기 해제와 목록 조회
@@ -86,7 +86,7 @@
 - **URL 소유권과 셸 경로**: `ANTHROPIC_BASE_URL`과 표식 `CCT_PROXY_URL`(같은 값) export, 제거는 둘이 같을 때만 수행(설정 삭제 뒤에도 표식으로 식별, [인증, 실행, 원격 기기](../README.md#인증-실행-원격-기기)), 셸 시작과 `_cct_apply_env`(`cct <라벨>`, `use`, `refresh`, `add`)에서 `_cct_px_ready`면 export, 아니면 unset(`cct off`, 활성 라벨 `rm`도 unset), 이 경로로 Orca 에이전트, `claude`, gjc, `claude -p` 자식이 프록시 경유(셸마다 루프백 healthz 1회, 최대 1초)
 - **`cct <라벨>`, `cct`, `cct run`**: 모든 경로에서 `~/.claude/settings.json` 미수정
   - 프록시 모드(`_cct_px_ready`): 활성 계정 기록과 `_cct_apply_env` 유지(직결 복귀 대비), claude에 `ANTHROPIC_BASE_URL`, `CCT_PROXY_URL`, `CLAUDE_CODE_OAUTH_TOKEN`(시작 라벨 지갑 토큰) 전달, 헬퍼 `--settings`, 런 파일, `--resume` 계정 복원 미사용, 사용자 `--settings` 그대로 전달(내부 `apiKeyHelper` 있으면 경고 후 전달, 지갑 토큰이 아니면 프록시 401 경고)
-  - 출력: `▶ 프록시 경유 실행 (전역 계정: <라벨>)`, 지정 라벨이 전역과 다르면 `⚠️ 계정은 전역 설정을 따름 - 바꾸려면 cct proxy use <라벨>`(전역 미변경)
+  - 출력: `▶ 프록시 경유 실행 (전역 계정: <라벨>)`, 지정 라벨이 전역과 다르면 `⚠️ 계정은 전역 설정을 따름 - 바꾸려면 cct use <라벨>`(전역 미변경)
   - 비상구(`_cct_px_ready` 실패): 기존 경로 실행, claude env에서 표식 규칙으로 `ANTHROPIC_BASE_URL`, `CCT_PROXY_URL` 제거
 
 ### 2.5 들어온 요청 인증과 모드
@@ -139,7 +139,7 @@
 
 ## 3. 대시보드
 
-- **API와 `--fake`**: `GET /api/proxy`(`cct proxy state --json`, 처음 열 때, 10초마다, 전환 성공 직후 재조회, [로컬 프록시](../dashboard/README.md#로컬-프록시-선택)), `POST /api/proxy/use`(`{"label"}`, `cct proxy use <라벨>`, `WRITE_PATHS` X-CCT-Write 게이트), cct 호출 시 설정 `wallet`을 `CCT_ENV_FILE`로 전달, `FakeCct`는 전역 계정과 기기 2개(적용 완료, 연결 끊김), `proxy use`, 미설치 픽스처 제공
+- **API와 `--fake`**: `GET /api/proxy`(`cct proxy state --json`, 처음 열 때, 10초마다, 전환 성공 직후 재조회, [로컬 프록시](../dashboard/README.md#로컬-프록시-선택)), `POST /api/proxy/use`(`{"label"}`, `cct use <라벨>`, `WRITE_PATHS` X-CCT-Write 게이트), cct 호출 시 설정 `wallet`을 `CCT_ENV_FILE`로 전달, `FakeCct`는 전역 계정과 기기 2개(적용 완료, 연결 끊김), 미설치 픽스처 제공
 - **화면**: 상단 전역 계정 띠와 기기 점(`"proxy":"down"` 또는 상태 파일 없으면 숨김), 카드 편집 메뉴 "전 기기 이 계정으로"([로컬 프록시](../dashboard/README.md#로컬-프록시-선택)), 웹 수정 전 `modern-web-guidance` 스킬 열기
 - **메시지 단위 귀속**:
   - 적재와 회전: `cct-proxy-log.jsonl`(설정 `log`)을 sqlite(`DashDB`) `proxy_requests`(rid 기본키, ts, label, device, model, mode, usage)에 증분 적재(보존 `TOKENS_DAYS_MAX` 120일), (inode, offset) 추적해 inode 변경 시 `.1` 잔여분(`.1` inode 일치 시 저장 offset부터, 아니면 전체) 후 새 파일 읽기, 크기 < offset이면 0부터, rid 기본키 `INSERT OR IGNORE`로 중복과 회전 뒤 변동 방지
@@ -171,7 +171,7 @@
 | 토큰 교체 (`cct add`) | version+1 배포, 옛 토큰 24시간 들어오는 자격 증명으로만 허용, 늦은 429 지문 무시 | 세션 유지, 프록시 재시작 뒤 옛 토큰 세션 401 시 재시작([한계](../README.md#프록시의-알려진-한계)) |
 | upstream 401 | 자동 전환 없음, 프록시 기록 | 대시보드 전환 또는 `cct add` |
 | 모든 계정 막힘 | 마지막 429 반환, 마스터 유지 | 기존과 동일 |
-| 전역 라벨 `rm`, 후보 없음 | 전역 빈 값, `ok:false`(503), cct 비상구 | 계정 추가 또는 `cct proxy use` |
+| 전역 라벨 `rm`, 후보 없음 | 전역 빈 값, `ok:false`(503), cct 비상구 | 계정 추가 또는 `cct use` |
 | 마스터 상태 파일 삭제 | 다음 스냅샷이 새 epoch 생성, 클라이언트 수용 | 영향 없음 |
 | 기기 키 유출 | `cct proxy unpair <기기>`, 수신 계정 토큰 재발급 | [위협 모델](../README.md#위협-모델과-운영-보안) |
 
@@ -208,7 +208,7 @@ pytest, 가짜 upstream(ThreadingHTTPServer), 가짜 토큰 사용
 5. **버전 순서**: 작거나 같은 version 폐기, 다른 epoch 수용, `unchanged` 무변경, override (epoch, version) 결속
 6. **재접속**: 마스터 재시작 후 현재 상태부터 수신
 7. **429 재시도**: A 429 시 같은 본문 B 재시도(클라이언트 200, 마스터 1회 보고), 전부 429 시 마지막 429 반환, 별칭 토큰(막힌 라벨과 같은 토큰) 건너뛰기
-8. **전 기기 맞춤**: 실제 `cct-fallback.sh`와 가짜 지갑으로 마스터, 원격 2개 실행, 한쪽 429 시 타 기기 동기화, `cct proxy use` 뒤 2초 내 전 기기 healthz 라벨 변경, 기존 keep-alive 다음 요청 새 토큰 도착
+8. **전 기기 맞춤**: 실제 `cct-fallback.sh`와 가짜 지갑으로 마스터, 원격 2개 실행, 한쪽 429 시 타 기기 동기화, `cct use` 뒤 2초 내 전 기기 healthz 라벨 변경, 기존 keep-alive 다음 요청 새 토큰 도착
 9. **마스터 부재**: 원격 마지막 상태 유지
 10. **인증**: 모르는 Bearer 401, 이중 헤더 불일치 400, `sk-ant-api` 통과(429 미재시도), 옛 토큰과 client_key 수락(pass는 client_key 거부), 잘못된 기기 키 마스터 401
 11. **pass 모드**: 자격 증명 유지, 접두사 제거, `mode:"pass"` 기록
@@ -216,7 +216,7 @@ pytest, 가짜 upstream(ThreadingHTTPServer), 가짜 토큰 사용
 
 ### 셸 (`tests/cct_test.sh`의 `proxy` 묶음)
 
-- **명령과 상태**: `cct proxy use`, `state`, `pair`, `unpair`, `devices`, epoch, version, `label_since`, 막힌 계정 거부, 지갑 변경, 막힘 쓰기, order 저장 시 version+1(상태 파일 없으면 미기록)
+- **명령과 상태**: `cct use`, `cct proxy`의 `state`, `pair`, `unpair`, `devices`, epoch, version, `label_since`, 막힌 계정 거부, 지갑 변경, 막힘 쓰기, order 저장 시 version+1(상태 파일 없으면 미기록)
 - **내부 입구**: 설치 입구 `cct-fallback.sh proxy-snapshot`, `proxy-429` 4갈래(지문 불일치, `v<label_since`, 중복, 전환)
 - **비상구와 healthz**: `_cct_px_healthz` 실패 시 `--settings` 헬퍼 부착과 URL 제거, 성공 시 `ANTHROPIC_BASE_URL` 전달과 `--settings`, resume 복원 생략, 200 외, `"ok": false`, 연결 실패
 - **셸 env, 설치, 예약어**: 사용자 URL 보존 export, unset 표식과 `cct off`, 가짜 launchctl과 systemctl `cct proxy install/uninstall`, 예약어 `proxy`, `install.sh`의 `cct-proxy.py` 설치

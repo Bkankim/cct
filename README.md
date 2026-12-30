@@ -56,30 +56,25 @@ cct personal                  # personal 계정으로 전환
 | `cct [claude 인자...]` | 활성 라벨로 실행, 없으면 `CCT_DEFAULT_LABEL`(기본 `main`) 사용 |
 | `cct <라벨> [claude 인자...]` | 지정 계정으로 실행, Claude 인자 그대로 전달 |
 | `cct run <라벨> [claude 인자...]` | `rm` 같은 예약어 라벨 충돌 없는 실행 |
-| `cct use <라벨>` | claude 실행 없이 활성 라벨 전환(프록시 마스터면 전 기기 전역 계정과 헬퍼 모드 실행 중 세션까지 전환, 막힌 계정 거부) |
+| `cct use <라벨>` | claude 실행 없이 활성 라벨 전환(프록시 마스터면 전 기기 전역 계정과 헬퍼 모드 실행 중 세션까지 전환, 막힌 계정 거부, `CCT_STICKY=0`이면 마스터에서 전역 계정만 전환) |
 | `cct active` | 현재 활성 라벨 표시 |
 | `cct refresh` | 다른 터미널의 활성 라벨 변경을 현재 셸에 반영 |
 | `cct off` | 활성 상태와 현재 셸의 cct 인증 환경 해제 |
-| `cct ls`, `cct list` | 등록 계정 목록 출력(토큰 값 미표시) |
+| `cct ls` | 등록 계정 목록 출력(토큰 값 미표시) |
 | `cct add <라벨>` | setup-token 등록 또는 교체(숨김 입력) |
 | `cct rm <라벨> [--force]` | `[y/N]` 확인 뒤 계정 삭제 |
 | `cct rename <기존> <새>` | 토큰 유지, 라벨 이름만 변경 |
 | `cct status` | 지갑 경로, mode, 계정 수, 활성과 기본 라벨, Claude 버전 표시(오프라인) |
 | `cct doctor` | 지갑, 권한, 백업, 잠금, 셸 상태 `PASS/WARN/FAIL` 진단(오프라인) |
-| `cct check [라벨]` | 실제 호출로 토큰 유효성 점검 |
-| `cct fp [라벨]`, `cct who [라벨]` | 실제 호출의 계정 지문으로 중복 계정 점검 |
-| `cct usage [--json] [라벨\|--all]` | 구독 5h, 7d, 7f 사용률과 초기화 시각 조회(프로브 약 33토큰, `--json`은 라벨당 한 줄 NDJSON) |
-| `cct label-of < 토큰` | stdin 토큰과 일치하는 지갑 라벨만 출력(오프라인, 외부 서비스 귀속용) |
+| `cct usage [--json] [라벨\|--all]` | 구독 5h, 7d, 7f 사용률과 초기화 시각, 토큰 거부(401) 조회(프로브 약 33토큰). `--all`은 조직과 7d 초기화 시각이 모두 같은 라벨을 중복 계정으로 표시, `--json`은 라벨당 한 줄 NDJSON |
 | `cct svc-use <서비스> <라벨\|--clear>` | 외부 서비스 계정 지정 또는 해제(오프라인, [외부 서비스 기록](#외부-서비스-기록)의 `auth/` 규약) |
 | `cct svc-ls [--json]` | 계정 지정 대상 서비스와 지정 라벨, 상태(`ok`, `unmatched`, `unset`), 429 폴백 상태 출력(오프라인) |
 | `cct svc-fallback <서비스> on\|off` | 외부 서비스 429 폴백 전환 켜기 또는 끄기(오프라인, 기본 꺼짐) |
-| `cct svc-429 <서비스> <라벨> <epoch>` | 외부 서비스 429 보고 처리, 폴백 적용과 현재 지정 구간이면 다음 계정 전환(프로브 1회) |
 | `cct fallback [--json]` | 폴백 순서(포함, 제외, 막힘과 해제 시각)와 실행 중 cct 세션 출력(오프라인) |
 | `cct fallback order <라벨>... \| --reset` | 지정 라벨만 순서대로 포함, 나머지 제외(`--reset`은 이름순 전체 포함) |
 | `cct fallback switch <라벨> <런ID>... \| --all` | 실행 중 세션 계정 강제 전환(기존 프롬프트 캐시 재사용 불가) |
 | `cct fallback unblock <라벨>` | 계정 막힘 해제 |
 | `cct proxy [state [--json]]` | 로컬 프록시와 전역 계정 상태 출력(선택, 오프라인) |
-| `cct proxy use <라벨>` | `cct use`와 동일(프록시 미설정 시에도 전역 상태 기록, `CCT_STICKY=0`이면 활성 라벨 미저장) |
 | `cct proxy pair <기기> --master <URL> --out <파일>`, `unpair <기기>`, `devices [--json]` | 원격 기기 키 발급, 폐기, 목록 조회 |
 | `cct proxy install`, `uninstall` | 프록시 서비스 등록 또는 해제(macOS launchd, Linux systemd user) |
 | `cct proxy restart` | 진행 중 요청 중단 없이 새 코드로 프록시 교대(macOS, Linux) |
@@ -93,8 +88,8 @@ cct personal                  # personal 계정으로 전환
 기본 종료 코드(아래 예외 외 공통):
 
 - `0`: 성공
-- `1`: 실행 실패(계정이나 토큰 없음, 취소, 저장 실패, 무효 토큰, 막힌 계정 `fallback switch`, 실행 중 아닌 런)
-- `2`: 사용법 또는 라벨 형식 오류(`fallback order`의 미등록, 중복 라벨 포함)
+- `1`: 실행 실패(계정이나 토큰 없음, 취소, 저장 실패, 막힌 계정 `fallback switch`, 실행 중 아닌 런)
+- `2`: 사용법 또는 라벨 형식 오류(`fallback order`의 미등록, 중복 라벨 포함), 제거된 명령(`check`, `fp`, `who`, `list`, `proxy use`)
 
 명령별 예외:
 
@@ -102,13 +97,10 @@ cct personal                  # personal 계정으로 전환
 |---|---|
 | `cct`, `cct <라벨>`, `cct run` | claude 종료 코드 그대로 반환 |
 | `cct doctor` | FAIL 존재 시 `1` |
-| `cct check` | 토큰 없음, 등록 계정 0개 시 `2`, 전체 점검 중 하나라도 문제 시 `1` |
-| `cct fp`, `cct who`, `cct usage` | 토큰 없음, 응답 실패를 출력으로만 알리고 `0` |
-| `cct label-of` | 불일치(지갑 없음, 빈 지갑 포함) `1`, 지갑 읽기 실패(심볼릭 링크, 일반 파일 아님) `3` |
+| `cct usage` | 토큰 없음, 토큰 거부, 응답 실패도 `0`(판정: `--json`의 `state` `ok`, `no_token`, `token_invalid`, `no_response`) |
 | `cct svc-use` | 실패(토큰 없음, `auth/` 없음, 심볼릭 링크, 쓰기나 폴백 잠금 실패) `1` |
 | `cct svc-fallback` | 대상이 일반 파일 아님 등 `cct svc-use`와 동일 `1` |
-| `cct svc-429` | 처리 완료(전환, 유지, 꺼짐, 무시) `0`, 실패(지갑 읽기, 잠금, 막힘 기록, 토큰이나 지정 기록 쓰기 실패) `1` |
-| `cct use`, `cct proxy use` | 이미 같은 계정 `0`, 실패(토큰 없음, 프록시 마스터의 막힌 계정, 잠금이나 쓰기 실패, `cct use`의 `CCT_STICKY=0`) `1` |
+| `cct use` | 이미 같은 계정 `0`, 실패(토큰 없음, 프록시 마스터의 막힌 계정, 잠금이나 쓰기 실패, 마스터가 아닌 기기의 `CCT_STICKY=0`) `1` |
 | `cct proxy pair`, `unpair`, `install` | `pair` 기존 `--out` 존재, `unpair` 미등록 기기, `install`의 uv 미발견이나 서비스 등록 실패 `1` |
 
 ### 기본 동작과 환경 변수
@@ -187,7 +179,7 @@ cct는 claude 실행 시 `--settings`로 `apiKeyHelper`(`cct-fallback.sh helper`
 
 ```sh
 cct proxy install                  # 이 맥에 마스터 겸 로컬 프록시 등록 (launchd, KeepAlive)
-cct use work                       # 활성 계정 + 전 기기 전역 계정 전환 (cct proxy use 도 같다)
+cct use work                       # 활성 계정 + 전 기기 전역 계정 전환
 cct proxy state                    # 전역 계정, 버전, 기기별 적용 상태
 ```
 
@@ -196,8 +188,8 @@ cct proxy state                    # 전역 계정, 버전, 기기별 적용 상
 - **구조**: 기기마다 `cct-proxy.py`(표준 라이브러리, `uv run --script`)가 `127.0.0.1:8781`에서 돈다. 런타임은 `ANTHROPIC_BASE_URL`로 로컬 프록시를 보고, 프록시는 `Authorization`만 전역 계정 토큰으로 바꿔 `api.anthropic.com`에 중계하고 응답을 스트리밍한다.
 - **마스터**: 맥 프록시가 마스터(`127.0.0.1:8782`)를 겸하며 전역 계정은 `<지갑>.fallback/proxy`(epoch, version, 라벨) 한 곳에 둔다. 원격 프록시는 long-poll로 라벨과 토큰 집합을 받아 메모리에만 둔다.
   - 마스터가 없어도(맥 잠듦) 계속 돈다. 마지막 계정을 그대로 쓰고, 전환만 불가능하다.
-- **전환 경로 통합**: `cct use`, `cct proxy use`, 대시보드 카드 "이 계정으로 전환", 프록시 띠 메뉴는 모두 같은 전환이다. 폴백 잠금 안에서 전역 계정(version+1, 사유 `use`)을 바꾸고 헬퍼 모드 실행 중 세션(프록시 중단 중 시작)에 강제 전환을 표시한 뒤 활성 라벨을 쓴다(막힌 계정은 미변경).
-  - 마스터 판정은 설정 파일 존재와 `"master"`가 `"local"`이거나 생략일 때이며, 원격과 미설치 기기는 활성 라벨만 바꾼다. 프록시가 꺼져 있어도 상태 파일은 쓰고(다시 뜨면 그 계정으로 돈다) 알린다.
+- **전환 경로 통합**: `cct use`, 대시보드 카드 "이 계정으로 전환", 프록시 띠 메뉴는 모두 같은 전환이다. 폴백 잠금 안에서 전역 계정(version+1, 사유 `use`)을 바꾸고 헬퍼 모드 실행 중 세션(프록시 중단 중 시작)에 강제 전환을 표시한 뒤 활성 라벨을 쓴다(막힌 계정은 미변경).
+  - 마스터 판정은 설정 파일 존재와 `"master"`가 `"local"`이거나 생략일 때이며, 원격과 미설치 기기는 활성 라벨만 바꾼다. 미설치 기기에서 프록시를 처음 켜면 그 활성 계정이 전역 계정이 된다. 프록시가 꺼져 있어도 상태 파일은 쓰고(다시 뜨면 그 계정으로 돈다) 알린다.
   - 명령은 프록시 적용 뒤 응답한다(최대 약 5초 대기, 미적용 기기 있으면 알림, 종료 코드 `0`).
   - `cct <라벨>`은 전역 계정을 옮기지 않는다. 스크립트나 서비스의 잦은 호출로 계정이 흔들리는 일을 막는다.
 - **429 자동 전환과 수동 전환 우선**: 429 응답 시 클라이언트에 보내기 전에 폴백 다음 계정으로 재전송해 그 턴이 실패하지 않으며, 마스터에 막힘(프로브 포함)을 기록하고 전 기기 전역 계정을 맞춘다. 요청 중 전역 계정이 이미 바뀌었으면 폴백 순서 대신 그 계정으로 재전송한다.
@@ -269,7 +261,7 @@ uv run --script dashboard/server.py --fake --port 8799   # 픽스처 모드(프�
 cct 계정 토큰을 쓰는 외부 서비스(예: 메모리 서버의 claude CLI) 사용도 `~/.claude/cct-services/<이름>/`(`<이름>` `[a-z0-9_-]{1,32}`, 폴더 `700`, 파일 `600`, 대시보드 `--services-dir`로 변경)에 아래 둘을 남기면 계정에 귀속되고 "출처" 막대에 `<이름> · 서비스`로 보인다.
 
 - **`projects/**/*.jsonl`**: Claude Code 대화 기록 형식으로, 최상위 `type`, `timestamp`, `sessionId`, `requestId`, `uuid`, `isApiErrorMessage`, `error`, `model`, `costUSD`, `cwd`, `gitBranch`, `quotaLimits`(내부 `rateLimitType`, `resetsAt`)와 `message`의 `id`, `model`, `usage`만 허용한다. 본문(`content`, `toolUseResult`, `aiTitle` 등)은 제외하고 줄 순서와 결정적 사본을 유지한다.
-- **`sessions.jsonl`**: `{"ts":<epoch>,"session_id":"<ID>","label":"<라벨>","origin":"svc:<이름>"}` 형식이며 `origin`이 폴더 이름과 다른 줄은 버린다. 라벨은 `assign.jsonl` 지정 기록(세션 시작 시각 기준) 우선, 없으면 `cct label-of` 대조로 정한다.
+- **`sessions.jsonl`**: `{"ts":<epoch>,"session_id":"<ID>","label":"<라벨>","origin":"svc:<이름>"}` 형식이며 `origin`이 폴더 이름과 다른 줄은 버린다. 라벨은 `assign.jsonl` 지정 기록(세션 시작 시각 기준) 우선, 없으면 토큰 대조로 정한다(프로그램용 `cct label-of < 토큰`: stdin 토큰의 지갑 라벨 출력, 오프라인, 일치 `0`, 불일치나 지갑 없음 `1`, 지갑 읽기 실패 `3`).
 
 ### 서비스 계정 지정
 
@@ -278,7 +270,7 @@ cct 계정 토큰을 쓰는 외부 서비스(예: 메모리 서버의 claude CLI
 - **`auth/token`(`600`)**: 지정 계정의 setup-token 한 줄을 같은 폴더 임시 파일 `.token.XXXXXX`에 쓴 뒤 `mv`로 원자적 교체한다. 서비스는 호출마다 읽으며 `--clear`는 파일을 지워 서비스 기본값으로 되돌린다.
 - **`assign.jsonl`(`600`)**: 지정 시 `{"ts":<epoch>,"label":"<라벨>"}`, 해제 시 `{"ts":<epoch>,"label":null}`을 덧붙인다(토큰 미기록, 세션 귀속용).
 - **상태 확인과 원칙**: `cct svc-ls`가 `auth/token`을 지갑과 대조해 `ok`(일치), `unmatched`(불일치), `unset`(미지정)을 표시한다. `cct add` 교체 시 자동 추종하지 않으므로 `unmatched`면 다시 지정하며, 사용률 기준 자동 전환은 없다.
-- **429 폴백(선택, 기본 꺼짐)**: `cct svc-fallback <이름> on`(또는 단추 메뉴 "429 때 폴백 순서 적용")으로 켜면 `<이름>/fallback`(`600`, `on <켠 epoch>`)이 생긴다. 429 감지는 서비스 책임이며, 감시가 `cct svc-429 <이름> <라벨> <429 시각>`을 부른다.
+- **429 폴백(선택, 기본 꺼짐)**: `cct svc-fallback <이름> on`(또는 단추 메뉴 "429 때 폴백 순서 적용")으로 켜면 `<이름>/fallback`(`600`, `on <켠 epoch>`)이 생긴다. 429 감지는 서비스 책임이며, 감시가 프로그램용 `cct svc-429 <이름> <라벨> <429 시각(epoch)>`을 부른다(전환, 유지, 꺼짐, 무시 `0`, 지갑 읽기나 잠금이나 쓰기 실패 `1`).
   - 현재 지정 구간 보고일 때만(마지막 지정 라벨과 같고 그 토큰이 `auth/token`과 같으며 429 시각이 지정, 폴백 켠 시각 모두보다 30초 이상 뒤) 실패 라벨을 cct 폴백 막힘에 기록(cct 런과 공유, 백그라운드 프로브 1회로 초기화 시각 연장)하고 다음 계정으로 `auth/token`을 바꾸며 `assign.jsonl`에 `{"ts","label","reason":"rate_limit","from":"<실패 라벨>"}`을 남긴다. 모두 막히면 유지하며 초기화 뒤 자동 복귀하지 않는다.
 - **직렬화와 기록 규칙**: 지정, 켜기, 폴백 전환은 cct 폴백 잠금 하나로 직렬화한다(서비스 폴더당 지갑 하나 전제). 같은 세션 ID는 `cct-sessions.jsonl` 사람 기록이 우선이며, 서비스 기록은 "기록 시작 시점"을 앞당기지 않고 어느 단계든 심볼릭 링크는 따라가지 않는다.
 - **알려진 한계**: 지정 시작 30초 안 429는 옛 토큰 호출일 수 있어 무시하며, 반대로 옛 토큰 호출이 30초 뒤 429를 남기면 한 번 더 넘어갈 수 있다. 전환 직후 서비스 자체 폴백(다른 LLM 등)이 잠깐 받을 수 있고 시계가 크게 어긋나면 판정이 틀릴 수 있다.

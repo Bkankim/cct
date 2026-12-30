@@ -2,6 +2,24 @@
 
 ## Unreleased - local proxy
 
+- **BREAKING: duplicate `cct` commands removed**
+  - A removed name prints one line to stderr (for example `cct list 제거됨 (대신: cct ls)`), returns `2`, makes no network call, and changes no file. The names stay reserved, so they cannot become labels.
+
+    | Removed | Use instead |
+    |---|---|
+    | `cct list` | `cct ls` |
+    | `cct who [label]`, `cct fp [label]` | `cct usage --all` |
+    | `cct check [label]` | `cct usage <label>`, `cct usage --all` |
+    | `cct proxy use <label>` | `cct use <label>` |
+
+  - **No exit code reports an invalid token now.** `cct check` returned `0` valid, `1` invalid or unavailable, `2` missing token. `cct usage` keeps returning `0` for all of these, so scripts must read `state`: `cct usage --json work | grep -q '"state":"ok"'` (`no_token`, `token_invalid`, and `no_response` are the other values).
+  - `cct check` ran `claude -p` and reported any failure as an invalid token. `cct usage` calls the API directly and blames the token only on a 401. An account at its limit, an overload, or a dropped connection is not an invalid token.
+  - `cct usage --all` ends with a `중복 계정` line for labels that share both the organization and the 7d reset time, with no extra calls. The same organization with a different 7d reset (a team plan) is not reported, nor is any label that could not be measured. The organization ID itself is not printed (`--json` still has it).
+  - `cct use` with `CCT_STICKY=0` now switches the global account on a proxy master without writing the active file (it used to fail there). On any other machine it still returns `1` and says why.
+  - Without a proxy config, no command writes the global account file ahead of time. When the proxy first starts, it takes the active account chosen with `cct use`.
+  - If the proxy uses a config outside the default path, the shell also needs `CCT_PROXY_CONFIG` for `cct use` to switch the global account.
+  - `cct help` no longer lists `label-of` and `svc-429`. Both still work and are documented for programs in the README's outside service sections.
+  - Dashboard: "토큰 점검" now asks `cct usage --json` and shows "확인 못 함" when no verdict came back, instead of "무효" or "토큰 없음". The API name, response shape, and probe count are unchanged. The token estimate counts a check as one usage probe (33 tokens, was 1).
 - **Dashboard: force switch moves into the card menu**
   - The active card's action row keeps only "갱신". `강제 전환` is now in that card's `⋯` menu, shown in edit mode only.
   - An active card whose label differs from the proxy's global account still shows "이 계정으로 전환".

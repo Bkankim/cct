@@ -42,9 +42,7 @@
 - `cct status`: `key: value` 출력(키 `wallet`, `mode`, `accounts`, `active`, `default`, `sticky`, `claude`, `claude-version`), rc 0(정상), 2(인자 입력 시)
 - `cct doctor`: `PASS|WARN|FAIL <area>: <message>`, rc 0(FAIL 없음), 1, 2(오용)
 - `cct ls`: 비 TTY `  cct <label>`, 빈 토큰 `  cct <label>   (비어있음)`, 활성 `   ← 활성`(TTY ANSI 빨강)
-- `cct check [라벨]`: `claude -p ok --model $CCT_PROBE_MODEL` 실제 호출(30초 제한, 비용 발생), rc 0(유효), 1(무효 또는 점검 불가, 전체 점검 하나라도 문제), 2(토큰 없음)([종료 코드](../README.md#종료-코드))
-- `cct fp [라벨]`: 표준 모델 프로브(max_tokens 1)로 `org:<앞8자> 7d_reset 5h_reset util5h` 출력(`7d_reset` 동일 시 중복, 대시보드는 `usage --json`의 `org`와 `7d.reset`으로 대체 가능해 선택)
-- `cct usage [라벨|--all]`: 2.2절과 4.1절 참고
+- `cct usage [라벨|--all]`: 2.2절과 4.1절 참고(토큰 점검과 중복 판정 겸용, 판정은 `usage --json`의 `state`와 `org`, `7d.reset`)
 - `cct add <라벨>`: `env -i` bash `_cct_add_internal`에서 `read -rs tok`로 stdin 수신(`printf '%s\n' "$tok" | cct add x`), 덮어쓰기(`기존 토큰을 덮어쓸까요? [y/N]`)는 `read -r ans`로 stdin 2번째 줄(`y`) 수신, 타 라벨 중복 안내 후 잠금, 백업, 원자 교체 저장
 - `cct rm <라벨> [--force]`, `cct rename <기존> <새>`, `cct off`: 비대화식(`rm`은 `--force`), `off`는 활성 파일 삭제와 현재 셸 env 해제
 - `cct refresh`, 활성 전환: `refresh`는 셸 로컬 전용이라 서버 대행 불가(안내만 표시), 실행 없는 활성 전환 서브커맨드 부재(`cct <라벨>`은 항상 `claude` 실행, 내부 `_cct_active_change_locked write <라벨> <현재토큰>`이 잠금 중 `cct-active` 기록, 토큰 인자는 "선택 중 변경" 가드)
@@ -137,8 +135,8 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 | GET / | `web/index.html` | - | 캐시 금지 헤더 |
 | GET /api/state | 캐시 상태 조회 | `status`, `doctor`, `ls`(5초 캐시 오프라인) | 프로브 금지 |
 | POST /api/refresh `{"label":"main"}` 또는 `{"all":true}` | usage 프로브 | `usage --json <라벨>` 병렬(최대 6) | 비동기 시작(진행 중 200 `started: false`), 같은 라벨 60초 내 재요청은 429 `too_soon`([갱신 정책](README.md#갱신-정책)) |
-| POST /api/check `{"label"}` | 토큰 점검 | `check <라벨>`(rc → valid, invalid, missing) | 실제 호출, 결과와 시각 저장 |
-| POST /api/fp `{"label"}` | 지문(선택) | `fp <라벨>` 또는 usage 파생 | 파생 대체 가능 |
+| POST /api/check `{"label"}` | 토큰 점검 | `usage --json <라벨>`(`state` → valid, invalid, missing, unknown) | 실제 호출, 결과와 시각 저장 |
+| POST /api/fp `{"label"}` | 지문(선택) | 없음(usage 결과에서 파생) | - |
 | POST /api/use `{"label"}` | 활성 전환 | `use <라벨>` | `hint: "열린 터미널은 cct refresh"` |
 | POST /api/off | 활성 해제 | `off` | - |
 | POST /api/add ★ `{"label","token","overwrite":false}` | 계정 등록 | `add <라벨>`(stdin `token\n`, overwrite 시 `y\n`) | stdin 전용, 본문 로깅과 argv와 응답과 예외 노출 금지([보안](README.md#보안)) |
@@ -176,7 +174,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 - 대상, 동기화: `~/cct/cct.sh`, `~/cct/tests/cct_test.sh`, `~/cct/README.md`, `~/cct/README.en.md`, `~/cct/CHANGELOG.md` 수정, 테스트 통과 후 `cp ~/cct/cct.sh ~/.claude/cct.sh` 동기화와 `diff -q` 확인(`install.sh`는 rc 파일 수정으로 미사용)
 - `_cct_usage` 파싱: `--json` 위치 무관 파싱(중복 금지, `[ "$#" -le 2 ]`, `--json` 제외 1개 이하), 사용법 `[--json]` 추가, JSON 모드 헤더와 라벨 간 빈 줄 생략
 - `_cct_usage_one` JSON 분기: `$2`가 `json`일 때 분기(서브셸이라 전역 변수 금지, 인자 전달), 프로브와 파싱 공유, 4.1절 헬퍼(`_cct_usage_json_num`, `_cct_usage_json_int`, `_cct_usage_json_word`, 실패 시 `null`) 추가, 토큰 없음과 응답 실패도 4.1절 형식 출력
-- `_cct_use`(`cct use <라벨>`): `_cct_validate_label`, 예약어 거부, `_cct_wallet_require_safe` 검증, 토큰 없으면 `❌ '<라벨>' 토큰 없음`(rc 1), `CCT_STICKY=0`이면 `❌ sticky 가 꺼져 있어 use 는 의미 없음`(rc 1), 인자 오류 rc 2, `_cct_active_change_locked write "$label" "$tok"` 성공 후 `CCT_STICKY` 활성 시 `_cct_apply_env "$tok"`, `_cct_gjc_guard` 순으로 호출하고 `✓ 활성 = <라벨> (열린 다른 셸은 cct refresh)` 출력
+- `_cct_use`(`cct use <라벨>`): `_cct_validate_label`, 예약어 거부, `_cct_wallet_require_safe` 검증, 토큰 없으면 `❌ '<라벨>' 토큰 없음`(rc 1), `CCT_STICKY=0`이면 프록시 마스터는 전역 계정만 전환, 그 외 거부(rc 1), 인자 오류 rc 2, `_cct_active_change_locked write "$label" "$tok"` 성공 후 `CCT_STICKY` 활성 시 `_cct_apply_env "$tok"`, `_cct_gjc_guard` 순으로 호출하고 `✓ 활성 = <라벨> (열린 다른 셸은 cct refresh)` 출력
 - 선언, 문서: 예약어 목록, `cct()` case, `_cct_help`, 상단 주석 표, README(ko/en) 명령 표, CHANGELOG(BREAKING: 예약어 `use` 추가) 갱신
 - 테스트 `test_usage`(기존 `curl` shim과 픽스처): (a) `--json alpha` 기대 JSON(`CCT_USAGE_NOW` 고정), (b) 프리미엄 429 → `denied:"429"`, `fallback:true`, `7d_oi:null`, (c) 토큰 없음 → `state:"no_token"`, rc 0, (d) `org` 없음 → `state:"no_response"`, (e) 비숫자 `utilization`, 다중 점, 선행 0 `reset` → `null`, (f) `--json --all` 줄 수와 라벨 수 일치, 헤더 부재, (g) `--json a b`와 `--json --json a` rc 2, (h) stdout `python3 -c 'import json,sys;[json.loads(l) for l in sys.stdin if l.strip()]'` 통과
 - 테스트 `test_sticky`: 전환 후 `cct-active` 내용과 rc, 토큰 없음 rc 1, 예약어 rc 2, `CCT_STICKY=0` rc 1, 잠금 점유 중 실패 확인
@@ -187,7 +185,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 - 형태, 실행: PEP 723(`# /// script`, `requires-python = ">=3.12"`, `dependencies = []`) 단일 파일, 표준 라이브러리 전용(`http.server.ThreadingHTTPServer`, `subprocess`, `json`, `threading`, `concurrent.futures`, `argparse`, `pathlib`, `time`, `re`), 실행 `uv run --script dashboard/server.py --bind 127.0.0.1 --port 8790`
 - 옵션(기본값): `--bind`(`127.0.0.1`, 다른 값 경고), `--port`(`8790`), `--web-dir`(`<script dir>/web`), `--state-file`(`~/.claude/cct-dash-state.json`), `--cct`(`~/.claude/cct.sh`), `--fake`(픽스처 대체), `--log-level`
 - `cct` 호출(고정): `subprocess.run(["/bin/zsh","-f","-c",'source "$1"; shift; cct "$@"',"cct-dash",CCT_SH,*args], env=CLEAN_ENV, input=stdin_text, capture_output=True, text=True, timeout=T)`, `-f`로 rc 미로드 후 명시 source(`zsh -l -c`, `zsh -i`는 `.zshrc` 미로드와 부모 env 오염으로 금지)
-- 격리, 타임아웃, 마스킹: `CLEAN_ENV = {"HOME": home, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:" + home + "/.local/bin", "LC_ALL": "C", "TERM": "dumb", "CCT_STICKY": "0"}`(서버 `ANTHROPIC_*`, `CLAUDE_*` 미상속, `~/.local/bin`은 `cct check`용 `claude` 경로), 타임아웃 usage 60초(curl 25초 × 2 + 여유), check 45초, 그 외 15초(초과 시 rc 124 로깅), 저장과 로깅 전 `re.sub(r"sk-ant-[A-Za-z0-9_-]{8,}", "sk-ant-***", s)` 마스킹, `/api/add`는 stdin 기록과 예외 포함 금지
+- 격리, 타임아웃, 마스킹: `CLEAN_ENV = {"HOME": home, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:" + home + "/.local/bin", "LC_ALL": "C", "TERM": "dumb", "CCT_STICKY": "0"}`(서버 `ANTHROPIC_*`, `CLAUDE_*` 미상속, `~/.local/bin`은 `cct status`용 `claude` 경로), 타임아웃 usage 60초(점검 포함, curl 25초 × 2 + 여유), 그 외 15초(초과 시 rc 124 로깅), 저장과 로깅 전 `re.sub(r"sk-ant-[A-Za-z0-9_-]{8,}", "sk-ant-***", s)` 마스킹, `/api/add`는 stdin 기록과 예외 포함 금지
 - `State`: 잠금, 임시 파일 후 `os.replace` 원자 저장(mode 600), 키 `accounts{label:{usage,usage_at,check}}`, `settings{auto_min}`, `budget{day,usage_probes,check_probes}`, `log[≤200]`
 - `Cct`, `FakeCct`: `usage(label) -> dict`(NDJSON 첫 줄 파싱, 실패 시 `state:"parse_error"`, rc와 stderr 로깅), `status()`, `doctor()`, `ls()`(정규식 `^\s*cct (\S+)(\s+\(비어있음\))?(\s+← 활성)?\s*$`), `check(label) -> rc`, `use`, `off`, `add`, `rm`, `rename`, `FakeCct`는 `dashboard/tests/fixtures/*.ndjson`과 텍스트 픽스처(목업 7계정 시나리오)를 0.3초 지연 반환
 - 실행기, 스케줄러, 리더, 예산, 정적: `ThreadPoolExecutor(max_workers=6)`, 라벨별 `Lock`, 전역 `refreshing`, 라벨별 마지막 프로브 시각으로 60초 `too_soon`, 스케줄러 `settings.auto_min`(0 비활성, 하한 15) 주기 `refresh_all`과 `next_auto_at` 노출(시작 직후 미실행, [갱신 정책](README.md#갱신-정책)), statusline 리더는 mtime과 화이트리스트 추출(10분 이상 `stale:true`), 예산은 로컬 자정 초기화(`est_tokens = usage_probes*32 + fallback 횟수 + check_probes*1`), 정적 서빙 `web/` 정규화(상위 탈출 차단, `Cache-Control: no-store`)
@@ -221,7 +219,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 
 ### 비용
 
-- 프로브 0회, 갱신 하한: 개발과 테스트 중 `--fake`와 픽스처만 사용(`cct check` 포함), 자동 갱신 하한 15분 서버 강제(클라이언트 값 미신뢰), 서버 시작 직후 자동 프로브 금지([갱신 정책](README.md#갱신-정책))
+- 프로브 0회, 갱신 하한: 개발과 테스트 중 `--fake`와 픽스처만 사용, 자동 갱신 하한 15분 서버 강제(클라이언트 값 미신뢰), 서버 시작 직후 자동 프로브 금지([갱신 정책](README.md#갱신-정책))
 
 ### 스택과 문서
 
@@ -249,7 +247,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 - 초기화 시각 겹침: 7d와 7d_oi `reset` 동일 계정이 많아 목업 CSS 상하 오프셋으로 처리
 - `cct add` 덮어쓰기: 첫 줄만 주면 `read -r ans`가 EOF로 취소되므로 stdin 두 번째 줄 응답 필수
 - 공개 저장소 유출 방지: `dashboard/` 안 상태 파일, plist 실물, 스크린샷에 라벨 외 정보 금지, 상태 파일은 `~/.claude/` 아래만 저장
-- 기타 실측: Tailscale 파일 서빙 불가와 포트(8787, 8790)는 2.4절, `cct check` PATH(`/Users/you/.local/bin`)는 WP2, 설치본 동기화는 WP1 참고
+- 기타 실측: Tailscale 파일 서빙 불가와 포트(8787, 8790)는 2.4절, `cct status`의 `claude` PATH(`/Users/you/.local/bin`)는 WP2, 설치본 동기화는 WP1 참고
 
 ## 9. BK 확인이 필요한 미결 항목
 
