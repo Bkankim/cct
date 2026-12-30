@@ -4093,7 +4093,7 @@ _cct_launch_label() {
       rc_set=$?
       fb=0
       if [ "$rc_set" -eq 3 ]; then
-        echo "⚠️  사용자 --settings의 apiKeyHelper 사용, 폴백 없이 실행" >&2
+        echo "⚠️  사용자 --settings 값에 apiKeyHelper가 있어 그대로 따릅니다. 폴백 없이 실행합니다." >&2
       else
         echo "⚠️  사용자 --settings 읽기 실패(병합 불가), 폴백 없이 실행" >&2
       fi
