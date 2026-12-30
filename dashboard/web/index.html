@@ -23,30 +23,30 @@
     </div>
     <div class="tmeta" id="tmeta"></div>
     <div class="tctl">
-      <label class="selwrap" for="sel-auto">자동
-        <select id="sel-auto" title="자동 갱신 주기 - 프로브는 실제 사용량을 소비합니다">
+      <label class="selwrap" for="sel-auto">자동 갱신
+        <select id="sel-auto" title="주기별 프로브 (실제 사용량 소비)">
           <option value="0">끔</option><option value="15">15분</option><option value="30">30분</option><option value="60">60분</option>
         </select>
       </label>
-      <button class="btn" id="btn-refresh" title="cct usage --all - 등록된 모든 계정을 실프로브">전체 갱신</button>
+      <button class="btn" id="btn-refresh" title="등록 계정 전체 프로브 (실제 호출, 사용량 소비, cct usage --all)">전체 갱신</button>
       <span id="proxy-host" class="svc-host"></span>
       <span id="svc-host" class="svc-host"></span>
-      <button class="btn" id="btn-fallback" type="button" title="cct fallback - 429 때 넘어갈 계정 순서 (프로브 0회)">폴백 설정</button>
+      <button class="btn" id="btn-fallback" type="button" title="429 때 전환 계정 순서 (프로브 0회, cct fallback)">폴백 설정</button>
       <details class="menu" id="menu-settings">
         <summary class="btn icon" title="설정" aria-label="설정" role="button">&#8943;</summary>
         <div class="pop">
           <button class="mi" id="btn-off" type="button">활성 해제 <span class="mono">cct off</span></button>
           <div class="sep"></div>
           <label class="mi swlabel"><input type="checkbox" id="chk-write"><span>편집 모드</span></label>
-          <p class="note">켜면 계정 등록·이름변경·삭제·카드 숨기기·카드 순서가 보입니다. 토큰 값은 어떤 화면·로그에도 표시하지 않습니다.</p>
+          <p class="note">켜면 계정 등록, 이름 변경, 삭제, 카드 숨기기, 순서 표시 (토큰 값 화면과 로그 미표시)</p>
           <button class="mi write-only" id="btn-card-order" type="button">카드 순서 <span class="mono">화면만</span></button>
           <div class="sep"></div>
-          <div class="mi setrow"><span>주의 임계</span><span class="setin"><input type="number" id="in-warn" min="1" max="98" step="1" title="1-98 - 위험 임계보다 작아야 합니다"><i>%</i></span></div>
-          <div class="mi setrow"><span>위험 임계</span><span class="setin"><input type="number" id="in-crit" min="2" max="99" step="1" title="2-99 - 주의 임계보다 커야 합니다"><i>%</i></span></div>
-          <div class="mi setrow"><span>macOS 알림</span><select id="sel-notify" title="임계 교차·프로브 실패 시 macOS 알림">
+          <div class="mi setrow"><span>주의 임계값</span><span class="setin"><input type="number" id="in-warn" min="1" max="98" step="1" title="1-98, 위험 임계값 미만"><i>%</i></span></div>
+          <div class="mi setrow"><span>위험 임계값</span><span class="setin"><input type="number" id="in-crit" min="2" max="99" step="1" title="2-99, 주의 임계값 초과"><i>%</i></span></div>
+          <div class="mi setrow"><span>macOS 알림</span><select id="sel-notify" title="임계값 교차, 프로브 실패 시 알림">
             <option value="off">끔</option><option value="crit">위험만</option><option value="warn">주의부터</option>
           </select></div>
-          <p class="note">임계는 카드 색·배지·macOS 알림이 함께 씁니다. 입력을 벗어나면 저장됩니다.</p>
+          <p class="note">임계값은 카드 색, 배지, macOS 알림 공용 (입력 벗어나면 저장)</p>
         </div>
       </details>
     </div>
@@ -66,13 +66,13 @@
     <div class="block-head">
       <div class="bh-left">
         <h2>계정</h2>
-        <label class="selwrap" for="sel-hist">범위
-          <select id="sel-hist" title="스파크라인 기간 - 저장된 히스토리만 읽습니다 (프로브 0회)">
+        <label class="selwrap" for="sel-hist">기간
+          <select id="sel-hist" title="스파크라인 표시 기간: 저장 기록만 읽기 (프로브 0회)">
             <option value="24" selected>24h</option><option value="48">48h</option><option value="168">7d</option>
           </select>
         </label>
       </div>
-      <span class="hint" id="cards-hint"><code>cct usage --all</code> · 사용률 65% 이상 ▲ 주의, 90% 이상 ■ 위험</span>
+      <span class="hint" id="cards-hint"><code>cct usage --all</code>, 사용률 65% 이상 ▲ 주의, 90% 이상 ■ 위험</span>
     </div>
     <p class="visually-hidden" id="cards-status" role="status"></p>
     <div class="bento" id="cards">
@@ -85,7 +85,7 @@
   <section class="block">
     <div class="block-head">
       <div class="bh-left"><h2>프로바이더</h2></div>
-      <span class="hint">GPT·Grok·Antigravity 구독 사용량 · 메타데이터 조회만이라 사용량을 소비하지 않음 · 토큰은 이 기기에만 저장</span>
+      <span class="hint">GPT, Grok, Antigravity 구독 사용량 (메타데이터만 조회, 사용량 소비 없음, 토큰 이 기기에만 저장)</span>
     </div>
     <div class="bento" id="providers"></div>
     <p class="hint" id="prov-rest"></p>
@@ -97,11 +97,11 @@
       <div class="tok-ctl">
         <span class="hint" id="tok-scanned"></span>
         <label class="selwrap" for="sel-tok-days">기간
-          <select id="sel-tok-days" title="일별 그래프와 모델별 토큰 표의 기간">
+          <select id="sel-tok-days" title="일별 그래프, 모델별 토큰 표 기간">
             <option value="7">7일</option><option value="30" selected>30일</option><option value="60">60일</option>
           </select>
         </label>
-        <button class="btn sm" id="btn-tok-scan" title="~/.claude/projects JSONL 을 다시 읽어 집계합니다 - 디스크 읽기만">재스캔</button>
+        <button class="btn sm" id="btn-tok-scan" title="~/.claude/projects JSONL 재집계 (디스크 읽기만)">재스캔</button>
       </div>
     </div>
     <div class="t cost">
@@ -116,13 +116,13 @@
   </section>
 
   <details class="logblock">
-    <summary title="~/.claude/projects JSONL 로컬 집계 · 프로브 0회"><span class="lt">모델별 토큰</span> <span class="hint" id="tok-sum">불러오는 중</span></summary>
+    <summary title="~/.claude/projects JSONL 로컬 집계 (프로브 0회)"><span class="lt">모델별 토큰</span> <span class="hint" id="tok-sum">불러오는 중</span></summary>
     <div class="p-body" id="tok-models"><p class="hint">불러오는 중…</p></div>
   </details>
 
   <details class="logblock" id="logblock">
-    <summary><span class="lt">실행 로그와 프로브 횟수</span> <span class="hint">서버가 실행한 cct 명령 · 토큰 값은 기록하지 않음</span></summary>
-    <p class="hint probe-info" id="probe-info" title="usage 프로브는 실제 요청이라 사용량을 소비합니다"></p>
+    <summary><span class="lt">실행 로그와 프로브 횟수</span> <span class="hint">서버 실행 cct 명령 (토큰 값 미기록)</span></summary>
+    <p class="hint probe-info" id="probe-info" title="usage 프로브: 실제 호출, 사용량 소비"></p>
     <ul class="loglist" id="log"></ul>
   </details>
 </div>
@@ -145,10 +145,10 @@
 <!-- 폴백 설정 (cct fallback order·unblock) - 순서는 429 를 받은 세션이 그때 읽는다. 켜진 세션은 바로 옮기지 않는다. -->
 <dialog class="dlg" id="dlg-fallback" aria-labelledby="fb-title" closedby="any">
   <h1 id="fb-title">폴백 순서</h1>
-  <p class="hint">cct 로 켠 세션이 429(사용량 초과)를 받으면 위에서부터 막히지 않은 다음 계정으로 넘어갑니다. 바꾼 순서는 켜진 세션에 바로 적용되지 않고, 그 세션이 다음에 429 를 받을 때 쓰입니다.</p>
+  <p class="hint">429(사용량 초과) 때 cct로 켠 세션은 위부터 막히지 않은 다음 계정으로 전환 (실행 중 세션 즉시 미적용, 다음 429 때 적용)</p>
   <ol class="fb-list" id="fb-list"><li class="hint">불러오는 중…</li></ol>
   <p class="visually-hidden" id="fb-status" role="status"></p>
-  <p class="hint write-hint">편집 모드에서 저장·막힘 해제를 할 수 있습니다 (⋯ → 편집 모드).</p>
+  <p class="hint write-hint">저장, 막힘 해제: 편집 모드에서 가능 (⋯ → 편집 모드)</p>
   <div class="dlg-act">
     <button class="btn ghost" id="fb-reset" type="button" data-needs-write>이름순으로 되돌리기</button>
     <span class="grow"></span>
@@ -160,7 +160,7 @@
 <!-- 카드 순서 - 대시보드 화면의 카드 배치만 바꾼다. 폴백 순서(429 때 전환 순서)와는 별개다. -->
 <dialog class="dlg" id="dlg-order" aria-labelledby="co-title" closedby="any">
   <h1 id="co-title">카드 순서</h1>
-  <p class="hint">대시보드에 카드가 놓이는 순서만 바꿉니다. 폴백 순서와 지갑은 그대로입니다. 활성 계정은 이 순서와 상관없이 맨 앞에 보입니다.</p>
+  <p class="hint">대시보드 카드 순서만 변경 (폴백 순서와 지갑 유지, 활성 계정은 항상 맨 앞)</p>
   <ol class="fb-list" id="co-list"></ol>
   <p class="visually-hidden" id="co-status" role="status"></p>
   <div class="dlg-act">
@@ -174,7 +174,7 @@
 <!-- 강제 전환 (cct fallback switch) - 활성 계정으로 고른 세션을 옮긴다. 캐시가 깨진다. -->
 <dialog class="dlg" id="dlg-switch" aria-labelledby="sw-title" closedby="any">
   <h1 id="sw-title">강제 전환</h1>
-  <p class="warnline">고른 세션의 캐시가 깨집니다. 다음 요청 한 번은 지금 계정으로 갑니다.</p>
+  <p class="warnline">고른 세션 캐시가 깨집니다. 다음 요청 한 번은 지금 계정으로 갑니다.</p>
   <ul class="fb-list" id="sw-list"><li class="hint">불러오는 중…</li></ul>
   <div class="dlg-act">
     <button class="btn" id="sw-cancel" type="button" autofocus>취소</button>

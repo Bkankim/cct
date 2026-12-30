@@ -658,8 +658,8 @@ def test_same_account_in_two_slots_rejected(tmp_path, token_server):
         before = mgr.store.get("k")
 
         session, code, page = login_via_callback(mgr, "k-2")
-        assert code == 409 and "이미" in page
-        assert "이미" in session.error and "T" in session.error
+        assert code == 409 and "다른 카드에 연결된 계정" in page
+        assert "연결된 계정" in session.error and "T" in session.error
         assert mgr.store.get("k-2") == {}                 # 새 자격증명은 버렸다
         assert mgr.store.get("k") == before               # 기존 칸은 그대로
         assert {x["id"]: x for x in mgr.view()}["k-2"]["login_error"] == session.error
@@ -694,7 +694,7 @@ def test_second_slot_login_while_first_pending_is_port_busy(tmp_path, token_serv
         with pytest.raises(pv.ProviderError) as err:
             mgr.start_login("k-2")
         assert err.value.code == "port_busy"
-        assert "T 로그인이 진행 중" in err.value.message
+        assert "T 로그인 진행 중" in err.value.message
         assert "k-2" not in mgr._sessions
         # 먼저 시작한 로그인은 깨지지 않고 끝까지 간다
         assert first.alive

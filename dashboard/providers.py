@@ -54,7 +54,7 @@ DISCOVERY_TTL_SEC = 3600        # OIDC discovery 캐시
 SPECS: dict[str, dict[str, Any]] = {
     "openai": {
         "name": "GPT",
-        "vendor": "OpenAI · ChatGPT/Codex",
+        "vendor": "OpenAI ChatGPT/Codex",
         "auth_url": "https://auth.openai.com/oauth/authorize",
         "token_url": "https://auth.openai.com/oauth/token",
         "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
@@ -71,7 +71,7 @@ SPECS: dict[str, dict[str, Any]] = {
     },
     "xai": {
         "name": "Grok",
-        "vendor": "xAI · SuperGrok",
+        "vendor": "xAI SuperGrok",
         "discovery_url": "https://auth.x.ai/.well-known/openid-configuration",
         "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
         "scope": "openid profile email offline_access grok-cli:access api:access",
@@ -171,15 +171,15 @@ def http_json(url: str, headers: dict[str, str] | None = None,
                     detail = e["message"]
         except Exception:
             pass
-        raise ProviderError(code, "HTTP %d%s" % (exc.code, " · %s" % detail[:120] if detail else ""))
+        raise ProviderError(code, "HTTP %d%s" % (exc.code, ": %s" % detail[:120] if detail else ""))
     except Exception as exc:
         raise ProviderError("network", "네트워크 오류: %s" % type(exc).__name__)
     try:
         parsed = json.loads(body)
     except ValueError:
-        raise ProviderError("bad_json", "응답이 JSON 이 아님")
+        raise ProviderError("bad_json", "JSON 응답 아님")
     if not isinstance(parsed, dict):
-        raise ProviderError("bad_json", "응답 형식이 예상과 다름")
+        raise ProviderError("bad_json", "응답 형식 불일치")
     return parsed
 
 
@@ -201,14 +201,14 @@ def resolve_endpoints(spec: dict) -> dict[str, str]:
     doc = http_json(url)
     auth, token = doc.get("authorization_endpoint"), doc.get("token_endpoint")
     if not isinstance(auth, str) or not isinstance(token, str):
-        raise ProviderError("discovery", "OIDC discovery 응답에 엔드포인트가 없음")
+        raise ProviderError("discovery", "OIDC discovery 응답에 엔드포인트 없음")
     allowed = spec.get("endpoint_host_suffix")
     if allowed:
         for u in (auth, token):
             parsed = urlsplit(u)
             host = (parsed.hostname or "").lower()
             if parsed.scheme != "https" or not (host == allowed or host.endswith("." + allowed)):
-                raise ProviderError("discovery", "discovery 가 예상 밖 호스트를 반환")
+                raise ProviderError("discovery", "discovery: https 아니거나 미허용 호스트")
     resolved = {"auth": auth, "token": token}
     with _discovery_lock:
         _discovery_cache[url] = (time.monotonic(), resolved)
@@ -237,7 +237,7 @@ class ProviderStore:
             except FileNotFoundError:
                 self._data = {}
             except Exception as exc:
-                log.warning("프로바이더 저장소 읽기 실패(%s) - 빈 상태로 시작", type(exc).__name__)
+                log.warning("프로바이더 저장소 읽기 실패(%s), 빈 상태로 시작", type(exc).__name__)
                 self._data = {}
 
     def save(self) -> None:
@@ -290,7 +290,7 @@ def creds_from_token_response(data: dict, refresh_fallback: str = "") -> dict:
     """토큰 응답 → {access, refresh, expires(초), account_id, email}."""
     access = data.get("access_token")
     if not isinstance(access, str) or not access:
-        raise ProviderError("token", "토큰 응답에 access token 이 없음")
+        raise ProviderError("token", "토큰 응답에 access token 없음")
     refresh = data.get("refresh_token")
     if not isinstance(refresh, str) or not refresh:
         refresh = refresh_fallback
@@ -351,7 +351,7 @@ def exchange_code(spec: dict, code: str, verifier: str, redirect_uri: str) -> di
 
 def refresh_credential(spec: dict, refresh_token: str) -> dict:
     if not refresh_token:
-        raise ProviderError("no_refresh", "refresh token 이 없어 재로그인이 필요")
+        raise ProviderError("no_refresh", "refresh token 없음, 재로그인")
     token_url = resolve_endpoints(spec)["token"]
     data = http_json(token_url, form={
         "grant_type": "refresh_token",
@@ -395,7 +395,7 @@ class LoginSession:
         except OSError:
             raise ProviderError(
                 "port_busy",
-                "포트 %d 가 사용 중입니다 - 다른 로그인(codex/grok CLI)이 진행 중인지 확인"
+                "포트 %d 사용 중, 다른 로그인(codex, grok CLI) 진행 여부 확인"
                 % spec["callback_port"])
         self._httpd.timeout = 1.0
         port = self._httpd.server_address[1]
@@ -444,7 +444,7 @@ class LoginSession:
         if not code:
             raise ProviderError("bad_code", "코드가 비어 있습니다")
         if not self.alive:
-            raise ProviderError("login_expired", "로그인 세션이 만료됐습니다 - 다시 시도하세요")
+            raise ProviderError("login_expired", "로그인 세션 만료, 재시도")
         cred = exchange_code(self.spec, code, self.verifier, self.redirect_uri)
         try:
             self._check(cred)
@@ -468,7 +468,7 @@ class LoginSession:
             except Exception:
                 pass
             if not self.done.is_set():
-                self.error = self.error or "시간 초과 - 다시 시도하세요"
+                self.error = self.error or "시간 초과, 재시도"
                 self.done.set()
 
     def _finish(self, error: str | None) -> None:
@@ -505,31 +505,31 @@ class LoginSession:
                 # 같은 콜백 포트를 여러 칸이 나눠 쓰므로, 예전 로그인 탭의 취소 콜백이
                 # 지금 세션을 끝내지 않게 오류 콜백도 state 가 맞을 때만 받는다.
                 if q.get("error") and secrets.compare_digest(state, session.state):
-                    session._finish("로그인이 거부되었습니다 (%s)" % q["error"][0][:60])
-                    self._page(200, "로그인 취소됨", "이 창을 닫고 대시보드로 돌아가세요.")
+                    session._finish("로그인 거부(%s)" % q["error"][0][:60])
+                    self._page(200, "로그인 취소", "브라우저 창 닫고 대시보드 복귀")
                     return
                 code = (q.get("code") or [""])[0]
                 if not code or not secrets.compare_digest(state, session.state):
-                    self._page(400, "인증 실패", "state 가 일치하지 않습니다. 대시보드에서 다시 시도하세요.")
+                    self._page(400, "인증 실패", "코드 없거나 state 불일치, 대시보드에서 재시도")
                     return
                 try:
                     cred = exchange_code(session.spec, code, session.verifier,
                                          session.redirect_uri)
                 except ProviderError as exc:
                     session._finish("토큰 교환 실패: %s" % exc.message)
-                    self._page(502, "인증 실패", "토큰 교환에 실패했습니다. 대시보드에서 다시 시도하세요.")
+                    self._page(502, "인증 실패", "토큰 교환 실패, 대시보드에서 재시도")
                     return
                 try:
                     session._check(cred)
                 except ProviderError as exc:
                     session._finish(exc.message)
-                    self._page(409, "연결하지 않음", "%s 대시보드로 돌아가세요." % exc.message)
+                    self._page(409, "다른 카드에 연결된 계정", "%s 대시보드로 돌아가세요." % exc.message)
                     return
                 session.store.update(session.provider, **cred,
                                      connected_at=now_i(), usage_error=None)
                 session._finish(None)
                 self._page(200, "%s 연결 완료" % session.spec["name"],
-                           "이 창을 닫고 대시보드로 돌아가면 사용량이 표시됩니다.")
+                           "이 창을 닫고 대시보드로 돌아가면 사용량 표시")
 
         return Callback
 
@@ -550,7 +550,7 @@ def parse_openai_usage(data: dict) -> dict:
     창 이름은 limit_window_seconds 로 정한다 - 주간 한도만 있는 계정은 primary_window 가 7d 다."""
     rl = data.get("rate_limit")
     if not isinstance(rl, dict):
-        raise ProviderError("parse", "rate_limit 필드가 없음")
+        raise ProviderError("parse", "rate_limit 없음")
     windows = {}
     for key, name in (("primary_window", "5h"), ("secondary_window", "7d")):
         w = rl.get(key)
@@ -564,7 +564,7 @@ def parse_openai_usage(data: dict) -> dict:
             entry["reset_at"] = int(w["reset_at"])
         windows[window_name(w.get("limit_window_seconds"), name)] = entry
     if not windows:
-        raise ProviderError("parse", "사용량 창을 찾지 못함")
+        raise ProviderError("parse", "사용량 창 찾기 실패")
     out: dict[str, Any] = {"windows": windows}
     if isinstance(data.get("plan_type"), str):
         out["plan"] = data["plan_type"]
@@ -585,11 +585,11 @@ def parse_xai_usage(data: dict) -> dict:
     config.creditUsagePercent + currentPeriod.end(ISO) + productUsage[]."""
     config = data.get("config")
     if not isinstance(config, dict):
-        raise ProviderError("parse", "config 필드가 없음")
+        raise ProviderError("parse", "config 없음")
     period = config.get("currentPeriod")
     used = config.get("creditUsagePercent", 0)
     if not isinstance(period, dict) or not isinstance(used, (int, float)):
-        raise ProviderError("parse", "주간 크레딧 창을 찾지 못함")
+        raise ProviderError("parse", "주간 크레딧 창 찾기 실패")
     entry: dict[str, Any] = {"used_pct": round(float(used), 1)}
     reset_at = iso_to_epoch(period.get("end"))
     if reset_at is not None:
@@ -710,7 +710,7 @@ class ProviderManager:
                         and self._spec(other)["callback_port"] == spec["callback_port"]:
                     raise ProviderError(
                         "port_busy",
-                        "%s 로그인이 진행 중입니다 - 그 카드에서 로그인을 끝내거나 취소한 뒤 다시 시도하세요"
+                        "%s 로그인 진행 중, 그 카드에서 로그인 완료나 취소 후 재시도"
                         % self._name(other))
             old = self._sessions.pop(provider, None)
             if old is not None:
@@ -742,7 +742,7 @@ class ProviderManager:
             if rec.get("access") and rec.get("account_id") == account:
                 raise ProviderError(
                     "duplicate_account",
-                    "이 계정은 이미 %s 칸에 연결돼 있습니다 - 다른 계정으로 로그인하세요"
+                    "%s 카드에 연결된 계정. 다른 계정으로 로그인하세요."
                     % self._name(other))
 
     def _after_login(self, provider: str) -> None:
@@ -761,7 +761,7 @@ class ProviderManager:
         with self._lock:
             session = self._sessions.get(provider)
         if session is None:
-            raise ProviderError("no_login", "진행 중인 로그인이 없습니다 - 연결을 먼저 시작하세요")
+            raise ProviderError("no_login", "진행 중인 로그인 없음, 먼저 연결 시작")
         session.submit_code(code)          # 성공 시 _finish → on_done 이 사용량을 채운다
 
     def logout(self, provider: str) -> None:
@@ -808,7 +808,7 @@ class ProviderManager:
         except RuntimeError:
             for pid, claim in claims.items():
                 self._release(pid, claim)
-            raise ProviderError("busy", "조회를 시작하지 못했습니다 - 잠시 뒤 다시 시도하세요") from None
+            raise ProviderError("busy", "조회 시작 실패, 잠시 뒤 재시도") from None
         return True
 
     def _changed(self) -> None:
@@ -831,7 +831,7 @@ class ProviderManager:
             spec = self._spec(provider)
             if not self.store.get(provider).get("access"):
                 raise ProviderError("not_connected",
-                                    "%s 는 연결되어 있지 않습니다" % spec["name"])
+                                    "%s 미연결" % spec["name"])
             targets = [provider]
         else:
             targets = [p for p in self.slots if self.store.get(p).get("access")]
@@ -862,7 +862,7 @@ class ProviderManager:
                 return exc
             except Exception as exc:                         # 저장 실패 등 - 표시는 반드시 풀린다
                 log.warning("프로바이더 조회 기록 실패: %s", type(exc).__name__)
-                return ProviderError("usage_failed", "사용량 조회 실패: %s" % type(exc).__name__)
+                return ProviderError("usage_failed", "사용률 조회 실패: %s" % type(exc).__name__)
             finally:
                 self._release(pid, claim)
             return None
@@ -874,8 +874,8 @@ class ProviderManager:
                 with ThreadPoolExecutor(max_workers=len(claims), thread_name_prefix="provider") as pool:
                     errors = list(pool.map(one, claims.keys(), claims.values()))
             except RuntimeError as exc:                      # 스레드를 못 띄웠다 - 못 시작한 칸의 예약도 푼다
-                log.warning("프로바이더 조회를 시작하지 못함: %s", type(exc).__name__)
-                errors = [ProviderError("usage_failed", "사용량 조회를 시작하지 못했습니다")]
+                log.warning("프로바이더 조회 시작 실패: %s", type(exc).__name__)
+                errors = [ProviderError("usage_failed", "사용률 조회 시작 실패")]
                 for pid, claim in claims.items():
                     self._release(pid, claim)
         return next((e for e in errors if e is not None), None)
@@ -897,7 +897,7 @@ class ProviderManager:
         except Exception as exc:
             if not isinstance(exc, ProviderError):
                 log.warning("프로바이더 조회 실패 %s: %s", provider, type(exc).__name__)
-                exc = ProviderError("usage_failed", "사용량 조회 실패: %s" % type(exc).__name__)
+                exc = ProviderError("usage_failed", "사용률 조회 실패: %s" % type(exc).__name__)
             if self.store.update_same(provider, rec, usage_error={
                     "code": exc.code, "message": exc.message, "at": now_i()}):
                 raise exc from None
@@ -921,7 +921,7 @@ class ProviderManager:
     def _kind(self, provider: str) -> str:
         slot = self.slots.get(provider) if isinstance(provider, str) else None
         if slot is None or slot.get("kind") not in self.specs:
-            raise ProviderError("unknown_provider", "지원하지 않는 프로바이더: %s" % str(provider)[:20])
+            raise ProviderError("unknown_provider", "미지원 프로바이더: %s" % str(provider)[:20])
         return slot["kind"]
 
     def _spec(self, provider: str) -> dict:
@@ -1049,7 +1049,7 @@ def parse_agy_usage(text: str) -> dict:
     비율이 빠진 창은 agy 가 "사용량 정보 없음"으로 알린 것이라(agy changelog) used_pct 를
     None 으로 둔다. 비율이 있는데 0~1 의 수가 아니면 형식이 바뀐 것으로 본다.
     """
-    bad = ProviderError("agy_format", "agy usage 응답 형식이 예상과 다름 - agy 버전을 확인하세요")
+    bad = ProviderError("agy_format", "agy usage 응답 형식 불일치, 버전 확인")
     try:
         data = json.loads(text)
         groups = data["command"]["data"]["groups"]
@@ -1129,7 +1129,7 @@ class AgyUsage:
         err = rec.get("usage_error")
         blocked = isinstance(err, dict) and err.get("code") in ("agy_missing", "agy_login")
         return {
-            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google · Antigravity CLI",
+            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google Antigravity CLI",
             "connected": bool(rec.get("usage")) and not blocked,
             "login_pending": False, "login_error": None,
             "usage": rec.get("usage"), "usage_at": rec.get("usage_at"), "usage_error": err,
@@ -1173,8 +1173,8 @@ class AgyUsage:
             except ProviderError as exc:
                 run.error = exc
             except Exception as exc:
-                log.warning("agy 사용량 조회 실패: %s", type(exc).__name__)
-                run.error = ProviderError("agy_failed", "agy 사용량 조회 실패: %s" % type(exc).__name__)
+                log.warning("agy 사용률 조회 실패: %s", type(exc).__name__)
+                run.error = ProviderError("agy_failed", "agy 사용률 조회 실패: %s" % type(exc).__name__)
             if run.error is not None and not self._closed:
                 # 마지막 정상 값(usage·usage_at)은 그대로 두고 오류만 적는다.
                 self.store.update(AGY_ID, usage_error={
@@ -1196,12 +1196,12 @@ class AgyUsage:
     def _fetch(self) -> dict:
         exe = self.exe or find_agy()
         if not exe or not os.path.isfile(exe):
-            raise ProviderError("agy_missing", "agy 미설치 - Antigravity CLI 를 찾지 못했습니다")
+            raise ProviderError("agy_missing", "agy 미설치, Antigravity CLI 찾기 실패")
         try:
             rc, out = self._exec([exe, "usage", "--json"], self.usage_timeout)
             if rc == 0:
                 return parse_agy_usage(out)
-            raise ProviderError("agy_failed", "agy usage 실패 (종료 코드 %d)" % rc)
+            raise ProviderError("agy_failed", "agy usage 실패(종료 코드 %d)" % rc)
         except ProviderError as exc:
             # 실패했을 때만 로그인 여부를 따로 묻는다(0 로그인, 1 로그인 안 됨).
             try:
@@ -1210,7 +1210,7 @@ class AgyUsage:
                 signed_out = False          # 확인도 실패하면 처음 원인을 보인다
             if signed_out:
                 raise ProviderError(
-                    "agy_login", "agy login 필요 - 이 서버의 사용자로 로그인되어 있지 않습니다") from None
+                    "agy_login", "서버 사용자 미로그인, agy login 필요") from None
             raise exc
 
     def _exec(self, cmd: list[str], timeout: float) -> tuple[int, str]:
@@ -1234,7 +1234,7 @@ class AgyUsage:
             except subprocess.TimeoutExpired:
                 self._kill(proc)
                 proc.wait()
-                raise ProviderError("agy_timeout", "agy 응답 시간 초과 (%g초)" % timeout) from None
+                raise ProviderError("agy_timeout", "agy 시간 초과(%g초)" % timeout) from None
             finally:
                 with self._lock:
                     self._proc = None
@@ -1267,7 +1267,7 @@ class FakeAgyUsage(AgyUsage):
         for group in (usage or {}).get("groups") or []:
             group.update(FakeProviderManager._relative_usage(group))
         return {
-            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google · Antigravity CLI",
+            "id": AGY_ID, "kind": AGY_ID, "name": "Antigravity", "vendor": "Google Antigravity CLI",
             "connected": bool(usage), "login_pending": False, "login_error": None,
             "usage": usage, "usage_at": now_i() - 180 if usage else None,
             "usage_error": self._fixture.get("usage_error"), "refreshing": False,

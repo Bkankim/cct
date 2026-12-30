@@ -51,14 +51,14 @@ def test_card_shows_7d_rejected_when_5h_window_missing(tmp_path):
     assert "7d 차단" in html
     assert "100%" in html
     assert '<span class="badge">미확인</span>' not in html
-    assert "아직 프로브하지 않았습니다" not in html
+    assert "아직 프로브 전" not in html
     assert "창 없음" in html            # 5h 칸만 사유 표시
 
 
 def test_card_unprobed_when_no_windows(tmp_path):
     html = render_cards(tmp_path, [account("fresh", {"5h": None, "7d": None})])["fresh"]
     assert '<span class="badge">미확인</span>' in html
-    assert "아직 프로브하지 않았습니다" in html
+    assert "아직 프로브 전" in html
 
 
 def render_fallback(tmp_path: Path, data: dict) -> dict:
@@ -202,7 +202,7 @@ def test_proxy_menu_lists_recent_failures_by_kind(tmp_path):
     px = {"installed": True, "epoch": "e", "version": 1, "label": "main", "proxy": "up", "status": {"peers": {}},
           "errors": [{"err": "overloaded_error", "n": 3, "last": 1}, {"err": "connect:<b>", "n": 1, "last": 1}]}
     html = run_mode(tmp_path, {"px": px, "accs": [], "now": 1}, "proxy")["read"]
-    assert "최근 24시간 실패: overloaded_error 3건 · connect:&lt;b&gt; 1건" in html
+    assert "최근 24시간 실패: overloaded_error 3건, connect:&lt;b&gt; 1건" in html
     assert "최근 24시간 실패" not in run_mode(tmp_path, {"px": {**px, "errors": []}, "accs": [], "now": 1}, "proxy")["read"]
 
 
@@ -238,7 +238,7 @@ def test_diag_line_only_when_there_is_a_problem(tmp_path):
     assert clean == ""
     assert "진단 경고 1" in w and "lock: busy" in w
     assert "진단 실패 1" in both and "진단 경고 1" in both and "mode: &lt;644&gt; 외 1건" in both
-    assert "결과를 받지 못했습니다" in empty              # 결과 없음은 정상이 아니다
+    assert "cct doctor 결과 수신 실패" in empty              # 결과 없음은 정상이 아니다
 
 
 def test_blocked_badge_survives_invalid_check(tmp_path):
@@ -332,7 +332,7 @@ def test_split_bar_parts(tmp_path):
     assert "Mac 직접 <b>40%</b>" in full and "laptop <b>18%</b>" in full and "그 외 <b>14%</b>" in full
     assert "tiny" not in full                 # 0.05%p 미만은 빼고 그린다
     assert full.index("Mac 직접") < full.index("laptop") < full.index("그 외")
-    assert "그 외 미상" in unknown
+    assert "그 외 모름" in unknown
     assert empty == ""
 
 
@@ -360,9 +360,9 @@ def detail(kind: str, sec: int) -> dict:
 def test_detail_names_the_window_it_measures(tmp_path):
     out = run_mode(tmp_path, {"dets": [detail("7d", 7 * 86400), detail("5h", 5 * 3600)], "usd": []}, "detail")["dets"]
     week, five = out
-    assert "7일 창 1%당 토큰" in week["insights"] and "끝난 7일 창" in week["insights"]
+    assert "7d 창 1%당 토큰" in week["insights"] and "끝난 7d 창" in week["insights"]
     assert "5h" not in week["insights"] and "5시간" not in week["insights"]
-    assert "5시간 창 1%당 토큰" in five["insights"] and "끝난 5시간 창" in five["insights"]
+    assert "5h 창 1%당 토큰" in five["insights"] and "끝난 5h 창" in five["insights"]
     span = lambda h: re.search(r'<td class="tm">([^<]*)', h["windows"]).group(1)
     assert len(re.findall(r"\d+/\d+", span(week))) == 2         # 7일 창은 끝 날짜도 있어야 읽힌다
     assert len(re.findall(r"\d+/\d+", span(five))) == 1
@@ -395,7 +395,7 @@ def test_force_switch_says_why_it_is_off(tmp_path):
     a = account("main", {"7d": {"utilization": 0.1, "reset": int(time.time()) + 86400, "status": "allowed"}})
     a["active"] = True
     html = render_cards(tmp_path, [a])["main"]
-    assert '<span class="hint write-hint">강제 전환은 편집 모드에서 켜집니다</span>' in html
+    assert '<span class="hint write-hint">강제 전환: 편집 모드 필요</span>' in html
     a["active"] = False
     assert "강제 전환" not in render_cards(tmp_path, [a])["main"]
     assert 'title="7일 프리미엄 (7f)"' in html                   # 카드의 7f 도 상세와 같은 이름
@@ -443,8 +443,8 @@ def render_services(tmp_path: Path, svc: list[dict]) -> dict[str, str]:
 def test_service_menu_fallback_toggle(tmp_path):
     on = render_services(tmp_path, [{"name": "memsvc", "label": "alpha", "state": "ok", "fallback": True}])
     off = render_services(tmp_path, [{"name": "memsvc", "label": "alpha", "state": "ok", "fallback": False}])
-    assert "memsvc · alpha ↻</summary>" in on["write"]
-    assert "memsvc · alpha</summary>" in off["write"]
+    assert "memsvc: alpha ↻</summary>" in on["write"]
+    assert "memsvc: alpha</summary>" in off["write"]
     import re
     tog = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["write"]).group(0)
     assert 'data-svc="memsvc"' in tog and 'data-on="0"' in tog and 'aria-checked="true"' in tog
@@ -453,7 +453,7 @@ def test_service_menu_fallback_toggle(tmp_path):
     assert 'data-on="1"' in tog_off and 'aria-checked="false"' in tog_off
     tog_read = re.search(r'<button[^>]*data-act="svc-fb"[^>]*>', on["read"]).group(0)
     assert "disabled" in tog_read
-    assert "429 때 폴백 순서 따르기" in on["write"]
+    assert "429 때 폴백 순서 적용" in on["write"]
 
 
 def render_proxy(tmp_path: Path, px) -> dict:
@@ -473,13 +473,13 @@ def test_proxy_button(tmp_path):
                                "pc-c": {"last_seen": 100, "acked_epoch": "e1", "acked": 5}}}}
     out = render_proxy(tmp_path, px)
     w = out["write"]
-    assert "전역 · alpha" in w
-    assert "pc-a · 적용됨" in w and "pc-b · 대기" in w and "pc-c · 끊김" in w   # 색만이 아니라 글자로
+    assert "전역: alpha" in w
+    assert "pc-a: 적용 완료" in w and "pc-b: 대기" in w and "pc-c: 연결 끊김" in w   # 색만이 아니라 글자로
     assert 'data-act="proxy-use" data-l="beta" data-needs-write>' in w
     assert 'data-l="alpha" disabled aria-current="true"' in w                    # 지금 계정은 못 누름
     assert 'data-l="beta" data-needs-write disabled' in out["read"]             # 편집 모드 밖
     named = render_proxy(tmp_path, dict(px, names={"pc-a": "desk"}))["write"]
-    assert "desk · 적용됨" in named and "pc-a · " not in named and "pc-b · 대기" in named   # 별칭 표에 있는 기기만 바꿈
+    assert "desk: 적용 완료" in named and "pc-a: " not in named and "pc-b: 대기" in named   # 별칭 표에 있는 기기만 바꿈
     assert render_proxy(tmp_path, {"installed": False})["write"] == ""          # 미설치면 숨김
     assert render_proxy(tmp_path, dict(px, proxy="down"))["write"] == ""     # 응답 없음이면 숨김(스펙 3절)
 
@@ -532,7 +532,7 @@ def test_agy_card_two_groups(tmp_path):
     for key in ("p:agy:gemini:5h", "p:agy:gemini:7d", "p:agy:3p:5h"):
         assert key in card
     assert "18%" in card and "37%" in card
-    assert "리셋 -" in card and "확인 불가" in card                 # 초기화 시각 없음 · 비율 없음
+    assert "초기화 -" in card and "확인 불가" in card                 # 초기화 시각 없음 · 비율 없음
     assert "&lt;models&gt;" in card and "<models>" not in card
     assert "prov-login" not in card and "prov-logout" not in card
     assert "마지막 정상" not in card
@@ -593,7 +593,7 @@ def test_refresh_not_started_is_not_reported_done(tmp_path, click):
         {"state": st(running=["a"]), "reply": {**START, "targets": ["a"]}, "click": {"act": "usage", "l": "a"}},
         {"reply": MERGED, "click": click},
         {"tick": 1}, {"state": st(), "tick": 2}])
-    assert "이미 다른 갱신이 진행 중" in texts(out)[0]
+    assert "다른 갱신 진행 중" in texts(out)[0]
     assert texts(out)[1:] == ["a 갱신 완료"]          # 앞선 a 는 끝까지 추적하고, 두 번째는 완료라 하지 않는다
 
 
@@ -611,7 +611,7 @@ def test_refresh_reports_failed_accounts(tmp_path):
         {"tick": 1}, {"state": st(failed=["b"]), "tick": 2},
         {"state": st(running=["b"]), "reply": {**START, "targets": ["b"]}, "click": {"act": "usage", "l": "b"}},
         {"tick": 1}, {"state": st(failed=["b"]), "tick": 2}])
-    assert out["toasts"] == [{"text": "전체 갱신 일부 실패: b", "bad": True}, {"text": "b 갱신 실패: 사용량 응답을 받지 못했습니다", "bad": True}]
+    assert out["toasts"] == [{"text": "전체 갱신 일부 실패: b", "bad": True}, {"text": "b 갱신 실패: 사용률 응답 없음", "bad": True}]
 
 
 @pytest.mark.parametrize("pid,name,key", [("openai", "GPT", "gpt"), ("xai", "Grok", "grok")])
@@ -624,8 +624,8 @@ def test_provider_refresh_failure_is_reported(tmp_path, pid, name, key):
         # 앞선 실패가 남아 있어도 이번 조회가 성공하면 완료다
         {"state": st(**{key: {**ERR, "refreshing": True}}), "reply": START, "click": click},
         {"tick": 1}, {"state": st(), "tick": 2}])
-    assert out["toasts"] == [{"text": name + " 사용량 갱신 실패: HTTP 401", "bad": True},
-                             {"text": name + " 사용량 갱신 완료", "bad": False}]
+    assert out["toasts"] == [{"text": name + " 사용률 갱신 실패: HTTP 401", "bad": True},
+                             {"text": name + " 사용률 갱신 완료", "bad": False}]
 
 
 def test_provider_disconnected_while_refreshing(tmp_path):
@@ -643,7 +643,7 @@ def test_overlapping_refreshes_are_all_tracked(tmp_path):
         {"state": st(running=["a"], gpt={"refreshing": True}), "reply": START,
          "click": {"act": "prov-refresh", "p": "openai"}},
         {"tick": 1}, {"state": st(running=["a"]), "tick": 2}, {"state": st(), "tick": 2}])
-    assert texts(out) == ["GPT 사용량 갱신 완료", "a 갱신 완료"]
+    assert texts(out) == ["GPT 사용률 갱신 완료", "a 갱신 완료"]
 
 
 def test_refreshes_finishing_together_share_one_toast(tmp_path):
@@ -654,7 +654,7 @@ def test_refreshes_finishing_together_share_one_toast(tmp_path):
          "click": {"act": "prov-refresh", "p": "openai"}},
         {"tick": 1}, {"state": st(gpt=ERR), "tick": 2}])
     assert len(out["toasts"]) == 1 and out["toasts"][0]["bad"] is True
-    assert "a 갱신 완료" in texts(out)[0] and "GPT 사용량 갱신 실패: HTTP 401" in texts(out)[0]
+    assert "a 갱신 완료" in texts(out)[0] and "GPT 사용률 갱신 실패: HTTP 401" in texts(out)[0]
 
 
 def test_auto_provider_refresh_keeps_account_tracking(tmp_path):
@@ -725,7 +725,7 @@ def test_scan_progress_shows_when_period_is_empty(tmp_path):
     assert "스캔 중 (1/4)" in busy["tok-body"] and "첫 스캔" not in busy["tok-body"]
     assert "$5" in busy["kpi-30d"]                        # 30일 숫자는 남는다
     assert "첫 스캔 중 (1/4)" in first["tok-body"] and "$" not in first["kpi-30d"]
-    assert "집계된 사용 기록이 없습니다" in idle["tok-body"]
+    assert "집계 기록 없음" in idle["tok-body"]
 
 
 # ---------------------------------------------------------------- 추정 단가 표시
@@ -749,7 +749,7 @@ def test_cost_area_names_estimated_models(tmp_path):
     got = run_steps(tmp_path, [{"state": st(), "open": "", "tok": {"30": est}}, {"snap": "s"}])["snaps"]["s"]
     assert got["cost-est-hidden"] is False
     assert "추정 단가 포함" in got["cost-est"] and "Opus 5.7(Opus 5 단가로 계산)" in got["cost-est"]
-    assert "추정 · Opus 5 단가" in got["tok-models"]       # 툴팁이 아니라 글자로 - 터치에서도 보인다
+    assert "추정 (Opus 5 단가)" in got["tok-models"]       # 툴팁이 아니라 글자로 - 터치에서도 보인다
     assert "추정 단가 포함" in got["tok-body"]              # 그날 막대의 설명
 
 
@@ -797,9 +797,9 @@ def test_account_detail_marks_estimates(tmp_path, estimated):
     assert "이번 달 API 환산" in got and "캐시 쓰기" in got      # 상세와 요청 목록이 실제로 그려졌다
     if estimated:
         assert "추정 단가 포함: Opus 5.7(Opus 5 단가로 계산)" in got
-        assert got.count("추정 · Opus 5 단가") == 2             # 모델별 막대와 요청 줄
+        assert got.count("추정 (Opus 5 단가)") == 2             # 모델별 막대와 요청 줄
     else:
-        assert "추정 단가" not in got and "추정 · " not in got
+        assert "추정 단가" not in got and "추정 (Opus" not in got
 
 
 # ---------------------------------------------------------------- 읽기와 전환의 순서
@@ -840,7 +840,7 @@ def test_screen_order(case, want):
     ("push_lost", {"early": 0, "gaps": [2000, 4000, 8000], "before": 3, "healed": 2, "polls": True}),
     ("push_hidden", {"used": True, "cut": True, "back": 1, "idle": False, "woke": True}),
     ("known", {"shown": True, "button": False,
-               "said": "전체 갱신: 새로 물을 계정 없음 · 방금 지나간 요청의 값 1개, 60초 안에 조회함 1개, 토큰 무효 1개"}),
+               "said": "전체 갱신: 새로 조회할 계정 없음, 방금 지나간 요청의 값 1개, 60초 내 조회 1개, 토큰 무효 1개"}),
     ("age_only", {"quiet": 0, "text": "2초 전", "moved": True, "swaps": 1}),
 ])
 def test_pushed_state(case, want):
@@ -863,7 +863,7 @@ def test_card_names_windows_older_than_the_card(tmp_path):
 def test_screen_survives_one_dead_source():
     out = net("one_dead")
     assert out["quiet"] == "" and out["healed"] == "" and out["drawn"] == C
-    assert "어디서 썼나 2분 전 값" in out["note"]
+    assert "출처 2분 전 값" in out["note"]
 
 
 def test_old_answer_is_named_when_the_server_cannot_refresh():

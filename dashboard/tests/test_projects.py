@@ -308,7 +308,7 @@ def test_projects_table_escapes_and_folds(tmp_path):
     rows = [{"project": "p%d" % i, "cost": 100.0 - i, "task": None, "bots": []} for i in range(10)]
     rows[0].update(project="<b>x", task="<i>t", bots=["helper"])
     out = run_mode(tmp_path, {"projects": rows}, "projects")
-    assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t · 띄운 봇 helper" in out["short"] and "<b>x" not in out["short"]
+    assert "&lt;b&gt;x" in out["short"] and "&lt;i&gt;t, 부른 봇 helper" in out["short"] and "<b>x" not in out["short"]
     assert "p7" in out["short"] and "p8" not in out["short"] and "나머지 2개 펼치기" in out["short"]
     assert "p9" in out["all"] and "접기" in out["all"]
 
@@ -319,7 +319,7 @@ def test_failed_orca_reader_is_logged_and_the_others_still_run(home, monkeypatch
     monkeypatch.setattr(pj.Projects, "_read_worktrees", lambda self: 1 / 0)
     p = make(home)
     assert p.db.session_parents() == {S_WORK: S_BOT} and p.place(str(home / ".orca/bots/bot-1"))["label"] == "helper"
-    assert [r.getMessage() for r in caplog.records] == ["바깥 자료 읽기 실패(<lambda>): ZeroDivisionError"]
+    assert [r.getMessage() for r in caplog.records] == ["외부 자료 읽기 실패(<lambda>): ZeroDivisionError"]
 
 
 def test_old_row_without_path_keeps_its_folder_name(home):
@@ -484,5 +484,5 @@ def test_projects_table_shows_source_grade_and_bot_grade_apart(tmp_path):
             {"project": "plain", "cost": 9.0, "bots": [], "grades": {}, "callers": []}]
     out = run_mode(tmp_path, {"projects": rows}, "projects")["all"]
     assert "대화 기록에 없는 요청" not in out                    # 패널 위 합계 줄은 두지 않는다
-    assert "실측 $3.00 · 추정 $2.00 · 부른 봇 helper(추정)" in out
-    assert "실측 $1.00 · 부른 봇 a, b(일부 추정), c(모름) 외 1" in out
+    assert "실측 $3.00, 추정 $2.00, 부른 봇 helper(추정)" in out
+    assert "실측 $1.00, 부른 봇 a, b(일부 추정), c(모름) 외 1" in out

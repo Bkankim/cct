@@ -114,7 +114,7 @@ def _tail(fh: Any, pos: int) -> str:
 
 def _num(v: Any) -> int:
     if type(v) is not int or not 0 <= v < 1 << 40:
-        raise ValueError("토큰 수가 아님")
+        raise ValueError("토큰 수 아님")
     return v
 
 
@@ -129,7 +129,7 @@ def _tokens(u: dict) -> tuple[int, int, int, int]:
     else:
         cr = _num(_num(u.get("cachedInputTokens")) - cw)
     if cr + cw > total or _num(u.get("reasoningOutputTokens", 0)) > out or u.get("totalTokens", total + out) != total + out:
-        raise ValueError("토큰 수끼리 어긋남")
+        raise ValueError("토큰 수 불일치")
     return total - cr - cw, cr, cw, out
 
 
@@ -150,7 +150,7 @@ def parse_line(raw: bytes) -> tuple | None:
         return None
     rid, ts = d.get("requestId"), d.get("timestamp")
     if not (isinstance(rid, str) and rid and type(ts) is int and 0 < ts < 1 << 43):
-        raise ValueError("요청 번호나 시각 없음")
+        raise ValueError("요청 ID나 시각 없음")
 
     def text(*names: str) -> str:
         got = next((d[n] for n in names if isinstance(d.get(n), str) and d[n]), "")
@@ -314,7 +314,7 @@ class AgyLog:
         except FileNotFoundError:
             return None
         if not stat.S_ISREG(st.st_mode):
-            raise PermissionError("링크는 따라가지 않는다")
+            raise PermissionError("일반 파일 아님")
         return st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode
 
     @staticmethod
@@ -391,7 +391,7 @@ class AgyLog:
                 except (ValueError, RecursionError):
                     uniq = "bad:" + digest("%s %d" % (key, pos))
                     row = row or (uniq, "?" + AGY, told.get(uniq, last), "", conv, "", "", "", "bad", 0, 0, 0, 0)
-                    log.warning("agy 대화 기록 한 줄은 형식이 달라 읽지 못함")
+                    log.warning("agy 대화 기록 한 줄 읽기 실패(다른 형식)")
             pos += 0 if half else len(raw)
             if row:
                 rows.append(row)
@@ -572,7 +572,7 @@ class CallLog:
         assert self.path is not None
         try:
             if self.path.is_symlink():
-                raise PermissionError("링크는 따라가지 않는다")
+                raise PermissionError("심볼릭 링크 미추적")
             fh = open(self.path, "rb")
         except FileNotFoundError:
             self.state = "missing"
@@ -640,7 +640,7 @@ class CallLog:
         self._save(rows, {"ino": ino, "pos": pos, "tail": _tail(fh, pos)})
         self.state, self.read_at = "reading" if pos - start > CHUNK else "ok", int(time.time())
         if bad:
-            log.warning("GPT 요청 기록 %d줄은 형식이 달라 읽지 못함", bad)
+            log.warning("GPT 요청 기록 %d줄 읽기 실패(다른 형식)", bad)
         return count
 
     def _save(self, rows: list[tuple], pos: dict) -> None:
@@ -663,7 +663,7 @@ class CallLog:
         except Exception as exc:                   # 남의 파일이라 무엇이 들어 있을지 모른다
             if not self._closed:
                 self.sessions_ok = False
-                log.warning("codex 세션 기록을 읽지 못함: %s", type(exc).__name__)
+                log.warning("codex 세션 기록 읽기 실패: %s", type(exc).__name__)
         self._scanned = True
         self._behind = self._behind or not self.sessions_ok        # 못 연 것은 열릴 때까지 다시 본다
         self._read_sessions_at = time.monotonic()
@@ -704,7 +704,7 @@ class CallLog:
                 lost += 1
         self.relink()
         if lost and self.sessions_ok:
-            log.warning("codex 세션 기록의 파일이나 폴더 %d개를 열지 못함", lost)
+            log.warning("codex 세션 기록 파일, 폴더 %d개 열기 실패", lost)
         return not lost
 
     def _forget(self, conv: str | None, moved: bool = False) -> None:
@@ -740,7 +740,7 @@ class CallLog:
                 cwd, creator, began = p.get("cwd"), p.get("creator_account_id"), _stamp(p.get("timestamp"))
                 digest("%s %s" % (root, cwd))      # 저장할 수 없는 글자가 있으면 ValueError
                 if not re.fullmatch(r"[\w-]{1,80}", root):
-                    raise ValueError("세션 번호가 아님")
+                    raise ValueError("세션 ID 아님")
                 cwd = MAIL_RE.sub("(메일)", cwd) if isinstance(cwd, str) else None
                 session = (conv, GPT, root, cwd, int(began) if began else None,
                            digest(creator) if isinstance(creator, str) and creator else None, int(root == sid))

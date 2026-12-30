@@ -320,7 +320,7 @@ def test_add_passes_token_only_on_stdin(client, app, tmp_path):
     assert FAKE_TOKEN not in json.dumps(out, ensure_ascii=False)
     assert FAKE_TOKEN not in app.state.path.read_text(encoding="utf-8")
     assert all(FAKE_TOKEN not in entry["cmd"] for entry in out["state"]["log"])
-    assert out["state"]["log"][0]["cmd"] == "cct add newone (stdin 전달, 값 미기록)"
+    assert out["state"]["log"][0]["cmd"] == "cct add newone (stdin, 값 미기록)"
     assert "newone" in [a["label"] for a in out["state"]["accounts"]]
 
 
@@ -409,7 +409,7 @@ def test_fp_derives_duplicates(client):
 def test_use_and_off(client, app):
     code, out = client.post("/api/use", {"label": "alt4"})
     assert code == 200
-    assert out["hint"] == "열린 터미널은 cct refresh"
+    assert out["hint"] == "열린 터미널: cct refresh"
     assert out["state"]["status"]["active"] == "alt4"
     assert [a["active"] for a in out["state"]["accounts"] if a["label"] == "alt4"] == [True]
     # sticky 가 꺼진 clean env 로는 use 가 rc 1 이므로 이 호출만 CCT_STICKY=1 을 쓴다.
@@ -3366,7 +3366,7 @@ def test_probe_failure_alert_names_the_cause(app):
         app._update_alerts("main", {"state": "ok", "windows": {}})
         app._update_alerts("main", {"state": state, "windows": None})
     assert len(sent) == 3
-    assert "401" in sent[0] and "확인 못 함" in sent[1] and "해석 실패" in sent[2]
+    assert "401" in sent[0] and "토큰 무효 여부 미확인" in sent[1] and "해석 실패" in sent[2]
     assert app.state.alerts_view(1)["events"][0]["status"] == "parse_error"
     app._update_alerts("main", {"state": "ok", "windows": {}})
     app._update_alerts("main", {"state": "no_response", "windows": None, "probe": {"denied": "403"}})
@@ -3412,12 +3412,12 @@ def test_scan_logs_first_summary_and_new_broken_lines_once(tmp_path, pricing, ca
         return [(r.levelname, r.getMessage()) for r in caplog.records]
 
     (level, text), = scan()
-    assert level == "WARNING" and "바뀐 1개" in text and "깨진 줄 1개" in text
+    assert level == "WARNING" and "바뀐 1개" in text and "깨진 1줄" in text
     assert scan() == []                                                  # 바뀐 것이 없다
     with open(f, "a", encoding="utf-8") as fh:
         fh.write("}}\n")                                                 # 쓰던 줄이 깨진 채 끝났다
     (level, text), = scan()
-    assert level == "WARNING" and "깨진 줄 1개" in text                  # 앞서 알린 줄은 다시 세지 않는다
+    assert level == "WARNING" and "깨진 1줄" in text                  # 앞서 알린 줄은 다시 세지 않는다
 
 
 def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, tmp_path, caplog):
@@ -3436,7 +3436,7 @@ def test_proxy_ingest_reports_skipped_lines_and_keeps_error_kinds(client, app, t
     with open(path, "a", encoding="utf-8") as fh:
         fh.write("깨진 줄\n")
     assert srv.proxy_ingest(app.db, path) == 8
-    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == ["프록시 기록 1줄은 형식이 달라 건너뜀"]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == ["프록시 기록 1줄 제외(다른 형식)"]
     assert app.db.conn.execute("SELECT cache_write, cache_write_1h, err FROM proxy_requests WHERE rid = 'e1'").fetchone() == (
         30, 20, "overloaded_error")
     errs = client.get("/api/proxy")[1]["errors"]
@@ -3456,7 +3456,7 @@ def test_rebuild_is_logged_for_an_old_db_only(tmp_path, caplog):
         db.conn.execute("ALTER TABLE proxy_requests DROP COLUMN err")
     db.close()
     srv.TokenScanner(srv.DashDB(tmp_path / "d.sqlite3"), tmp_path / "none")
-    assert [r.getMessage().split(" - ")[0] for r in caplog.records] == ["프록시 기록 표에 새 칸", "단가표나 집계 형식이 바뀜"]
+    assert [r.getMessage().split(", ")[0] for r in caplog.records] == ["프록시 기록 표에 열 추가", "단가표나 집계 형식 변경"]
 
 
 def test_source_commit_is_short_hash_or_dash(monkeypatch):
