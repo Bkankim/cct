@@ -23,7 +23,7 @@ sub="${1-}"
 case "$sub" in
   helper|stopfail|session|proxy-snapshot|proxy-429|proxy-bump) ;;
   *)
-    echo "사용법: cct-fallback.sh helper|stopfail|session|proxy-snapshot|proxy-429 ..." >&2
+    echo "사용법: cct-fallback.sh helper|stopfail|session|proxy-snapshot|proxy-429|proxy-bump ..." >&2
     exit 2
     ;;
 esac

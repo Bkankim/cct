@@ -106,7 +106,7 @@ _cct_wallet_require_safe() {
   _cct_wallet_path_state
   state=$?
   [ "$state" -ne 2 ] || {
-    echo "❌ wallet 경로가 읽을 수 있는 일반 파일이 아님: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 파일 오류: 읽기 가능한 일반 파일 아님 ($CCT_ENV_FILE)" >&2
     return 1
   }
   return 0
@@ -173,9 +173,9 @@ _cct_label_for() {  # $1 = CCT_TOKEN_XXX
 _cct_validate_label() {  # $1 = label
   local LC_ALL=C
   case "${1-}" in
-    "") echo "❌ 라벨이 비어 있음" >&2; return 2 ;;
+    "") echo "❌ 빈 라벨" >&2; return 2 ;;
     *[!a-z0-9_]*|[!a-z0-9_]*)
-      echo "❌ 라벨은 소문자 영문/숫자/_ 만 허용 (받은 값: '$1')" >&2; return 2 ;;
+      echo "❌ 라벨: 영소문자, 숫자, _만 허용 ('$1')" >&2; return 2 ;;
   esac
   return 0
 }
@@ -190,7 +190,7 @@ _cct_list() {
   _cct_wallet_require_safe || return 1
   active="$(_cct_active_label)"
   labels="$(_cct_labels)" || return 1
-  [ -n "$labels" ] || { echo "  (등록된 계정 없음 — cct add <라벨>)"; return; }
+  [ -n "$labels" ] || { echo "  (계정 없음, cct add <라벨>)"; return; }
   printf '%s\n' "$labels" | while IFS= read -r lc; do
     [ -n "$lc" ] || continue
     v="$(_cct_envtok "$(_cct_key "$lc")")"
@@ -312,7 +312,7 @@ _cct_check_one() {  # $1 = 라벨
   # N6: claude 실제 바이너리를 절대경로로 해석(사용자 claude 함수/alias 우회). timeout/gtimeout 는 이미 함수를
   #     우회하지만 perl·무제한 fallback 은 아니므로 절대경로를 모든 분기에 동일하게 넘긴다.
   if [ -n "${ZSH_VERSION:-}" ]; then cb="$(whence -p claude 2>/dev/null || true)"; else cb="$(type -P claude 2>/dev/null || true)"; fi
-  if [ -z "$cb" ]; then echo "  $1 : ⚠️ 점검 불가 (claude 가 PATH 에 없음)"; return 1; fi
+  if [ -z "$cb" ]; then echo "  $1 : ⚠️ 점검 불가 (PATH에 claude 없음)"; return 1; fi
   # </dev/null 필수: 전체 점검 루프에서 claude 가 while 루프의 stdin(다음 라벨)을 삼키는 것 방지
   # ANTHROPIC_OAUTH_TOKEN 도 검사 라벨로 덮는다 - sticky 셸의 활성 계정 미러 상속 차단.
   # 현재 claude 는 이 변수를 인증에 쓰지 않지만(실측), 프로브 env 자기일관성을 위한 방어.
@@ -321,7 +321,7 @@ _cct_check_one() {  # $1 = 라벨
   if ( _cct_px_unset_env; CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1 ); then
     echo "  $1 : ✅ 유효"; return 0
   else
-    echo "  $1 : ❌ 무효/실패 (재발급 필요할 수 있음)"; return 1
+    echo "  $1 : ❌ 무효나 실패 (재발급 필요 가능성)"; return 1
   fi
 }
 
@@ -335,7 +335,7 @@ _cct_check() {
   local labels lc rc=0
   labels="$(_cct_labels)"
   [ -n "$labels" ] || { echo "  (등록된 계정 없음)"; return 2; }   # 점검한 계정이 0개면 통과가 아니다
-  echo "전체 계정 토큰 점검 (실제 호출, 계정당 ~수초)…"
+  echo "전체 토큰 점검 (실제 호출, 계정당 수 초)"
   # here-string 으로 루프를 현재 셸에서 실행(파이프 서브셸 금지) → rc 보존
   while IFS= read -r lc; do
     [ -n "$lc" ] || continue
@@ -351,7 +351,7 @@ _cct_wallet_mode() {
 }
 
 _cct_wallet_busy() {
-  echo "❌ wallet busy: 다른 cct 프로세스가 지갑을 변경 중이거나 잠금 상태를 확인할 수 없음" >&2
+  echo "❌ 지갑 사용 중: 다른 cct 프로세스가 지갑을 변경 중이거나 잠금 확인 불가" >&2
   return 1
 }
 
@@ -450,7 +450,7 @@ _cct_wallet_create_lock() {
 _cct_wallet_acquire_lock() {
   local lock="$1" now owner pid epoch state
   now="$(_cct_system date +%s)" || {
-    echo "❌ wallet lock: 현재 시간 확인 실패" >&2
+    echo "❌ 지갑 잠금: 시간 확인 실패" >&2
     return 1
   }
 
@@ -560,9 +560,9 @@ _cct_wallet_mutate() (
     if [ "$transaction_pending" -eq 1 ]; then
       if _cct_wallet_restore_locked; then
         transaction_pending=0
-        echo "❌ signal 수신 — wallet 롤백 완료" >&2
+        echo "❌ 시그널 수신, 지갑 되돌리기 완료" >&2
       else
-        echo "❌ signal 수신 — wallet 롤백 실패" >&2
+        echo "❌ 시그널 수신, 지갑 되돌리기 실패" >&2
       fi
     fi
     exit 1
@@ -578,7 +578,7 @@ _cct_wallet_mutate() (
   wallet_state=$?
   if [ "$wallet_state" -eq 2 ] ||
     { [ "$operation" != "store" ] && [ "$wallet_state" -ne 0 ]; }; then
-    echo "❌ wallet 경로가 읽을 수 있는 일반 파일이 아님: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 파일 오류: 읽기 가능한 일반 파일 아님 ($CCT_ENV_FILE)" >&2
     exit 1
   fi
   # 폴백 상태가 있으면 지갑을 바꾸기 전에 폴백 잠금도 잡는다(순서: 지갑 → 폴백). 못 잡으면 지갑도 바꾸지
@@ -586,7 +586,7 @@ _cct_wallet_mutate() (
   fb_locked=0
   if [ -d "$(_cct_fb_dir)" ] && [ ! -L "$(_cct_fb_dir)" ]; then
     _cct_fb_lock || {
-      echo "❌ 폴백 상태가 잠겨 있어 지갑을 바꾸지 않음 ($(_cct_fb_dir)/.lock) - 잠시 뒤 다시 시도" >&2
+      echo "❌ 지갑 미변경: 폴백 잠금 ($(_cct_fb_dir)/.lock), 잠시 뒤 재시도" >&2
       exit 1
     }
     fb_locked=1
@@ -605,11 +605,11 @@ _cct_wallet_mutate() (
   esac
 
   tmp="$(_cct_system mktemp "${CCT_ENV_FILE}.tmp.XXXXXX" 2>/dev/null)" || {
-    echo "❌ wallet temp 생성 실패: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 임시 파일 생성 실패: $CCT_ENV_FILE" >&2
     exit 1
   }
   _cct_system chmod 600 "$tmp" 2>/dev/null || {
-    echo "❌ wallet temp 권한 설정 실패: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 임시 파일 권한 설정 실패: $CCT_ENV_FILE" >&2
     exit 1
   }
 
@@ -634,12 +634,12 @@ _cct_wallet_mutate() (
             if (!label_seen) print "#cctlabel:" k "=" l
           }
         ' "$CCT_ENV_FILE" > "$tmp" || {
-          echo "❌ wallet 내용 생성 실패: $CCT_ENV_FILE" >&2
+          echo "❌ 지갑 내용 생성 실패: $CCT_ENV_FILE" >&2
           exit 1
         }
       else
         builtin printf '%s=%s\n#cctlabel:%s=%s\n' "$old_key" "$tok" "$old_key" "$old_label" > "$tmp" || {
-          echo "❌ wallet 내용 생성 실패: $CCT_ENV_FILE" >&2
+          echo "❌ 지갑 내용 생성 실패: $CCT_ENV_FILE" >&2
           exit 1
         }
       fi
@@ -652,7 +652,7 @@ _cct_wallet_mutate() (
         { print }
         END { if (!key_seen) exit 42 }
       ' "$CCT_ENV_FILE" > "$tmp" || {
-        echo "❌ wallet 계정 삭제 내용 생성 실패: $CCT_ENV_FILE" >&2
+        echo "❌ 지갑 계정 삭제 내용 생성 실패: $CCT_ENV_FILE" >&2
         exit 1
       }
       ;;
@@ -681,52 +681,52 @@ _cct_wallet_mutate() (
           if (!label_seen) print "#cctlabel:" newk "=" newlabel
         }
       ' "$CCT_ENV_FILE" > "$tmp" || {
-        echo "❌ wallet 계정 이름 변경 내용 생성 실패: $CCT_ENV_FILE" >&2
+        echo "❌ 지갑 계정 이름 변경 내용 생성 실패: $CCT_ENV_FILE" >&2
         exit 1
       }
       ;;
     *)
-      echo "❌ wallet mutation 종류가 유효하지 않음" >&2
+      echo "❌ 지갑 변경 종류 오류" >&2
       exit 1
       ;;
   esac
 
   _cct_system chmod 600 "$tmp" 2>/dev/null || {
-    echo "❌ wallet temp 권한 설정 실패: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 임시 파일 권한 설정 실패: $CCT_ENV_FILE" >&2
     exit 1
   }
 
   if [ -e "$CCT_ENV_FILE" ] || [ -L "$CCT_ENV_FILE" ]; then
     [ ! -L "$backup" ] || {
-      echo "❌ wallet backup 경로가 심볼릭 링크임: $backup" >&2
+      echo "❌ 지갑 백업 오류: 심볼릭 링크 ($backup)" >&2
       exit 1
     }
     if [ -e "$backup" ] && [ ! -f "$backup" ]; then
-      echo "❌ wallet backup 경로가 일반 파일이 아님: $backup" >&2
+      echo "❌ 지갑 백업 오류: 일반 파일 아님 ($backup)" >&2
       exit 1
     fi
     backup_tmp="$(_cct_system mktemp "${backup}.tmp.XXXXXX" 2>/dev/null)" || {
-      echo "❌ wallet backup temp 생성 실패: $backup" >&2
+      echo "❌ 지갑 백업 임시 파일 생성 실패: $backup" >&2
       exit 1
     }
     _cct_system chmod 600 "$backup_tmp" 2>/dev/null || {
-      echo "❌ wallet backup temp 권한 설정 실패: $backup" >&2
+      echo "❌ 지갑 백업 임시 파일 권한 설정 실패: $backup" >&2
       exit 1
     }
     _cct_system cp "$CCT_ENV_FILE" "$backup_tmp" 2>/dev/null || {
-      echo "❌ wallet backup 생성 실패: $backup" >&2
+      echo "❌ 지갑 백업 생성 실패: $backup" >&2
       exit 1
     }
     _cct_system chmod 600 "$backup_tmp" 2>/dev/null || {
-      echo "❌ wallet backup 권한 설정 실패: $backup" >&2
+      echo "❌ 지갑 백업 권한 설정 실패: $backup" >&2
       exit 1
     }
     [ "$(_cct_wallet_mode "$backup_tmp")" = "600" ] || {
-      echo "❌ wallet backup 권한 확인 실패: $backup" >&2
+      echo "❌ 지갑 백업 권한 확인 실패: $backup" >&2
       exit 1
     }
     _cct_system mv "$backup_tmp" "$backup" 2>/dev/null || {
-      echo "❌ wallet backup atomic replace 실패: $backup" >&2
+      echo "❌ 지갑 백업 원자적 교체 실패: $backup" >&2
       exit 1
     }
     backup_tmp=""
@@ -734,7 +734,7 @@ _cct_wallet_mutate() (
 
   [ -z "$active_action" ] || transaction_pending=1
   _cct_system mv "$tmp" "$CCT_ENV_FILE" 2>/dev/null || {
-    echo "❌ wallet atomic replace 실패: $CCT_ENV_FILE" >&2
+    echo "❌ 지갑 원자적 교체 실패: $CCT_ENV_FILE" >&2
     exit 1
   }
   tmp=""
@@ -749,9 +749,9 @@ _cct_wallet_mutate() (
   if [ "$active_failed" -ne 0 ]; then
     if _cct_wallet_restore_locked; then
       transaction_pending=0
-      echo "❌ 활성 프로필 변경 실패 — wallet 롤백 완료" >&2
+      echo "❌ 활성 계정 변경 실패, 지갑 되돌리기 완료" >&2
     else
-      echo "❌ 활성 프로필 변경 실패 — wallet 롤백도 실패" >&2
+      echo "❌ 활성 계정 변경 실패, 지갑 되돌리기도 실패" >&2
     fi
     trap '_cct_wallet_on_signal' HUP INT TERM
     exit 1
@@ -810,33 +810,33 @@ _cct_add_internal() {
   [ "$#" -eq 1 ] || { echo "사용법: cct add <라벨>    예: cct add alt1"; return 2; }
   label="$1"
   # 입력 검증을 토큰 붙여넣기 전에 먼저 (실패 시 헛수고 방지)
-  _cct_reserved_label "$label" && { echo "❌ '$label' 는 예약어(서브커맨드)라 라벨로 쓸 수 없음. 다른 이름을 쓰세요." >&2; return 2; }
+  _cct_reserved_label "$label" && { echo "❌ '$label' 라벨 불가: 예약어(서브커맨드), 다른 이름 사용" >&2; return 2; }
   _cct_validate_label "$label" || return 2
   key="$(_cct_key "$label")"
   _cct_wallet_require_safe || return 1
-  echo "[$label] 등록 — ⚠️ 'claude auth login' 때 브라우저가 '$label' 계정이었는지 먼저 확인하세요."
-  echo "  (auth status 는 어느 계정인지 안 알려줌 → 중복 발급은 여기서만 막을 수 있음)"
-  echo "  'claude setup-token' 토큰을 붙여넣고 엔터 (화면 미표시):"
+  echo "[$label] 등록: ⚠️ 'claude auth login' 때 브라우저가 '$label' 계정이었는지 먼저 확인하세요."
+  echo "  (auth status는 계정을 안 알려 줘서 중복 발급은 여기서만 막을 수 있습니다.)"
+  echo "  'claude setup-token' 토큰 붙여넣고 엔터 (화면 미표시):"
   if ! read -rs tok; then echo; tok=""; else echo; fi
   tok="${tok//$'\r'/}"   # N3: CRLF 제거 → 중복감지/저장 일관성
   [ -n "$tok" ] || { echo "❌ 입력 없음, 취소"; return 1; }
   # N5: 디렉터리만 먼저 보장. 지갑 파일 자체는 잠금 안에서 원자적으로 생성/교체한다.
   _cct_system mkdir -p "$(_cct_parent_dir "$CCT_ENV_FILE")" 2>/dev/null || {
-    echo "❌ 디렉터리 생성 실패: $(_cct_parent_dir "$CCT_ENV_FILE")" >&2
+    echo "❌ 폴더 생성 실패: $(_cct_parent_dir "$CCT_ENV_FILE")" >&2
     return 1
   }
   # C#1: 키가 이미 있으면 원본 라벨 비교 — 같은 라벨이면 조용히 갱신, 다른 라벨이면 충돌 경고+확인(기본 거부)
   if _cct_account_exists "$key"; then
     action="갱신"
     existing_label="$(_cct_label_for "$key")" || {
-      echo "❌ 기존 라벨 주석이 유효하지 않음 (키 $key)" >&2
+      echo "❌ 기존 라벨 주석 오류 (키: $key)" >&2
       return 1
     }
     if [ "$existing_label" != "$label" ]; then
-      echo "⚠️  라벨 '$label' 는 기존 라벨 '$existing_label' 와 같은 키($key)로 정규화됩니다(대소문자/기호 차이)." >&2
+      echo "⚠️  '$label', 기존 '$existing_label' 모두 같은 키($key)로 정규화됩니다(대소문자, 기호 차이)." >&2
       printf '   기존 토큰을 덮어쓸까요? [y/N] ' >&2
       read -r ans || ans=
-      case "$ans" in y|Y|yes|YES) ;; *) echo "취소함 (기존 '$existing_label' 유지)." >&2; return 1 ;; esac
+      case "$ans" in y|Y|yes|YES) ;; *) echo "취소, 기존 '$existing_label' 유지" >&2; return 1 ;; esac
     fi
   else action="추가"; fi
   # 동일 토큰 중복 감지: 다른 라벨과 값이 같으면 같은 계정 재사용(브라우저 세션) 의심 — 경고만
@@ -844,17 +844,17 @@ _cct_add_internal() {
     [ "$ek" = "$key" ] && continue
     [ "$(_cct_envtok "$ek")" = "$tok" ] && { printf '%s' "$ek"; break; }
   done || true)"
-  [ -n "$dupkey" ] && echo "⚠️  이 토큰은 기존 '$dupkey' 와 동일 — 같은 계정 재사용 의심(다시 로그인했는지 확인). 저장은 진행."
+  [ -n "$dupkey" ] && echo "⚠️  기존 '$dupkey' 토큰과 동일, 같은 계정 재사용 의심 (재로그인 확인), 저장 진행"
   _cct_wallet_token="$tok"
   unset tok
   _cct_wallet_store_account "$key" "$label" || {
     unset _cct_wallet_token
-    echo "❌ [$label] 저장 실패 ($action) — 경로/권한 확인: $CCT_ENV_FILE" >&2
+    echo "❌ [$label] $action 저장 실패, 경로와 권한 확인: $CCT_ENV_FILE" >&2
     return 1
   }
   unset _cct_wallet_token
   echo "✓ [$label] $action 완료"
-  echo "→ 'cct $label' 로 사용 / 'cct check $label' 로 점검"
+  echo "→ 사용: cct $label, 점검: cct check $label"
 }
 
 _cct_add() {
@@ -866,7 +866,7 @@ _cct_add() {
   # Both tools are required; the fallback is not an if-then-else branch.
   # shellcheck disable=SC2015
   [ -x /usr/bin/env ] && [ -x /bin/bash ] || {
-    echo "❌ 안전한 토큰 입력 환경을 시작할 수 없음" >&2
+    echo "❌ 안전한 토큰 입력 환경 시작 불가" >&2
     return 1
   }
   /usr/bin/env -i \
@@ -937,7 +937,7 @@ _cct_fp_one() (
   unset -f read printf tr awk curl timeout gtimeout perl mktemp chmod cp mv command builtin 2>/dev/null || true
   _cct_validate_label "${1-}" || return
   tok="$(_cct_envtok "$(_cct_key "$1")")"
-  [ -n "$tok" ] || { printf '  %-8s 토큰없음\n' "$1"; return; }
+  [ -n "$tok" ] || { printf '  %-8s 토큰 없음\n' "$1"; return; }
   H="$(
     builtin printf 'Authorization: Bearer %s\n' "$tok" |
       _cct_system curl -s -m 25 -D - -o /dev/null https://api.anthropic.com/v1/messages \
@@ -950,7 +950,7 @@ _cct_fp_one() (
   r5="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-reset"{print $2}' | tr -d '\r' || true)"
   r7="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-7d-reset"{print $2}' | tr -d '\r' || true)"
   u5="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-utilization"{print $2}' | tr -d '\r' || true)"
-  [ -n "$org" ] || { printf '  %-8s 응답실패\n' "$1"; return; }
+  [ -n "$org" ] || { printf '  %-8s 응답 실패\n' "$1"; return; }
   printf '  %-8s org:%s  7d_reset:%-11s  5h_reset:%-11s  util5h:%s\n' "$1" "$org" "$r7" "$r5" "$u5"
 )
 
@@ -969,7 +969,7 @@ _cct_label_of() {
   state=0
   _cct_wallet_path_state || state=$?   # 조건 안에서 불러 set -e 셸에서도 3 으로 갈라 돌려준다
   [ "$state" -ne 1 ] || return 1
-  [ "$state" -eq 0 ] || { echo "❌ wallet 경로가 읽을 수 있는 일반 파일이 아님: $CCT_ENV_FILE" >&2; return 3; }
+  [ "$state" -eq 0 ] || { echo "❌ 지갑 파일 오류: 읽기 가능한 일반 파일 아님 ($CCT_ENV_FILE)" >&2; return 3; }
   found="$(_cct_labels | _cct_system sort -u | while IFS= read -r lc; do
     [ -n "$lc" ] || continue
     [ "$(_cct_envtok "$(_cct_key "$lc")")" = "$tok" ] || continue
@@ -1041,10 +1041,10 @@ _cct_svc_log() {  # $1 서비스  $2 JSON 라벨 값("\"beta\"" 또는 null)  [$
 _cct_svc_use() {
   local name="${1-}" label="${2-}" auth tok
   [ "$#" -eq 2 ] || { echo "사용법: cct svc-use <서비스> <라벨|--clear>" >&2; return 2; }
-  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름 오류(영문 소문자, 숫자, _, - 1~32자): '$name'" >&2; return 2; }
   [ "$label" = "--clear" ] || _cct_validate_label "$label" || return 2
   auth="$(_cct_svc_auth_dir "$name")" || {
-    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    echo "❌ '$name' 서비스 계정 지정 불가: $(_cct_services_dir)/$name/auth 폴더가 없거나 심볼릭 링크" >&2
     return 1
   }
   [ "$label" = "--clear" ] || _cct_wallet_require_safe || return 1
@@ -1053,12 +1053,12 @@ _cct_svc_use() {
 
 _cct_svc_use_body() {  # 잠금 안. $1 서비스 $2 라벨|--clear $3 auth 폴더
   local name="$1" label="$2" auth="$3" tok
-  _cct_svc_log_ok "$name" || { echo "❌ 지정 기록을 쓸 수 없음(심링크·일반 파일 아님·쓰기 불가): $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
+  _cct_svc_log_ok "$name" || { echo "❌ 지정 기록 불가(심볼릭 링크, 일반 파일 아님, 쓰기 불가): $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
   if [ "$label" = "--clear" ]; then
-    [ ! -L "$auth/token" ] || { echo "❌ 토큰 파일이 심링크: $auth/token" >&2; return 1; }
+    [ ! -L "$auth/token" ] || { echo "❌ 토큰 파일이 심볼릭 링크: $auth/token" >&2; return 1; }
     if [ -e "$auth/token" ]; then /bin/rm -f -- "$auth/token" 2>/dev/null || { echo "❌ 토큰 파일 삭제 실패: $auth/token" >&2; return 1; }; fi
     _cct_svc_log "$name" null || { echo "❌ 지정 기록 실패: $(_cct_services_dir)/$name/assign.jsonl" >&2; return 1; }
-    echo "✅ $name: 계정 지정 해제 (서비스 기본값을 씀)"
+    echo "✅ $name: 계정 지정 해제 (서비스 기본값 사용)"
     return 0
   fi
   tok="$(_cct_envtok "$(_cct_key "$label")")"
@@ -1066,18 +1066,18 @@ _cct_svc_use_body() {  # 잠금 안. $1 서비스 $2 라벨|--clear $3 auth 폴�
   _cct_svc_write_token "$auth" "$tok" || { tok=""; echo "❌ 토큰 파일 쓰기 실패: $auth/token" >&2; return 1; }
   tok=""
   _cct_svc_log "$name" "\"$label\"" || {
-    echo "❌ 토큰은 바꿨지만 지정 기록 실패(사용량 귀속이 틀릴 수 있음): $(_cct_services_dir)/$name/assign.jsonl" >&2
+    echo "❌ 토큰 변경 후 지정 기록 실패(사용량 귀속 오류 가능): $(_cct_services_dir)/$name/assign.jsonl" >&2
     return 1
   }
-  echo "✅ $name → $label (서비스의 다음 호출부터)"
+  echo "✅ $name → $label (다음 호출부터 적용)"
 
 }
 
 # svc-use·svc-fallback·svc-429 의 상태 변경은 cct 폴백 잠금 하나로 직렬화한다. 서브셸이라 Ctrl-C 로 끊겨도
 # 잠금 주인(서브셸 PID)이 죽어 다음 호출이 회수한다. 한 서비스 폴더는 지갑 하나만 다룬다고 가정한다.
 _cct_svc_locked() (
-  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더를 만들 수 없음: $(_cct_fb_dir)" >&2; exit 1; }
-  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더 생성 실패: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태 잠금 중: $(_cct_fb_dir)" >&2; exit 1; }
   rc=0
   "$@" || rc=$?
   _cct_fb_unlock
@@ -1123,10 +1123,10 @@ _cct_svc_segment() {  # $1 서비스 $2 auth 폴더
 _cct_svc_fallback() {
   local name="${1-}" mode="${2-}"
   [ "$#" -eq 2 ] || { echo "사용법: cct svc-fallback <서비스> on|off" >&2; return 2; }
-  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름 오류(영문 소문자, 숫자, _, - 1~32자): '$name'" >&2; return 2; }
   case "$mode" in on|off) ;; *) echo "사용법: cct svc-fallback <서비스> on|off" >&2; return 2 ;; esac
   _cct_svc_auth_dir "$name" >/dev/null || {
-    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    echo "❌ '$name' 서비스 계정 지정 불가: $(_cct_services_dir)/$name/auth 폴더가 없거나 심볼릭 링크" >&2
     return 1
   }
   _cct_svc_locked _cct_svc_fallback_body "$name" "$mode"
@@ -1136,15 +1136,15 @@ _cct_svc_fallback_body() {  # 잠금 안. $1 서비스 $2 on|off
   local f
   f="$(_cct_services_dir)/$1/fallback"
   if [ -e "$f" ] || [ -L "$f" ]; then
-    [ -f "$f" ] && [ ! -L "$f" ] || { echo "❌ 일반 파일이 아님: $f" >&2; return 1; }
+    [ -f "$f" ] && [ ! -L "$f" ] || { echo "❌ 폴백 파일 오류: 일반 파일 아님 ($f)" >&2; return 1; }
   fi
   if [ "$2" = off ]; then
-    [ ! -e "$f" ] || /bin/rm -f -- "$f" 2>/dev/null || { echo "❌ 지우기 실패: $f" >&2; return 1; }
+    [ ! -e "$f" ] || /bin/rm -f -- "$f" 2>/dev/null || { echo "❌ 삭제 실패: $f" >&2; return 1; }
     echo "✅ $1: 429 폴백 꺼짐"
     return 0
   fi
   builtin printf 'on %s\n' "$(_cct_fb_now)" | _cct_fb_write "$f" || { echo "❌ 쓰기 실패: $f" >&2; return 1; }
-  echo "✅ $1: 429 때 cct 폴백 순서를 따름"
+  echo "✅ $1: 429 때 cct 폴백 순서 적용"
 }
 
 # 서비스가 지금 지정 계정으로 429 를 받았다고 알린다(서비스 쪽 감시가 부른다). 오프라인 - 프로브만 1회.
@@ -1152,12 +1152,12 @@ _cct_svc_fallback_body() {  # 잠금 안. $1 서비스 $2 on|off
 _cct_svc_429() {
   local name="${1-}" label="${2-}" ev="${3-}" auth out rc line probe="" plabel rest pfp prec
   [ "$#" -eq 3 ] || { echo "사용법: cct svc-429 <서비스> <라벨> <epoch>" >&2; return 2; }
-  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름은 소문자 영문/숫자/_/- 1~32자 (받은 값: '$name')" >&2; return 2; }
+  _cct_svc_valid_name "$name" || { echo "❌ 서비스 이름 오류(영문 소문자, 숫자, _, - 1~32자): '$name'" >&2; return 2; }
   _cct_validate_label "$label" || return 2
-  _cct_svc_epoch_ok "$ev" || { echo "❌ epoch 는 선행 0 없는 10자리 이하 숫자 (받은 값: '$ev')" >&2; return 2; }
+  _cct_svc_epoch_ok "$ev" || { echo "❌ epoch 오류(선행 0 없는 10자리 이하 숫자): '$ev'" >&2; return 2; }
   # 경로(루트·서비스·auth 심링크)를 먼저 확인한 뒤 켜짐을 읽는다. 꺼져 있으면 폴백 폴더·잠금을 만들지 않고 끝낸다
   auth="$(_cct_svc_auth_dir "$name")" || {
-    echo "❌ '$name' 서비스가 계정 지정을 받지 않음: $(_cct_services_dir)/$name/auth 폴더가 없거나 심링크" >&2
+    echo "❌ '$name' 서비스 계정 지정 불가: $(_cct_services_dir)/$name/auth 폴더가 없거나 심볼릭 링크" >&2
     return 1
   }
   _cct_svc_fb_on "$name" >/dev/null || { echo "꺼짐"; return 0; }
@@ -1235,10 +1235,10 @@ _cct_svc_429_body() {  # 잠금 안. $1 서비스 $2 라벨 $3 429 시각 $4 aut
   [ "$on" -le "$base" ] || base="$on"
   # CLI 는 시작할 때 토큰을 읽고 첫 메시지는 그 뒤라, 구간 시작 30초 안의 429 는 이전 구간 것일 수 있다
   if [ "$3" -lt $((base + 30)) ] || [ "$3" -gt $((now + 60)) ]; then echo "무시 (구간 밖)"; return 0; fi
-  _cct_svc_log_ok "$1" || { echo "❌ 지정 기록을 쓸 수 없음: $(_cct_services_dir)/$1/assign.jsonl" >&2; return 1; }
+  _cct_svc_log_ok "$1" || { echo "❌ 지정 기록 쓰기 불가: $(_cct_services_dir)/$1/assign.jsonl" >&2; return 1; }
   bf="$(_cct_fb_dir)/blocked"
   if [ -e "$bf" ] || [ -L "$bf" ]; then
-    [ -f "$bf" ] && [ ! -L "$bf" ] || { echo "❌ 막힘 기록이 일반 파일이 아님: $bf" >&2; return 1; }
+    [ -f "$bf" ] && [ ! -L "$bf" ] || { echo "❌ 막힘 기록 파일 오류: 일반 파일 아님 ($bf)" >&2; return 1; }
   fi
   fp="$(_cct_fb_fp "$2")"
   recid="$now.svc-$1.$$.${RANDOM:-0}"
@@ -1288,7 +1288,7 @@ _cct_svc_ls() {
   case "$#:${1-}" in 0:) ;; 1:--json) json=1 ;; *) echo "사용법: cct svc-ls [--json]" >&2; return 2 ;; esac
   root="$(_cct_services_dir)"
   _cct_wallet_require_safe || return 1   # 지갑을 못 읽으면 모든 서비스가 '지갑과 다름'으로 잘못 보인다
-  [ -d "$root" ] && [ ! -L "$root" ] || { [ "$json" -eq 1 ] || echo "  (계정 지정을 받는 서비스 없음)"; return 0; }
+  [ -d "$root" ] && [ ! -L "$root" ] || { [ "$json" -eq 1 ] || echo "  (계정 지정 대상 서비스 없음)"; return 0; }
   _cct_system ls -1 "$root" 2>/dev/null | while IFS= read -r name; do
     _cct_svc_valid_name "$name" || continue
     auth="$(_cct_svc_auth_dir "$name")" || continue
@@ -1314,7 +1314,7 @@ _cct_fp() {
     echo "사용법: cct fp [라벨]" >&2
     return 2
   }
-  echo "계정 지문 (실호출) — 7d_reset 가 같으면 = 같은 계정(중복)!"
+  echo "계정 지문 (실제 호출): 7d_reset 같으면 중복 계정"
   if [ -n "${1-}" ]; then _cct_fp_one "$1"; return; fi
   local labels lc
   labels="$(_cct_labels)"
@@ -1361,9 +1361,9 @@ _cct_usage_bar() {  # $1="51%" → 20칸 게이지 (비숫자 → 전부 빈 칸
 
 _cct_usage_when() {  # $1=남은시간 $2=로컬시각 → "리셋 3h51m 후 (05:40)" / "리셋 지남 (…)" / "리셋 (-)"
   case "${1-}" in
-    지남) printf '리셋 지남 (%s)' "$2" ;;
-    -|'') printf '리셋 (%s)' "${2:--}" ;;
-    *)    printf '리셋 %s 후 (%s)' "$1" "$2" ;;
+    지남) printf '초기화 지남(%s)' "$2" ;;
+    -|'') printf '초기화(%s)' "${2:--}" ;;
+    *)    printf '초기화 %s 후(%s)' "$1" "$2" ;;
   esac
 }
 
@@ -1480,7 +1480,7 @@ _cct_usage_one() (
         "$1" "$(_cct_usage_json_int "$(_cct_usage_now)")"
       return 0
     fi
-    printf '  %s 토큰없음\n' "$lbl"
+    printf '  %s 토큰 없음\n' "$lbl"
     return 0
   fi
   # 1차: 프리미엄 모델 프로브 (Claude Code 에뮬레이션 — 시스템 프롬프트+beta+UA 필수).
@@ -1509,7 +1509,7 @@ _cct_usage_one() (
       ;;
     *)
       denied="$phttp"
-      [ -n "$denied" ] || denied="무응답"
+      [ -n "$denied" ] || denied="응답 없음"
       # 폴백: 표준 모델 프로브로 일반(5h/7d) 창만이라도 확보
       H="$(
         builtin printf 'Authorization: Bearer %s\n' "$tok" |
@@ -1534,7 +1534,7 @@ _cct_usage_one() (
         "$1" "$(_cct_usage_json_int "$(_cct_usage_now)")" "$jprobe"
       return 0
     fi
-    if [ "$why" = token_invalid ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답실패\n' "$lbl"; fi
+    if [ "$why" = token_invalid ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답 실패\n' "$lbl"; fi
     return 0
   fi
   u5="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-utilization"{print $2}' | _cct_system tr -d '\r' || true)"
@@ -1556,7 +1556,7 @@ _cct_usage_one() (
         "$1" "$(_cct_usage_json_id "$(builtin printf '%.8s' "$org")")" "$(_cct_usage_json_int "$now")" "$jprobe"
       return 0
     fi
-    if [ "$why" = token_invalid ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답실패 (사용률 헤더 없음)\n' "$lbl"; fi
+    if [ "$why" = token_invalid ]; then printf '  %s 토큰 거부 (401)\n' "$lbl"; else printf '  %s 응답 실패(사용률 헤더 없음)\n' "$lbl"; fi
     return 0
   fi
   # JSON 모드는 여기서 라벨당 한 줄을 조립하고 끝낸다(게이지·ANSI 렌더 생략).
@@ -1584,7 +1584,7 @@ _cct_usage_one() (
     "$(_cct_usage_when "$(_cct_usage_remaining "$r7" "$now")" "$(_cct_usage_epoch_fmt "$r7")")" "$flag7"
   # 7f = 프리미엄(fable/opus) 7일 창. 프리미엄 프로브 실패 시 거부 표시, 헤더 없으면 생략.
   if [ -n "$denied" ]; then
-    printf '  %-6s 7f 프리미엄 프로브 거부(%s) — 창 소진 가능성\n' "" "$denied"
+    printf '  %-6s 7f 프리미엄 프로브 거부(%s), 창 소진 가능성\n' "" "$denied"
   elif [ -n "$uo$ro$so" ]; then
     local flago="" pcto
     [ -n "$so" ] && [ "$so" != "allowed" ] && flago="  [7f-status:$so]"
@@ -1617,11 +1617,11 @@ _cct_usage() {
       _cct_validate_label "$label" || return 2
     else
       label="$(_cct_active_label)"
-      [ -n "$label" ] || { echo "활성 프로필 없음 — 사용법: cct usage [--json] <라벨> | --all" >&2; return 2; }
+      [ -n "$label" ] || { echo "활성 계정 없음, 사용법: cct usage [--json] <라벨> | --all" >&2; return 2; }
     fi
   fi
   # JSON 모드 stdout 은 라벨당 JSON 한 줄뿐이다. 헤더 문구·구분 빈 줄·ANSI 를 내지 않는다.
-  [ "$json" -eq 1 ] || echo "구독 사용량 (실호출 1토큰 프로브)"
+  [ "$json" -eq 1 ] || echo "구독 사용량(실제 호출, 1토큰 프로브)"
   if [ "$label" = "--all" ]; then
     local labels lc first=1
     labels="$(_cct_labels)"
@@ -1646,58 +1646,58 @@ _cct_usage() {
 
 _cct_help() {
   printf '%s\n' \
-    "cct — 휴대용 Claude 계정 지갑 / Portable Claude Account Wallet" \
-    "한 번 등록한 장기 setup-token으로 사용자가 계정을 명시 전환합니다." \
-    "프록시·오케스트레이터·자동 라우터가 아니며 macOS/Linux/WSL2에서 동작합니다." \
+    "cct: 휴대용 Claude 계정 지갑" \
+    "장기 setup-token 1회 등록으로 계정 직접 전환" \
+    "자동 라우터 아님, 로컬 프록시와 폴백은 선택 기능 (macOS, Linux, WSL2)" \
     "" \
-    "  cct [claude 인자...]        활성(sticky) 라벨로 실행 — 없으면 CCT_DEFAULT_LABEL(기본 main)" \
-    "  cct <라벨> [claude 인자...] 해당 계정을 명시 선택하고 Claude 인자를 전달" \
-    "  cct run <라벨> [...]        예약어 라벨도 명시 실행       예: cct run rm --version" \
-    "  cct ls | cct list           등록 계정 목록 (토큰 값 미표시)" \
-    "  cct add <라벨>              setup-token 등록/교체 (숨김 입력)" \
+    "  cct [claude 인자...]        활성 라벨 실행 (없으면 CCT_DEFAULT_LABEL, 기본 main)" \
+    "  cct <라벨> [claude 인자...] 계정 직접 선택, Claude 인자 전달" \
+    "  cct run <라벨> [...]        예약어 라벨 직접 실행 (예: cct run rm --version)" \
+    "  cct ls | cct list           등록 계정 목록 (토큰 미표시)" \
+    "  cct add <라벨>              setup-token 등록, 교체(입력 숨김)" \
     "  cct rm <라벨> [--force]     계정 삭제 (기본 확인 [y/N])" \
-    "  cct rename <기존> <새>      토큰 값은 유지하고 라벨·활성 상태 변경" \
-    "  cct status                  지갑·활성 계정·Claude 상태 표시 (오프라인)" \
-    "  cct doctor                  지갑 구조·권한·백업·잠금 진단 (오프라인)" \
+    "  cct rename <기존> <새>      토큰 유지, 라벨과 활성 상태 변경" \
+    "  cct status                  지갑, 활성 계정, Claude 상태 (오프라인)" \
+    "  cct doctor                  지갑 구조, 권한, 백업, 잠금 진단 (오프라인)" \
     "  cct check [라벨]            토큰 유효성 점검 (실제 호출)" \
-    "  cct fp [라벨] | cct who [라벨]  계정 지문·중복 점검 (실제 호출)" \
-    "  cct usage [--json] [라벨|--all]  구독 사용량 5h/7d/7f(프리미엄) 사용률·리셋 (실제 호출, 기본 활성 라벨)" \
-    "                                 --json 은 라벨당 JSON 한 줄(NDJSON) 출력 (대시보드·스크립트용)" \
+    "  cct fp [라벨] | cct who [라벨]  계정 지문, 중복 점검 (실제 호출)" \
+    "  cct usage [--json] [라벨|--all]  구독 5h, 7d, 7f(프리미엄) 사용률, 초기화 (실제 호출, 기본: 활성)" \
+    "                                 --json: 라벨당 JSON 1줄(NDJSON) (대시보드, 스크립트용)" \
     "  cct label-of < 토큰         stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 외부 서비스 귀속용)" \
-    "                                 종료: 일치 0 / 불일치 1 / 사용법 2 / 지갑 읽기 불가 3" \
-    "  cct svc-use <서비스> <라벨|--clear>  외부 서비스가 쓸 계정 지정·해제 (오프라인)" \
-    "  cct svc-ls [--json]         계정 지정을 받는 서비스와 지정된 라벨 (오프라인)" \
-    "  cct svc-fallback <서비스> on|off  429 때 cct 폴백 순서를 따를지 (오프라인)" \
-    "  cct svc-429 <서비스> <라벨> <epoch>  서비스 감시가 429 를 알림 (전환, 프로브 1회)" \
-    "  cct use <라벨>              claude 실행 없이 계정 전환: sticky + (프록시 마스터면) 전 기기 전역 계정 (열린 다른 셸은 cct refresh)" \
-    "  cct active                  현재 sticky 활성 라벨 표시" \
-    "  cct refresh                 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)" \
+    "                                 종료: 일치 0, 불일치 1, 사용법 2, 지갑 읽기 실패 3" \
+    "  cct svc-use <서비스> <라벨|--clear>  외부 서비스 계정 지정, 해제 (오프라인)" \
+    "  cct svc-ls [--json]         계정 지정 대상 서비스와 라벨 (오프라인)" \
+    "  cct svc-fallback <서비스> on|off  429 때 cct 폴백 순서 적용 여부(오프라인)" \
+    "  cct svc-429 <서비스> <라벨> <epoch>  서비스 감시 429 보고 (전환, 프로브 1회)" \
+    "  cct use <라벨>              claude 실행 없이 전환: 활성 계정, 프록시 마스터면 전 기기 전역 계정 (열린 다른 셸: cct refresh)" \
+    "  cct active                  활성 라벨" \
+    "  cct refresh                 디스크 활성 라벨을 현재 셸 환경에 재적용 (다른 터미널의 전환 반영)" \
     "  cct off                     활성 라벨과 현재 셸 cct 인증 환경 해제" \
-    "  cct fallback [--json]       폴백 순서·막힘·실행 중 세션 (오프라인)" \
-    "  cct fallback order <라벨>... | --reset   폴백 순서 저장(준 라벨만 포함) / 이름순 전체로" \
-    "  cct fallback switch <라벨> <런ID>... | --all   실행 중 세션을 그 계정으로 강제 전환(캐시가 깨짐)" \
+    "  cct fallback [--json]       폴백 순서, 막힘, 실행 중 세션 (오프라인)" \
+    "  cct fallback order <라벨>... | --reset   순서 저장 (지정 라벨만, --reset: 이름순 전체)" \
+    "  cct fallback switch <라벨> <런 ID>... | --all  실행 중 세션 강제 전환 (캐시 무효화)" \
     "  cct fallback unblock <라벨> 막힘 해제" \
-    "  cct proxy [state [--json]]  로컬 프록시·전역 계정 상태 (선택 기능, 오프라인)" \
-    "  cct proxy use <라벨>        cct use 와 같음 (전역 계정 + sticky, 프록시 설정 없어도 전역 상태 기록)" \
+    "  cct proxy [state [--json]]  로컬 프록시, 전역 계정 상태 (선택, 오프라인)" \
+    "  cct proxy use <라벨>        cct use와 동일 (전역과 활성 계정, 프록시 설정 없어도 전역 상태 기록)" \
     "  cct proxy pair <기기> --master <URL> --out <파일> | unpair <기기> | devices   원격 기기 키" \
-    "  cct proxy install | uninstall   이 기기 프록시 서비스 등록·해제 (launchd / systemd user)" \
-    "  cct proxy restart               진행 중인 요청을 끊지 않고 프록시를 새 코드로 교대" \
-    "  cct proxy history [줄 수]       전역 계정이 언제 무엇에서 무엇으로 왜 바뀌었는지 (JSONL)" \
+    "  cct proxy install | uninstall   이 기기 프록시 서비스 등록, 해제 (launchd, systemd user)" \
+    "  cct proxy restart               진행 중 요청 끊지 않고 새 코드로 교대" \
+    "  cct proxy history [줄 수]       전역 계정 전환 기록 (시각, 전후, 사유, JSONL)" \
     "  cct help                    이 도움말" \
     "" \
-    "종료코드: 일반적으로 성공 0 / 실행·상태 실패 1 / 사용법·라벨 오류 2." \
-    "          check는 유효 0 / 무효·점검불가 1 / 토큰없음 2 (전체는 하나라도 문제면 1)." \
-    "          doctor는 FAIL 없음 0 / 상태 FAIL 1 / 사용법 오류 2." \
-    "라벨:     [a-z0-9_][a-z0-9_]* (예약어 라벨 실행은 cct run 사용)." \
-    "지갑:     \${CCT_ENV_FILE:-~/.claude/tokens.env}, backup은 .bak, 변경 중 lock은 .lock/." \
-    "보안:     setup-token은 비밀번호급. 지갑/backup은 mode 600, Git·평문 cloud sync 금지." \
-    "수명:     setup-token은 long-lived지만 고정 수명·영구성을 보장하지 않으며 정책에 따라 재발급 필요." \
-    "sticky:   cct <라벨> 선택을 현재 셸과 cct-active에 기억. cct off로 해제." \
+    "종료코드: 대체로 성공 0, 실행이나 상태 실패 1, 사용법이나 라벨 오류 2" \
+    "          check: 유효 0, 무효나 점검 불가 1, 토큰 없음 2 (전체: 하나라도 문제면 1)" \
+    "          doctor: FAIL 없음 0, 상태 FAIL 1, 사용법 오류 2" \
+    "라벨:     [a-z0-9_][a-z0-9_]* (예약어 라벨: cct run)" \
+    "지갑:     \${CCT_ENV_FILE:-~/.claude/tokens.env}, 백업 .bak, 변경 중 잠금 .lock/" \
+    "보안:     setup-token 비밀번호 수준, 지갑과 백업 mode 600 (Git과 평문 클라우드 동기화 금지)" \
+    "수명:     setup-token 장기 토큰, 고정 수명과 영구성 보장 없음, 정책에 따라 재발급 필요" \
+    "활성:     cct <라벨> 선택을 현재 셸과 cct-active에 저장, cct off로 해제" \
     "" \
     "환경변수: CCT_SKIP_PERMS=0  CCT_CLAUDE_FLAGS='...'  CCT_DEFAULT_LABEL=main  CCT_STICKY=0" \
     "          CCT_DISABLE_WEB_FEATURES=0  CCT_ENV_FILE=...  CCT_ACTIVE_FILE=...  CCT_FIX_ONBOARDING=0" \
-    "          CCT_GJC_WARN=0 (gjc 잔존 자격증명 경고 끄기)" \
-    "호환성/BREAKING 변경은 CHANGELOG.md 참고."
+    "          CCT_GJC_WARN=0 (gjc 잔존 자격 증명 경고 끄기)" \
+    "호환성과 BREAKING 변경: CHANGELOG.md 참고"
 }
 
 # 혹시 cct alias 가 있으면 제거 — 함수 정의 충돌 방지 (cc 는 건드리지 않음)
@@ -1771,7 +1771,7 @@ _cct_gjc_guard() {
   # _cct_system: PATH 심 우회(/usr/bin·/bin 고정), -readonly: 실행 중인 gjc 잠금·WAL 에 간섭 금지
   n="$(_cct_system sqlite3 -readonly "$db" "SELECT count(*) FROM auth_credentials WHERE provider='anthropic' AND disabled_cause IS NULL;" 2>/dev/null)" || return 0
   case "$n" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$n" -gt 0 ] && echo "⚠️  gjc 저장 anthropic 자격증명 ${n}건 → cct 스위칭이 gjc 에 안 먹음 (gjc 에서 /logout 필요)" >&2
+  [ "$n" -gt 0 ] && echo "⚠️  gjc 저장 anthropic 자격 증명 ${n}건, gjc에는 cct 전환 미적용 (gjc에서 /logout)" >&2
   return 0
 }
 
@@ -1858,7 +1858,7 @@ _cct_active_change_locked() (
       key="$(_cct_key "$label")"
       current_token="$(_cct_envtok "$key")"
       if [ -z "$current_token" ] || [ "$current_token" != "$expected_token" ]; then
-        echo "❌ '$label' 계정이 선택 중 변경되었음. 다시 시도하세요." >&2
+        echo "❌ 선택 중 '$label' 계정 정보 변경, 다시 시도" >&2
         exit 1
       fi
       _cct_active_write_atomic "$label" || exit 1
@@ -1891,11 +1891,11 @@ _cct_use() {
     echo "사용법: cct use <라벨>" >&2
     return 2
   fi
-  _cct_reserved_label "$label" && { echo "❌ '$label' 는 예약어(서브커맨드)라 라벨로 쓸 수 없음." >&2; return 2; }
+  _cct_reserved_label "$label" && { echo "❌ '$label' 라벨 불가 (서브커맨드 예약어)" >&2; return 2; }
   _cct_validate_label "$label" || return 2
   if [ "${CCT_STICKY:-1}" = "0" ]; then
     # sticky 가 꺼져 있으면 활성 파일 자체를 쓰지 않는 계약이라 use 는 무의미하다.
-    echo "❌ sticky 가 꺼져 있어 use 는 의미 없음 (CCT_STICKY=0)" >&2
+    echo "❌ cct use 효과 없음 (활성 기능 꺼져 있음, CCT_STICKY=0)" >&2
     return 1
   fi
   _cct_wallet_require_safe || return 1
@@ -1916,12 +1916,12 @@ _cct_use() {
 _cct_switch_all() {  # $1 라벨(형식 검증 끝)
   local label="$1"
   if _cct_fb_is_blocked "$label"; then
-    echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label 뒤 다시)" >&2
+    echo "❌ '$label' 막힘 (cct fallback unblock $label 뒤 다시 시도)" >&2
     return 1
   fi
   _cct_use_sticky "$label" || return
   _cct_px_switch "$label" || {
-    echo "❌ 활성 계정은 '$label' 로 바뀌었지만 전역 계정은 그대로임 (cct use $label 로 다시)" >&2
+    echo "❌ 활성 '$label' 전환, 전역 계정 미변경 (재시도: cct use $label)" >&2
     return 1
   }
 }
@@ -1932,22 +1932,22 @@ _cct_use_sticky() {  # $1 라벨(검증 끝). 활성 파일 기록 + 현재 셸 
   tok="$(_cct_envtok "$key")"
   [ -n "$tok" ] || { echo "❌ '$label' 토큰 없음 (등록: cct add $label)" >&2; return 1; }
   _cct_active_change_locked write "$label" "$tok" || {
-    echo "❌ 활성 프로필 저장 실패: $(_cct_active_file)" >&2
+    echo "❌ 활성 계정 저장 실패: $(_cct_active_file)" >&2
     return 1
   }
   _cct_apply_env "$tok" "$label"
   _cct_gjc_guard
-  echo "✓ 활성 = $label (열린 다른 셸은 cct refresh)"
+  echo "✓ 활성: $label (열린 다른 셸: cct refresh)"
 }
 
 _cct_off() {  # sticky 해제: 저장 파일 삭제 + 현재 셸 env 해제
   _cct_active_change_locked delete || {
-    echo "❌ 활성 프로필 해제 실패: $(_cct_active_file)" >&2
+    echo "❌ 활성 계정 해제 실패: $(_cct_active_file)" >&2
     return 1
   }
   unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_OAUTH_TOKEN CCT_LABEL CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
   _cct_px_unset_env
-  echo "✓ 활성 프로필 해제 — 이후 cct <라벨> 로 다시 선택"
+  echo "✓ 활성 계정 해제 (재선택: cct <라벨>)"
 }
 
 _cct_refresh() {  # 디스크의 활성 라벨을 현재 셸 env 에 재적용 — 이미 열려있던 셸을
@@ -1957,20 +1957,20 @@ _cct_refresh() {  # 디스크의 활성 라벨을 현재 셸 env 에 재적용 �
   if [ -z "$a" ]; then
     unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_OAUTH_TOKEN CCT_LABEL CLAUDE_CODE_DISABLE_ADVISOR_TOOL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_BUG_COMMAND DISABLE_FEEDBACK_COMMAND
     _cct_px_unset_env
-    echo "활성 프로필 없음 → 현재 셸 cct 인증 환경 해제 (선택: cct <라벨>)"
+    echo "활성 계정 없음, 현재 셸 cct 인증 해제 (선택: cct <라벨>)"
     return 0
   fi
   tok="$(_cct_envtok "$(_cct_key "$a")")"
-  [ -n "$tok" ] || { echo "❌ 활성 라벨 '$a' 의 토큰 없음 (등록: cct add $a)" >&2; return 1; }
+  [ -n "$tok" ] || { echo "❌ 활성 라벨 '$a' 토큰 없음 (등록: cct add $a)" >&2; return 1; }
   _cct_apply_env "$tok" "$a"
   _cct_gjc_guard
-  echo "✓ 현재 셸을 활성 라벨 '$a' 로 갱신 — 이후 이 셸에서 새로 실행하는 claude 부터 적용"
+  echo "✓ 현재 셸 활성 라벨 '$a' 갱신 (새 claude 실행부터 적용)"
 }
 
 _cct_active_show() {  # 현재 활성 프로필 표시
   local a; a="$(_cct_active_label)"
-  if [ -n "$a" ]; then echo "활성 프로필: $a   (해제: cct off)"
-  else echo "활성 프로필 없음 — cct <라벨> 로 선택 (기본 ${CCT_DEFAULT_LABEL:-main})"; fi
+  if [ -n "$a" ]; then echo "활성 계정: $a   (해제: cct off)"
+  else echo "활성 계정 없음 (선택: cct <라벨>, 기본: ${CCT_DEFAULT_LABEL:-main})"; fi
 }
 
 _cct_account_exists() {
@@ -2347,10 +2347,10 @@ _cct_rm() {
   if [ "$force" -eq 0 ]; then
     printf "'%s' 계정을 삭제할까요? [y/N] " "$label" >&2
     read -r ans || ans=
-    case "$ans" in y|Y|yes|YES) ;; *) echo "취소함." >&2; return 1 ;; esac
+    case "$ans" in y|Y|yes|YES) ;; *) echo "취소" >&2; return 1 ;; esac
   fi
   _cct_wallet_remove_account "$key" "$label" || {
-    echo "❌ [$label] 삭제 트랜잭션 실패" >&2
+    echo "❌ [$label] 삭제 실패" >&2
     return 1
   }
   if [ "$_cct_wallet_active_changed" -eq 1 ] ||
@@ -2376,7 +2376,7 @@ _cct_rename() {
   _cct_validate_label "$old_label" || return 2
   _cct_validate_label "$new_label" || return 2
   _cct_reserved_label "$new_label" && {
-    echo "❌ '$new_label' 는 예약어(서브커맨드)라 새 라벨로 쓸 수 없음." >&2
+    echo "❌ '$new_label' 새 라벨 불가 (서브커맨드 예약어)" >&2
     return 2
   }
   old_key="$(_cct_key "$old_label")"
@@ -2386,11 +2386,11 @@ _cct_rename() {
     return 1
   }
   _cct_account_exists "$new_key" && {
-    echo "❌ '$new_label' 계정이 이미 존재함" >&2
+    echo "❌ '$new_label' 계정 이미 있음" >&2
     return 1
   }
   _cct_wallet_rename_account "$old_key" "$old_label" "$new_key" "$new_label" || {
-    echo "❌ [$old_label] 이름 변경 트랜잭션 실패" >&2
+    echo "❌ [$old_label] 이름 변경 실패" >&2
     return 1
   }
   echo "✓ [$old_label] → [$new_label] 이름 변경 완료"
@@ -2431,7 +2431,7 @@ except Exception:
     except OSError:
         pass
     sys.exit(0)
-print("cct: 온보딩 플래그 보정됨 (로그인 마법사 스킵)")
+print("cct: 온보딩 플래그 보정 (로그인 마법사 생략)")
 PYEOF
 }
 
@@ -3095,7 +3095,7 @@ _cct_fb_show() {  # $1 = json 이면 JSON 한 줄
   if [ "$mode" = json ]; then
     builtin printf '{"now":%s,"order":[' "$now"
   else
-    echo "폴백 순서 (429 때 위에서부터, 제외는 -):"
+    echo "폴백 순서 (429 때 위에서부터, 제외 -):"
     [ -n "$lines" ] || echo "  (등록된 계정 없음)"
   fi
   while IFS="$tab" read -r lc inc; do
@@ -3196,7 +3196,7 @@ _cct_fb_order_cmd() (  # 서브셸(잠금 주인). $@ = 라벨... 또는 --reset
     for lc in "$@"; do
       _cct_validate_label "$lc" || exit 2
       _cct_account_exists "$(_cct_key "$lc")" || { echo "❌ '$lc' 계정 없음" >&2; exit 2; }
-      case "$seen" in *" $lc "*) echo "❌ '$lc' 가 두 번 나옴" >&2; exit 2 ;; esac
+      case "$seen" in *" $lc "*) echo "❌ '$lc' 중복" >&2; exit 2 ;; esac
       seen="$seen$lc "
       lines="$lines$lc	1
 "
@@ -3209,8 +3209,8 @@ _cct_fb_order_cmd() (  # 서브셸(잠금 주인). $@ = 라벨... 또는 --reset
 $wallet
 EOF
   fi
-  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 디렉터리를 만들지 못함: $(_cct_fb_dir)" >&2; exit 1; }
-  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더 생성 실패: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태 잠겨 있음" >&2; exit 1; }
   builtin printf '%s' "$lines" | _cct_fb_order_store
   rc=$?
   _cct_fb_unlock
@@ -3220,14 +3220,14 @@ EOF
 _cct_fb_switch_cmd() (  # 서브셸. $1 json|"" $2 라벨 $3... 런 ID 또는 --all
   mode="$1"; label="$2"; shift 2
   _cct_label_is_valid "$label" && [ -n "$(_cct_fb_tok "$label")" ] || { echo "❌ '$label' 토큰 없음" >&2; exit 1; }
-  ! _cct_fb_is_blocked "$label" || { echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label)" >&2; exit 1; }
+  ! _cct_fb_is_blocked "$label" || { echo "❌ '$label' 막힘 (해제: cct fallback unblock $label)" >&2; exit 1; }
   if [ "${1-}" = "--all" ]; then
     targets="$(_cct_fb_live_runs)"
   else
     targets="$(builtin printf '%s\n' "$@")"
   fi
   marked=""; skipped=""
-  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태 잠겨 있음" >&2; exit 1; }
   while IFS= read -r rid; do
     [ -n "$rid" ] || continue
     f=""
@@ -3249,7 +3249,7 @@ EOF
       "$(builtin printf '%s\n' "$skipped" | _cct_system awk '{ for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), $i }')"
   else
     builtin printf '%s\n' "$marked" | _cct_system awk -v l="$label" '{ for (i = 1; i <= NF; i++) print "✓ " $i " → " l " (다음 요청 한 번 뒤부터)" }'
-    builtin printf '%s\n' "$skipped" | _cct_system awk '{ for (i = 1; i <= NF; i++) print "건너뜀 " $i " (실행 중 아님)" }'
+    builtin printf '%s\n' "$skipped" | _cct_system awk '{ for (i = 1; i <= NF; i++) print "생략: " $i " (실행 중 아님)" }'
     [ -n "$marked$skipped" ] || echo "실행 중 세션 없음"
   fi
   [ -z "$skipped" ]
@@ -3258,7 +3258,7 @@ EOF
 _cct_fb_unblock_cmd() (
   _cct_validate_label "${1-}" || exit 2
   [ -d "$(_cct_fb_dir)" ] || exit 0
-  _cct_fb_lock || { echo "❌ 폴백 상태가 잠겨 있음" >&2; exit 1; }
+  _cct_fb_lock || { echo "❌ 폴백 상태 잠겨 있음" >&2; exit 1; }
   [ -z "$(_cct_fb_blocked_line "$1")" ] || _cct_fb_blocked_put "$1"
   rc=$?
   _cct_fb_unlock
@@ -3286,7 +3286,7 @@ _cct_fallback() {
       if [ -n "$json" ]; then _cct_fb_show json; else echo "✓ 폴백 순서 저장"; _cct_fb_show; fi
       ;;
     switch)
-      [ "$#" -ge 2 ] || { echo "사용법: cct fallback switch <라벨> <런ID>... | --all" >&2; return 2; }
+      [ "$#" -ge 2 ] || { echo "사용법: cct fallback switch <라벨> <런 ID>... | --all" >&2; return 2; }
       _cct_validate_label "$1" || return 2
       _cct_fb_switch_cmd "$json" "$@"
       ;;
@@ -3592,9 +3592,9 @@ _cct_px_history() {  # $1 = 보일 줄 수(기본 20). 최근 것이 아래
 # 진행 중인 요청을 끊지 않고 프록시를 새 코드로 교대한다. 일은 cct-proxy.py restart 가 한다.
 _cct_px_restart() {
   local uv py="$HOME/.claude/cct-proxy.py"
-  [ -f "$py" ] || { echo "❌ $py 없음 - 먼저 bash install.sh" >&2; return 1; }
+  [ -f "$py" ] || { echo "❌ $py 없음 (설치: bash install.sh)" >&2; return 1; }
   uv="${CCT_PROXY_UV:-$(command -v uv 2>/dev/null)}"
-  case "$uv" in /*) ;; *) echo "❌ uv 를 찾지 못함 (절대 경로 필요)" >&2; return 1 ;; esac
+  case "$uv" in /*) ;; *) echo "❌ uv 찾기 실패 (절대 경로 필요)" >&2; return 1 ;; esac
   "$uv" run --script "$py" restart --config "$(_cct_px_config)"
 }
 
@@ -3736,11 +3736,11 @@ _cct_px_switch() (  # $1 라벨
   _cct_validate_label "$label" || exit 2
   _cct_wallet_require_safe || exit 1
   [ -n "$(_cct_fb_tok "$label")" ] || { echo "❌ '$label' 토큰 없음" >&2; exit 1; }
-  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더를 만들지 못함: $(_cct_fb_dir)" >&2; exit 1; }
+  _cct_fb_ensure_dir || { echo "❌ 폴백 상태 폴더 생성 실패: $(_cct_fb_dir)" >&2; exit 1; }
   _cct_fb_lock || { echo "❌ 폴백 잠금 실패" >&2; exit 1; }
   if _cct_fb_is_blocked "$label"; then
     _cct_fb_unlock
-    echo "❌ '$label' 는 막혀 있음 (cct fallback unblock $label 뒤 다시)" >&2
+    echo "❌ '$label' 막혀 있음 (cct fallback unblock $label 후 재시도)" >&2
     exit 1
   fi
   _cct_fb_order_init
@@ -3767,19 +3767,19 @@ CCT_PX_RUNS
   applied=""   # 빈 값 = 프록시 설정 없음(기다리지 않음)
   [ ! -f "$(_cct_px_config)" ] || { applied=0; _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver" || applied=$?; }
   if [ "$same" = 1 ]; then
-    echo "이미 전역 계정이 '$label'"
+    echo "이미 전역 계정 '$label'"
   else
-    echo "✓ 전역 계정 → $label (v$_cct_px_ver) - 프록시를 거치는 런타임은 다음 요청부터"
+    echo "✓ 전역 계정 → $label (v$_cct_px_ver), 프록시 경유 런타임은 다음 요청부터"
   fi
   [ "$marked" = 0 ] || echo "✓ 프록시 밖 실행 중 세션 ${marked}개 → $label (다음 요청 한 번 뒤부터)"
   case "$applied" in
     ''|0) ;;
-    1) echo "⚠️  프록시가 응답하지 않음 - 다시 뜨면 이 계정으로 돈다. 그 사이 새 cct 실행은 직결로 이 계정을 쓴다" ;;
-    3) echo "⚠️  다른 기기 ${_cct_px_hpend}대가 아직 적용 전 - 이 기기는 바뀌었다 (cct proxy state 로 확인)" ;;
-    *) echo "⚠️  프록시가 아직 적용하지 않음 - 곧 바뀌지만 그 전 요청은 옛 계정으로 갈 수 있다 (cct proxy state 로 확인)" ;;
+    1) echo "⚠️  프록시 응답 없음, 재시작 시 이 계정 사용, 그사이 새 cct도 직결로 사용" ;;
+    3) echo "⚠️  다른 기기 ${_cct_px_hpend}대 적용 전, 이 기기 적용 완료 (조회: cct proxy state)" ;;
+    *) echo "⚠️  프록시 적용 전, 곧 전환되나 그전 요청은 이전 계정으로 갈 수 있음 (확인: cct proxy state)" ;;
   esac
   if [ -n "$applied" ] && [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
-    echo "⚠️  그 뒤 다른 전환이 이겨 지금 전역 계정은 '$_cct_px_hlabel'"
+    echo "⚠️  이후 다른 전환 반영, 전역 계정 '$_cct_px_hlabel'"
   fi
   exit 0
 )
@@ -3845,7 +3845,7 @@ _cct_px_pair() (
   if ! _cct_px_valid_device "$dev" || [ -z "$master" ] || [ -z "$out" ]; then
     echo "사용법: cct proxy pair <기기([a-z0-9-]{1,32})> --master <URL> --out <파일>" >&2; exit 2
   fi
-  case "$master" in http://*|https://*) ;; *) echo "❌ --master 는 http(s)://… 이어야 함" >&2; exit 2 ;; esac
+  case "$master" in http://*|https://*) ;; *) echo "❌ --master는 http(s)://… 형식 필요" >&2; exit 2 ;; esac
   case "$master" in *[!A-Za-z0-9.:/_-]*) echo "❌ --master 형식 오류" >&2; exit 2 ;; esac
   if [ -e "$out" ] || [ -L "$out" ]; then echo "❌ 이미 있음: $out" >&2; exit 1; fi
   key="$(_cct_px_rand_hex 32)"; ck="$(_cct_px_rand_hex 20)"
@@ -3864,7 +3864,7 @@ _cct_px_pair() (
     builtin printf '{\n  "port": 8781,\n  "master": "%s",\n  "device": "%s",\n  "device_key": "%s",\n  "client_key": "sk-ant-oat01-cctproxy-%s"\n}\n' \
       "$master" "$dev" "$key" "$ck" > "$out" ) || { echo "❌ 설정 파일 쓰기 실패: $out" >&2; exit 1; }
   key=""; ck=""
-  echo "✓ 기기 '$dev' 등록 - 원격 설정: $out (키는 이 파일에만 있음, 그 기기 ~/.claude/cct-proxy.json 으로 옮긴 뒤 지울 것)"
+  echo "✓ 기기 '$dev' 등록, 원격 설정: $out (키는 이 파일에만 있음, 그 기기 ~/.claude/cct-proxy.json으로 옮긴 뒤 삭제)"
 )
 
 _cct_px_unpair() (
@@ -3872,7 +3872,7 @@ _cct_px_unpair() (
   _cct_px_valid_device "$dev" || { echo "사용법: cct proxy unpair <기기>" >&2; exit 2; }
   df="$(_cct_px_devices_file)"
   if [ ! -f "$df" ] || ! _cct_system awk -F '\t' -v d="$dev" '$1 "" == d "" { f = 1 } END { exit !f }' "$df"; then
-    echo "❌ 등록 안 된 기기: $dev" >&2; exit 1
+    echo "❌ 미등록 기기: $dev" >&2; exit 1
   fi
   _cct_fb_lock || exit 1
   _cct_system awk -F '\t' -v d="$dev" '$1 "" != d ""' "$df" | _cct_fb_write "$df" || { _cct_fb_unlock; exit 1; }
@@ -3899,7 +3899,7 @@ _cct_px_devices() {
 _cct_px_cfg_set_wallet() {  # $1 설정 파일 $2 지갑 절대 경로 - 설정이 이미 있으면 wallet 만 이번 셸의 지갑으로 맞춘다
   local py
   py="$(command -v python3 2>/dev/null)"
-  [ -n "$py" ] || { echo "❌ python3 없음 - $1 의 wallet 을 직접 $2 로 고친다" >&2; return 1; }
+  [ -n "$py" ] || { echo "❌ python3 없음, $1의 wallet을 $2로 직접 수정" >&2; return 1; }
   ( umask 077; "$py" -I -c '
 import json, os, sys
 p, w = sys.argv[1], sys.argv[2]
@@ -3923,9 +3923,9 @@ print("✓ 설정 wallet 갱신:", w)
 _cct_px_install() {
   local uv cfg py dev plist unit lc sc os
   py="$HOME/.claude/cct-proxy.py"
-  [ -f "$py" ] || { echo "❌ $py 없음 - 먼저 bash install.sh" >&2; return 1; }
+  [ -f "$py" ] || { echo "❌ $py 없음 (설치: bash install.sh)" >&2; return 1; }
   uv="${CCT_PROXY_UV:-$(command -v uv 2>/dev/null)}"
-  case "$uv" in /*) ;; *) echo "❌ uv 를 찾지 못함 (절대 경로 필요)" >&2; return 1 ;; esac
+  case "$uv" in /*) ;; *) echo "❌ uv 찾기 실패 (절대 경로 필요)" >&2; return 1 ;; esac
   cfg="$(_cct_px_config)"
   if [ ! -f "$cfg" ]; then
     dev="$(_cct_system hostname 2>/dev/null | _cct_system tr 'A-Z' 'a-z' | _cct_system sed 's/\..*//; s/[^a-z0-9-]/-/g' | _cct_system cut -c1-32)"
@@ -3973,9 +3973,9 @@ _cct_px_install() {
       fi
       echo "✓ systemd user 등록: $unit"
       ;;
-    *) echo "❌ 지원하지 않는 OS: $os (Windows 는 cct-proxy.py install-task)" >&2; return 1 ;;
+    *) echo "❌ 미지원 OS: $os (Windows: cct-proxy.py install-task)" >&2; return 1 ;;
   esac
-  echo "다른 기기에서 쓰려면(맥 마스터): tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782  (되돌리기: tailscale serve --tcp=8782 off)"
+  echo "다른 기기 공유(맥 마스터): tailscale serve --bg --tcp=8782 tcp://127.0.0.1:8782 (되돌리기: tailscale serve --tcp=8782 off)"
 }
 
 _cct_px_uninstall() {
@@ -3995,9 +3995,9 @@ _cct_px_uninstall() {
       ;;
   esac
   cfg="$(_cct_px_config)"
-  if [ -f "$cfg" ]; then _cct_system mv -f -- "$cfg" "$cfg.bak" && echo "설정은 $cfg.bak 으로 남김"; fi
+  if [ -f "$cfg" ]; then _cct_system mv -f -- "$cfg" "$cfg.bak" && echo "설정 보존: $cfg.bak"; fi
   _cct_px_unset_env
-  echo "✓ 프록시 해제 - 새 셸부터 cct 는 직결(헬퍼 폴백)로 돈다. 테일넷 노출을 했다면: tailscale serve --tcp=8782 off"
+  echo "✓ 프록시 해제, 새 셸부터 cct 직결(헬퍼 폴백), 테일넷 노출 시: tailscale serve --tcp=8782 off"
 }
 
 _cct_proxy() {
@@ -4023,7 +4023,7 @@ _cct_launch_label() {
   _cct_wallet_require_safe || return 1
   cb="$(_cct_claude_binary)"
   [ -n "$cb" ] || {
-    echo "❌ claude 가 PATH 에 없음" >&2
+    echo "❌ PATH에 claude 없음" >&2
     return 1
   }
   local command_args=("$cb")
@@ -4055,7 +4055,7 @@ _cct_launch_label() {
     fbw="$(_cct_fb_cmd_word "$(_cct_fb_abs "$fbs")")"; then
     fb=1
   else
-    echo "⚠️  폴백 헬퍼를 쓸 수 없음($fbs) — 폴백 없이 실행" >&2
+    echo "⚠️  폴백 헬퍼 사용 불가($fbs), 폴백 없이 실행" >&2
   fi
   # `--` 뒤 인자는 claude 의 위치 인자라 해석하지 않고(--settings·--resume 도) 그대로 넘긴다.
   for a in ${_extra[@]+"${_extra[@]}"} ${1+"$@"}; do
@@ -4093,9 +4093,9 @@ _cct_launch_label() {
       rc_set=$?
       fb=0
       if [ "$rc_set" -eq 3 ]; then
-        echo "⚠️  사용자 --settings 에 apiKeyHelper 가 있어 그것을 따름 — 폴백 없이 실행" >&2
+        echo "⚠️  사용자 --settings 값에 apiKeyHelper가 있어 그대로 따릅니다. 폴백 없이 실행합니다." >&2
       else
-        echo "⚠️  사용자 --settings 를 읽지 못해 합칠 수 없음 — 폴백 없이 실행" >&2
+        echo "⚠️  사용자 --settings 읽기 실패(병합 불가), 폴백 없이 실행" >&2
       fi
     fi
   fi
@@ -4103,24 +4103,24 @@ _cct_launch_label() {
     if [ "${_CCT_LABEL_EXPLICIT:-0}" != "1" ] && [ -n "$resume_id" ]; then
       rl="$(_cct_fb_resume_label "$resume_id")"
       if [ -n "$rl" ] && [ "$rl" != "$label" ]; then
-        echo "↺ 세션 ${resume_id} 의 마지막 계정 '$rl' 로 시작 (활성 계정은 그대로)" >&2
+        echo "↺ 세션 ${resume_id} 마지막 계정 '$rl' 시작 (활성 계정 유지)" >&2
         label="$rl"
         restored=1
       fi
     fi
     if _cct_fb_is_blocked "$label"; then
       if alt="$(_cct_fb_pick_next "$label")" && [ -n "$alt" ]; then
-        echo "⚠️  '$label' 는 폴백 목록에서 막혀 있음 → '$alt' 로 시작" >&2
+        echo "⚠️  '$label' 폴백 목록에서 막혀 있음 → '$alt' 로 시작" >&2
         label="$alt"
       else
-        echo "⚠️  '$label' 는 막혀 있지만 쓸 다른 계정이 없음 — 그대로 시작" >&2
+        echo "⚠️  '$label' 막힘, 대체 계정 없음, 그대로 시작" >&2
       fi
     fi
   fi
 
   key="$(_cct_key "$label")"; tok="$(_cct_envtok "$key")"
   if [ -z "$tok" ]; then
-    { echo "❌ '$label' 토큰 없음 (키 $key). 등록된 계정:"; _cct_list; echo "→ 등록: cct add $label"; } >&2
+    { echo "❌ '$label' 토큰 없음 (키 $key), 등록 계정:"; _cct_list; echo "→ 등록: cct add $label"; } >&2
     return 1
   fi
   if [ "$fb" = 1 ]; then
@@ -4128,7 +4128,7 @@ _cct_launch_label() {
     # 0600 파일로 넘긴다. 런 파일이 정리될 때 함께 지운다.
     if ! rid="$(_cct_fb_new_run_id)" || ! _cct_fb_launch_prepare "$label" "$rid" ||
       ! builtin printf '%s\n' "$fbjson" | _cct_fb_write "$(_cct_fb_run_file "$rid").settings.json"; then
-      echo "⚠️  폴백 상태를 만들지 못함($(_cct_fb_dir)) — 폴백 없이 실행" >&2
+      echo "⚠️  폴백 상태 생성 실패($(_cct_fb_dir)), 폴백 없이 실행" >&2
       fb=0
     fi
   fi
@@ -4138,7 +4138,7 @@ _cct_launch_label() {
     ttl="${CLAUDE_CODE_API_KEY_HELPER_TTL_MS:-0}"
     case "$ttl" in
       ''|*[!0-9]*) ;;
-      *) [ "$ttl" -le 0 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl (>0) 이면 429 뒤 재시도가 옛 계정으로 갈 수 있음" >&2 ;;
+      *) [ "$ttl" -le 0 ] || echo "⚠️  CLAUDE_CODE_API_KEY_HELPER_TTL_MS=$ttl(>0)이면 429 뒤 재시도가 이전 계정으로 갈 수 있음" >&2 ;;
     esac
     command_args+=(${extra_kept[@]+"${extra_kept[@]}"} --settings "$(_cct_fb_abs "$(_cct_fb_run_file "$rid").settings.json")"
       ${extra_post[@]+"${extra_post[@]}"})
@@ -4151,9 +4151,9 @@ _cct_launch_label() {
     command_args+=(${_extra[@]+"${_extra[@]}"})
   fi
   if [ "$px" = 1 ]; then
-    case "$user_set" in *apiKeyHelper*) echo "⚠️  사용자 --settings 의 apiKeyHelper 를 그대로 넘김 - 그 키가 지갑 토큰이 아니면 프록시가 거부(401)" >&2 ;; esac
+    case "$user_set" in *apiKeyHelper*) echo "⚠️  사용자 --settings의 apiKeyHelper 그대로 전달, 지갑 토큰 아니면 프록시 거부(401)" >&2 ;; esac
     if [ -n "$user_set" ] && [ -f "$user_set" ] && _cct_system grep -q apiKeyHelper "$user_set" 2>/dev/null; then
-      echo "⚠️  사용자 --settings 의 apiKeyHelper 를 그대로 넘김 - 그 키가 지갑 토큰이 아니면 프록시가 거부(401)" >&2
+      echo "⚠️  사용자 --settings의 apiKeyHelper 그대로 전달, 지갑 토큰 아니면 프록시 거부(401)" >&2
     fi
     run_env=(/usr/bin/env "ANTHROPIC_BASE_URL=$pxurl" "CCT_PROXY_URL=$pxurl")
   elif [ -n "${CCT_PROXY_URL:-}" ] && [ "${ANTHROPIC_BASE_URL:-}" = "$CCT_PROXY_URL" ]; then
@@ -4168,10 +4168,10 @@ _cct_launch_label() {
   if [ "$px" = 1 ]; then
     echo "▶ 프록시 경유 실행 (전역 계정: ${pxlabel:-?})"
     if [ "${_CCT_LABEL_EXPLICIT:-0}" = "1" ] && [ -n "$pxlabel" ] && [ "$pxlabel" != "$label" ]; then
-      echo "⚠️  계정은 전역 설정을 따름 - 바꾸려면 cct use $label" >&2
+      echo "⚠️  전역 계정 사용 (전환: cct use $label)" >&2
     fi
   else
-    echo "▶ $label 로 실행"
+    echo "▶ $label 실행"
   fi
   # --resume 복원은 이 실행에만 적용한다: sticky 활성 파일과 셸 env 는 사용자가 정한 그대로 둔다.
   if [ "${CCT_STICKY:-1}" = "0" ] || [ "$restored" = 1 ]; then
@@ -4192,7 +4192,7 @@ _cct_launch_label() {
     fi
   else
     _cct_active_change_locked write "$label" "$tok" || {
-      echo "❌ 활성 프로필 저장 실패: $(_cct_active_file)" >&2
+      echo "❌ 활성 계정 저장 실패: $(_cct_active_file)" >&2
       return 1
     }
     _cct_apply_env "$tok" "$label"
@@ -4234,9 +4234,9 @@ cct() {
               # 키체인 폴백 금지. 남은 인자($@)는 그대로 claude 플래그로 전달(shift 안 함).
               [ "${CCT_STICKY:-1}" = "0" ] || label="$(_cct_active_label)"
               [ -n "$label" ] || label="${CCT_DEFAULT_LABEL:-main}"
-              _cct_validate_label "$label" || { echo "❌ 라벨 '$label' 가 유효하지 않음 (CCT_DEFAULT_LABEL/활성 프로필 확인)." >&2; return 2; } ;;
+              _cct_validate_label "$label" || { echo "❌ 라벨 '$label' 오류 (점검: CCT_DEFAULT_LABEL, 활성 계정)" >&2; return 2; } ;;
     *)        label="$1"; shift; _CCT_LABEL_EXPLICIT=1
-              _cct_reserved_label "$label" && { echo "❌ '$label' 는 예약어(서브커맨드)라 라벨로 쓸 수 없음." >&2; return 2; }
+              _cct_reserved_label "$label" && { echo "❌ '$label' 라벨 불가 (서브커맨드 예약어)" >&2; return 2; }
               _cct_validate_label "$label" || return 2 ;;
   esac
   _cct_launch_label "$label" "$@"

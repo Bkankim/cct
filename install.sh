@@ -51,7 +51,7 @@ FALLBACK_TMP=""
 FALLBACK_TMP_OWNED=0
 if [ -e "$FALLBACK" ] || [ -L "$FALLBACK" ]; then
   if [ ! -f "$FALLBACK" ] || [ -L "$FALLBACK" ]; then
-    echo "❌ 폴백 헬퍼 경로가 일반 파일이 아닙니다: $FALLBACK" >&2
+    echo "❌ 폴백 헬퍼 경로 일반 파일 아님: $FALLBACK" >&2
     exit 1
   fi
 fi
@@ -72,31 +72,31 @@ FALLBACK_TMP="$(umask 077; mktemp "$DEST/.cct-fallback.sh.install.XXXXXX")"
 case "$FALLBACK_TMP" in
   "$DEST"/.cct-fallback.sh.install.??????) ;;
   *)
-    echo "❌ 안전한 폴백 헬퍼 임시 파일을 만들지 못했습니다." >&2
+    echo "❌ 안전한 폴백 헬퍼 임시 파일 생성 실패" >&2
     exit 1
     ;;
 esac
 if [ ! -f "$FALLBACK_TMP" ] || [ -L "$FALLBACK_TMP" ]; then
-  echo "❌ 폴백 헬퍼 임시 경로가 일반 파일이 아닙니다." >&2
+  echo "❌ 폴백 헬퍼 임시 경로 일반 파일 아님" >&2
   exit 1
 fi
 FALLBACK_TMP_OWNED=1
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-fallback.sh" ]; then
   if ! cp "$SRC_DIR/cct-fallback.sh" "$FALLBACK_TMP"; then
-    echo "❌ 폴백 헬퍼 복사에 실패했습니다." >&2
+    echo "❌ 폴백 헬퍼 복사 실패" >&2
     exit 1
   fi
   fallback_message="✓ 폴백 헬퍼(로컬 복사): $FALLBACK"
 else
-  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 필요"; exit 1; }
   if ! curl -fsSL "$REPO_RAW/cct-fallback.sh" -o "$FALLBACK_TMP"; then
-    echo "❌ 폴백 헬퍼 다운로드에 실패했습니다." >&2
+    echo "❌ 폴백 헬퍼 다운로드 실패" >&2
     exit 1
   fi
   fallback_message="✓ 폴백 헬퍼(원격 다운로드): $FALLBACK"
 fi
 if [ ! -f "$FALLBACK_TMP" ] || [ -L "$FALLBACK_TMP" ]; then
-  echo "❌ 폴백 헬퍼 임시 경로가 안전하지 않습니다." >&2
+  echo "❌ 안전한 폴백 헬퍼 임시 경로 아님" >&2
   exit 1
 fi
 chmod 700 "$FALLBACK_TMP"
@@ -111,7 +111,7 @@ LAUNCHER_TMP=""
 LAUNCHER_TMP_OWNED=0
 if [ -e "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
   if [ ! -f "$LAUNCHER" ] || [ -L "$LAUNCHER" ]; then
-    echo "❌ 런처 경로가 일반 파일이 아닙니다: $LAUNCHER" >&2
+    echo "❌ 런처 경로 일반 파일 아님: $LAUNCHER" >&2
     exit 1
   fi
 fi
@@ -134,31 +134,31 @@ LAUNCHER_TMP="$(umask 077; mktemp "$DEST/.cct.sh.install.XXXXXX")"
 case "$LAUNCHER_TMP" in
   "$DEST"/.cct.sh.install.??????) ;;
   *)
-    echo "❌ 안전한 런처 임시 파일을 만들지 못했습니다." >&2
+    echo "❌ 안전한 런처 임시 파일 생성 실패" >&2
     exit 1
     ;;
 esac
 if [ ! -f "$LAUNCHER_TMP" ] || [ -L "$LAUNCHER_TMP" ]; then
-  echo "❌ 런처 임시 경로가 일반 파일이 아닙니다." >&2
+  echo "❌ 런처 임시 경로 일반 파일 아님" >&2
   exit 1
 fi
 LAUNCHER_TMP_OWNED=1
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct.sh" ]; then
   if ! cp "$SRC_DIR/cct.sh" "$LAUNCHER_TMP"; then
-    echo "❌ 런처 복사에 실패했습니다." >&2
+    echo "❌ 런처 복사 실패" >&2
     exit 1
   fi
   launcher_message="✓ 런처(로컬 복사): $LAUNCHER"
 else
-  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 필요"; exit 1; }
   if ! curl -fsSL "$REPO_RAW/cct.sh" -o "$LAUNCHER_TMP"; then
-    echo "❌ 런처 다운로드에 실패했습니다." >&2
+    echo "❌ 런처 다운로드 실패" >&2
     exit 1
   fi
   launcher_message="✓ 런처(원격 다운로드): $LAUNCHER"
 fi
 if [ ! -f "$LAUNCHER_TMP" ] || [ -L "$LAUNCHER_TMP" ]; then
-  echo "❌ 런처 임시 경로가 안전하지 않습니다." >&2
+  echo "❌ 안전한 런처 임시 경로 아님" >&2
   exit 1
 fi
 chmod 600 "$LAUNCHER_TMP"
@@ -176,7 +176,7 @@ BRIDGE_TMP=""
 BRIDGE_TMP_OWNED=0
 if [ -e "$BRIDGE" ] || [ -L "$BRIDGE" ]; then
   if [ ! -f "$BRIDGE" ] || [ -L "$BRIDGE" ]; then
-    echo "❌ 브릿지 경로가 일반 파일이 아닙니다: $BRIDGE" >&2
+    echo "❌ 토큰 브리지 경로 일반 파일 아님: $BRIDGE" >&2
     exit 1
   fi
 fi
@@ -199,31 +199,31 @@ BRIDGE_TMP="$(umask 077; mktemp "$DEST/.cct-token.sh.install.XXXXXX")"
 case "$BRIDGE_TMP" in
   "$DEST"/.cct-token.sh.install.??????) ;;
   *)
-    echo "❌ 안전한 브릿지 임시 파일을 만들지 못했습니다." >&2
+    echo "❌ 안전한 토큰 브리지 임시 파일 생성 실패" >&2
     exit 1
     ;;
 esac
 if [ ! -f "$BRIDGE_TMP" ] || [ -L "$BRIDGE_TMP" ]; then
-  echo "❌ 브릿지 임시 경로가 일반 파일이 아닙니다." >&2
+  echo "❌ 토큰 브리지 임시 경로 일반 파일 아님" >&2
   exit 1
 fi
 BRIDGE_TMP_OWNED=1
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-token.sh" ]; then
   if ! cp "$SRC_DIR/cct-token.sh" "$BRIDGE_TMP"; then
-    echo "❌ 브릿지 복사에 실패했습니다." >&2
+    echo "❌ 토큰 브리지 복사 실패" >&2
     exit 1
   fi
-  bridge_message="✓ 토큰 브릿지(로컬 복사): $BRIDGE"
+  bridge_message="✓ 토큰 브리지(로컬 복사): $BRIDGE"
 else
-  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 필요"; exit 1; }
   if ! curl -fsSL "$REPO_RAW/cct-token.sh" -o "$BRIDGE_TMP"; then
-    echo "❌ 브릿지 다운로드에 실패했습니다." >&2
+    echo "❌ 토큰 브리지 다운로드 실패" >&2
     exit 1
   fi
-  bridge_message="✓ 토큰 브릿지(원격 다운로드): $BRIDGE"
+  bridge_message="✓ 토큰 브리지(원격 다운로드): $BRIDGE"
 fi
 if [ ! -f "$BRIDGE_TMP" ] || [ -L "$BRIDGE_TMP" ]; then
-  echo "❌ 브릿지 임시 경로가 안전하지 않습니다." >&2
+  echo "❌ 안전한 토큰 브리지 임시 경로 아님" >&2
   exit 1
 fi
 chmod 700 "$BRIDGE_TMP"
@@ -240,7 +240,7 @@ PROXY_TMP=""
 PROXY_TMP_OWNED=0
 if [ -e "$PROXY" ] || [ -L "$PROXY" ]; then
   if [ ! -f "$PROXY" ] || [ -L "$PROXY" ]; then
-    echo "❌ 프록시 경로가 일반 파일이 아닙니다: $PROXY" >&2
+    echo "❌ 프록시 경로 일반 파일 아님: $PROXY" >&2
     exit 1
   fi
 fi
@@ -261,31 +261,31 @@ PROXY_TMP="$(umask 077; mktemp "$DEST/.cct-proxy.py.install.XXXXXX")"
 case "$PROXY_TMP" in
   "$DEST"/.cct-proxy.py.install.??????) ;;
   *)
-    echo "❌ 안전한 프록시 임시 파일을 만들지 못했습니다." >&2
+    echo "❌ 안전한 프록시 임시 파일 생성 실패" >&2
     exit 1
     ;;
 esac
 if [ ! -f "$PROXY_TMP" ] || [ -L "$PROXY_TMP" ]; then
-  echo "❌ 프록시 임시 경로가 일반 파일이 아닙니다." >&2
+  echo "❌ 프록시 임시 경로 일반 파일 아님" >&2
   exit 1
 fi
 PROXY_TMP_OWNED=1
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-proxy.py" ]; then
   if ! cp "$SRC_DIR/cct-proxy.py" "$PROXY_TMP"; then
-    echo "❌ 프록시 복사에 실패했습니다." >&2
+    echo "❌ 프록시 복사 실패" >&2
     exit 1
   fi
-  proxy_message="✓ 로컬 프록시(로컬 복사, 꺼진 상태 - 켜기: cct proxy install): $PROXY"
+  proxy_message="✓ 로컬 프록시(로컬 복사, 꺼진 상태, 켜기: cct proxy install): $PROXY"
 else
-  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 필요"; exit 1; }
   if ! curl -fsSL "$REPO_RAW/cct-proxy.py" -o "$PROXY_TMP"; then
-    echo "❌ 프록시 다운로드에 실패했습니다." >&2
+    echo "❌ 프록시 다운로드 실패" >&2
     exit 1
   fi
-  proxy_message="✓ 로컬 프록시(원격 다운로드, 꺼진 상태 - 켜기: cct proxy install): $PROXY"
+  proxy_message="✓ 로컬 프록시(원격 다운로드, 꺼진 상태, 켜기: cct proxy install): $PROXY"
 fi
 if [ ! -f "$PROXY_TMP" ] || [ -L "$PROXY_TMP" ]; then
-  echo "❌ 프록시 임시 경로가 안전하지 않습니다." >&2
+  echo "❌ 안전한 프록시 임시 경로 아님" >&2
   exit 1
 fi
 chmod 700 "$PROXY_TMP"
@@ -302,7 +302,7 @@ HOOK_TMP=""
 HOOK_TMP_OWNED=0
 if [ -e "$HOOK" ] || [ -L "$HOOK" ]; then
   if [ ! -f "$HOOK" ] || [ -L "$HOOK" ]; then
-    echo "❌ 세션 훅 경로가 일반 파일이 아닙니다: $HOOK" >&2
+    echo "❌ 세션 훅 경로 일반 파일 아님: $HOOK" >&2
     exit 1
   fi
 fi
@@ -323,31 +323,31 @@ HOOK_TMP="$(umask 077; mktemp "$DEST/.cct-session-hook.sh.install.XXXXXX")"
 case "$HOOK_TMP" in
   "$DEST"/.cct-session-hook.sh.install.??????) ;;
   *)
-    echo "❌ 안전한 세션 훅 임시 파일을 만들지 못했습니다." >&2
+    echo "❌ 안전한 세션 훅 임시 파일 생성 실패" >&2
     exit 1
     ;;
 esac
 if [ ! -f "$HOOK_TMP" ] || [ -L "$HOOK_TMP" ]; then
-  echo "❌ 세션 훅 임시 경로가 일반 파일이 아닙니다." >&2
+  echo "❌ 세션 훅 임시 경로 일반 파일 아님" >&2
   exit 1
 fi
 HOOK_TMP_OWNED=1
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/cct-session-hook.sh" ]; then
   if ! cp "$SRC_DIR/cct-session-hook.sh" "$HOOK_TMP"; then
-    echo "❌ 세션 훅 복사에 실패했습니다." >&2
+    echo "❌ 세션 훅 복사 실패" >&2
     exit 1
   fi
   hook_message="✓ 세션 훅(로컬 복사): $HOOK"
 else
-  command -v curl >/dev/null 2>&1 || { echo "❌ curl 이 필요합니다."; exit 1; }
+  command -v curl >/dev/null 2>&1 || { echo "❌ curl 필요"; exit 1; }
   if ! curl -fsSL "$REPO_RAW/cct-session-hook.sh" -o "$HOOK_TMP"; then
-    echo "❌ 세션 훅 다운로드에 실패했습니다." >&2
+    echo "❌ 세션 훅 다운로드 실패" >&2
     exit 1
   fi
   hook_message="✓ 세션 훅(원격 다운로드): $HOOK"
 fi
 if [ ! -f "$HOOK_TMP" ] || [ -L "$HOOK_TMP" ]; then
-  echo "❌ 세션 훅 임시 경로가 안전하지 않습니다." >&2
+  echo "❌ 안전한 세션 훅 임시 경로 아님" >&2
   exit 1
 fi
 chmod 700 "$HOOK_TMP"
@@ -360,10 +360,10 @@ echo "$hook_message"
 # ~/.claude/settings.json 의 SessionStart 에 훅 등록 (멱등, 기존 설정 보존).
 # 심링크면 링크를 살리고 실물을 고친다. CCT_NO_SESSION_HOOK=1 이면 건너뛴다.
 if [ "${CCT_NO_SESSION_HOOK:-0}" = "1" ]; then
-  echo "• 세션 훅 등록 건너뜀 (CCT_NO_SESSION_HOOK=1)"
+  echo "• 세션 훅 등록 생략 (CCT_NO_SESSION_HOOK=1)"
 elif ! command -v python3 >/dev/null 2>&1; then
-  echo "⚠ python3 가 없어 세션 훅을 자동 등록하지 못했습니다. ~/.claude/settings.json 의"
-  echo "  hooks.SessionStart 에 command: bash \"\$HOME/.claude/cct-session-hook.sh\" 를 추가하세요."
+  echo "⚠ python3 없음, 세션 훅 자동 등록 실패, ~/.claude/settings.json의"
+  echo "  hooks.SessionStart에 command: bash \"\$HOME/.claude/cct-session-hook.sh\" 추가"
 else
   if hook_reg="$(CCT_SETTINGS="$DEST/settings.json" python3 - <<'PY'
 import json, os, sys, tempfile
@@ -393,10 +393,10 @@ os.replace(tmp, path)
 print("added")
 PY
 )"; then
-    if [ "$hook_reg" = "exists" ]; then echo "• 세션 훅 이미 등록됨 (settings.json)"
+    if [ "$hook_reg" = "exists" ]; then echo "• 세션 훅 이미 등록 (settings.json)"
     else echo "✓ 세션 훅 등록: $DEST/settings.json (SessionStart)"; fi
   else
-    echo "⚠ settings.json 을 해석하지 못해 세션 훅을 등록하지 않았습니다 (파일은 그대로 둠)."
+    echo "⚠ settings.json 해석 실패, 세션 훅 미등록 (파일 유지)"
   fi
 fi
 
@@ -405,18 +405,18 @@ WALLET="$DEST/tokens.env"
 if [ ! -e "$WALLET" ] && [ ! -L "$WALLET" ]; then
   (
     umask 077
-    printf '# Claude Code 계정 토큰  (평문! chmod 600 · git 금지)\n# 등록: cct add <라벨>   예: cct add main / cct add alt1\n' > "$WALLET"
+    printf '# Claude Code 계정 토큰 (평문 주의: chmod 600, git 금지)\n# 등록: cct add <라벨>, 예: cct add main, cct add alt1\n' > "$WALLET"
   )
   chmod 600 "$WALLET"
   echo "✓ tokens.env 템플릿 생성"
 else
-  echo "• tokens.env 이미 존재 — 보존"
+  echo "• tokens.env 이미 존재, 보존"
 fi
 
 # 로컬 .gitignore
 LOCAL_IGNORE="$DEST/.gitignore"
 if { [ -e "$LOCAL_IGNORE" ] || [ -L "$LOCAL_IGNORE" ]; } && [ ! -f "$LOCAL_IGNORE" ]; then
-  echo "❌ 로컬 gitignore 경로가 일반 파일이 아닙니다: $LOCAL_IGNORE" >&2
+  echo "❌ 로컬 gitignore 경로 일반 파일 아님: $LOCAL_IGNORE" >&2
   exit 1
 fi
 touch "$LOCAL_IGNORE"
@@ -462,7 +462,7 @@ if command -v git >/dev/null 2>&1; then
   if [ "$global_ignore_ok" -eq 1 ]; then
     echo "✓ 전역 gitignore: $GIG"
   else
-    echo "⚠ 전역 gitignore 경로 접근 불가(건너뜀): $GIG"
+    echo "⚠ 전역 gitignore 경로 접근 불가(생략): $GIG"
   fi
 fi
 
@@ -474,15 +474,15 @@ case "$(basename "${SHELL:-}")" in
 esac
 for RC in "${HOME}/.zshrc" "${HOME}/.bashrc"; do
   [ -e "$RC" ] || [ "$RC" = "$CURRENT_RC" ] || continue
-  if [ -f "$RC" ] && grep -qF "$LINE" "$RC"; then echo "• $RC 이미 설정됨"; else
+  if [ -f "$RC" ] && grep -qF "$LINE" "$RC"; then echo "• $RC 이미 설정"; else
     printf '\n# 휴대용 Claude 계정 지갑(cct)\n%s\n' "$LINE" >> "$RC"; echo "✓ $RC 에 추가"
   fi
 done
 
 echo
-echo "휴대용 Claude 계정 지갑 설치 완료. 새 터미널을 열거나:  source ~/.claude/cct.sh"
-echo "계정 등록:  cct add main   →   cct add alt1 ...   ('claude setup-token' 으로 발급)"
-echo "계정 선택:  cct <계정명>   — 등록한 계정을 OAuth 재로그인 없이 수동 전환"
-echo "상태/진단:  cct status  /  cct doctor"
-echo "확인:       cct ls  /  cct check  /  cct fp  /  cct help"
+echo "휴대용 Claude 계정 지갑 설치 완료, 새 터미널 또는 source ~/.claude/cct.sh"
+echo "계정 등록:  cct add main   →   cct add alt1 ...   ('claude setup-token'으로 발급)"
+echo "계정 선택:  cct <라벨> (등록 계정, OAuth 재로그인 없이 수동 전환)"
+echo "상태, 진단: cct status, cct doctor"
+echo "목록, 점검: cct ls, cct check, cct fp, cct help"
 echo "(선택) claude 단축 alias:  alias cc='claude --dangerously-skip-permissions'"

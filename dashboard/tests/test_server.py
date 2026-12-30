@@ -605,7 +605,7 @@ def test_refuses_to_bind_every_interface(bind, capsys, monkeypatch):
         raise AssertionError("서버를 띄우려 했다")
     monkeypatch.setattr(srv, "FakeCct", started)
     assert srv.main(["--fake", "--bind", bind, "--port", "0"]) == 2
-    assert "127.0.0.1" in capsys.readouterr().err
+    assert "0.0.0.0, ::, 빈 주소" in capsys.readouterr().err
 
 
 def test_base_env_passes_only_default_label(monkeypatch):
@@ -3176,7 +3176,7 @@ def test_use_switches_proxy_global_and_sticky(client, app):
     assert code == 200, out
     assert out["proxy"]["label"] == "alt4" and out["proxy"]["reason"] == "use"
     assert out["state"]["status"]["active"] == "alt4"
-    assert out["lines"][0].startswith("✓ 활성 = alt4")
+    assert out["lines"][0].startswith("✓ 활성: alt4")
     assert out["notes"][0].startswith("✓ 전역 계정 → alt4")                  # cct 출력 둘째 줄부터가 notes
     assert any("memsvc" in n and "지정 계정" in n for n in out["notes"])     # svc-use 서비스는 그대로
     assert any("cct refresh" in n for n in out["notes"])                     # 이미 받은 토큰 안내
@@ -3185,7 +3185,7 @@ def test_use_switches_proxy_global_and_sticky(client, app):
 def test_use_blocked_account_changes_nothing(client, app):
     before = dict(app.fake_cct.proxy)
     code, out = client.post("/api/use", {"label": "alt5"})                  # 픽스처에서 막힌 계정
-    assert code == 409 and "막혀 있음" in out["error"]["message"]
+    assert code == 409 and "막힘" in out["error"]["message"]
     assert app.fake_cct.proxy == before and app.fake_cct.active == "main"
 
 
@@ -3242,13 +3242,13 @@ def test_use_real_cct_contract(tmp_path):
         assert (home / ".claude" / "cct-active").read_text().strip() == "beta"
         assert out["proxy"]["label"] == "beta" and out["proxy"]["installed"] is True
         assert isinstance(out["notes"], list)
-        assert any("응답하지 않음" in n for n in out["notes"])                 # 포트 1 = 프록시 없음 - cct 출력 둘째 줄부터
+        assert any("프록시 응답 없음" in n for n in out["notes"])                 # 포트 1 = 프록시 없음 - cct 출력 둘째 줄부터
         assert any("cct refresh" in n for n in out["notes"])
         blk = home / ".claude" / "tokens.env.fallback" / "blocked"
         blk.write_text("alpha\t%d\trate_limit\t1\tabcdefabcdef\tr1\n" % (srv.now_i() + 999))
         os.chmod(blk, 0o600)
         code, out = c.post("/api/use", {"label": "alpha"})
-        assert code == 409 and "막혀 있음" in out["error"]["message"]
+        assert code == 409 and "막힘" in out["error"]["message"]
         assert (home / ".claude" / "cct-active").read_text().strip() == "beta"
         assert (home / ".claude" / "tokens.env.fallback" / "proxy").read_text().split("\t")[2] == "beta"
         assert "fake-a" not in json.dumps(out) and "fake-b" not in json.dumps(out)

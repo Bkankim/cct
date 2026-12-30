@@ -2575,7 +2575,7 @@ class FakeCct(Cct):
                 line += "   ← 활성"
             out.append(line)
         if not out:
-            return "  (등록된 계정 없음 - cct add <라벨>)\n"
+            return "  (계정 없음, cct add <라벨>)\n"
         return "\n".join(out) + "\n"
 
     def _doctor_text(self) -> str:
@@ -2638,7 +2638,7 @@ class FakeCct(Cct):
             return 0, self._usage_text(labels[0]), ""
         if cmd == "check":
             if not rest:
-                rc, body = 0, "전체 계정 토큰 점검 (실제 호출, 계정당 ~수초)…\n"
+                rc, body = 0, "전체 토큰 점검 (실제 호출, 계정당 수 초)\n"
                 for label in self.order:
                     one_rc, text, _ = self._check_one(label)
                     body += text
@@ -2650,7 +2650,7 @@ class FakeCct(Cct):
             return self._use(rest)
         if cmd == "off":
             self.active = ""
-            return 0, "✓ 활성 프로필 해제 - 이후 cct <라벨> 로 다시 선택\n", ""
+            return 0, "✓ 활성 계정 해제 (재선택: cct <라벨>)\n", ""
         if cmd == "add":
             return self._add(rest, stdin_text)
         if cmd == "rm":
@@ -2714,7 +2714,7 @@ class FakeCct(Cct):
         if label != "--clear" and not valid_label(label):
             return 2, "", "❌ 라벨 형식 오류"
         if name not in self.svc:
-            return 1, "", "❌ '%s' 서비스가 계정 지정을 받지 않음" % name
+            return 1, "", "❌ '%s' 서비스 계정 지정 불가" % name
         if label == "--clear":
             self.svc[name] = None
             return 0, "✅ %s: 계정 지정 해제\n" % name, ""
@@ -2729,7 +2729,7 @@ class FakeCct(Cct):
             return 2, "", "사용법: cct svc-fallback <서비스> on|off"
         name, mode = rest
         if name not in self.svc:
-            return 1, "", "❌ '%s' 서비스가 계정 지정을 받지 않음" % name
+            return 1, "", "❌ '%s' 서비스 계정 지정 불가" % name
         if mode == "on":
             self.svc_fb.add(name)
         else:
@@ -2744,7 +2744,7 @@ class FakeCct(Cct):
             return 2, "  %s : ❓ 토큰 없음\n" % label, ""
         if acc["check_rc"] == 0:
             return 0, "  %s : ✅ 유효\n" % label, ""
-        return 1, "  %s : ❌ 무효/실패 (재발급 필요할 수 있음)\n" % label, ""
+        return 1, "  %s : ❌ 무효나 실패 (재발급 필요 가능성)\n" % label, ""
 
     def _use(self, rest: list[str]) -> tuple[int, str, str]:
         if len(rest) != 1:
@@ -2755,11 +2755,11 @@ class FakeCct(Cct):
         acc = self.accounts.get(label)
         if acc is None or not acc["has_token"]:
             return 1, "", "❌ '%s' 토큰 없음" % label
-        line = "✓ 활성 = %s (열린 다른 셸은 cct refresh)\n" % label
+        line = "✓ 활성: %s (열린 다른 셸: cct refresh)\n" % label
         if self.proxy_installed:                 # 픽스처는 마스터 기기 - cct use 가 전역 계정도 옮긴다(sticky 먼저)
             b = self.fb_blocked.get(label)
             if b and (b["until"] == 0 or b["until"] > now_i()):
-                return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
+                return 1, "", "❌ '%s' 막힘 (cct fallback unblock %s 뒤 다시 시도)" % (label, label)
             self.active = label
             rc, out, err = self._proxy_switch(label)
             return rc, line + out, err
@@ -2769,13 +2769,13 @@ class FakeCct(Cct):
     def _proxy_switch(self, label: str) -> tuple[int, str, str]:
         b = self.fb_blocked.get(label)
         if b and (b["until"] == 0 or b["until"] > now_i()):
-            return 1, "", "❌ '%s' 는 막혀 있음 (cct fallback unblock %s 뒤 다시)" % (label, label)
+            return 1, "", "❌ '%s' 막혀 있음 (cct fallback unblock %s 후 재시도)" % (label, label)
         if self.proxy["label"] == label:
-            return 0, "이미 전역 계정이 '%s'\n" % label, ""
+            return 0, "이미 전역 계정 '%s'\n" % label, ""
         v = self.proxy["version"] + 1
         self.proxy.update({"version": v, "label": label, "label_since": v, "updated": now_i(), "reason": "use"})
         self.proxy_peers["pc-one"].update({"acked": v, "last_seen": now_i()})
-        return 0, "✓ 전역 계정 → %s (v%d) - 프록시를 거치는 런타임은 다음 요청부터\n" % (label, v), ""
+        return 0, "✓ 전역 계정 → %s (v%d), 프록시 경유 런타임은 다음 요청부터\n" % (label, v), ""
 
     def _add(self, rest: list[str], stdin_text: str | None) -> tuple[int, str, str]:
         if len(rest) != 1:
@@ -2820,7 +2820,7 @@ class FakeCct(Cct):
         if old not in self.accounts:
             return 1, "", "❌ '%s' 계정 없음" % old
         if new in self.accounts:
-            return 1, "", "❌ '%s' 계정이 이미 존재" % new
+            return 1, "", "❌ '%s' 계정 이미 있음" % new
         self.accounts[new] = self.accounts.pop(old)
         self.order[self.order.index(old)] = new
         if old in self.usage_lines:
@@ -2882,13 +2882,13 @@ class FakeCct(Cct):
             return 0, self._fb_show(), ""
         if sub == "switch":
             if len(args) < 2 or not label_format_ok(args[0]):
-                return 2, "", "사용법: cct fallback switch <라벨> <런ID>... | --all"
+                return 2, "", "사용법: cct fallback switch <라벨> <런 ID>... | --all"
             label, targets = args[0], args[1:]
             acc = self.accounts.get(label)
             if acc is None or not acc["has_token"]:
                 return 1, "", "❌ '%s' 토큰 없음" % label
             if self._fb_blocked(label):
-                return 1, "", "❌ '%s' 는 막혀 있음" % label
+                return 1, "", "❌ '%s' 막힘" % label
             if targets == ["--all"]:
                 targets = [r["run"] for r in self.fb_runs]
             marked, skipped = [], []
@@ -5778,55 +5778,55 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="cct 대시보드 서버")
     p.add_argument("--bind", default="127.0.0.1", help="바인드 주소 (기본 127.0.0.1)")
     p.add_argument("--port", type=int, default=8790, help="포트 (기본 8790)")
-    p.add_argument("--web-dir", default=str(here / "web"), help="정적 파일 디렉터리")
+    p.add_argument("--web-dir", default=str(here / "web"), help="정적 파일 폴더")
     p.add_argument("--state-file", default=None,
-                   help="상태 파일 (기본 ~/.claude/cct-dash-state.json, --fake 는 .fake.json)")
+                   help="상태 파일 (기본 ~/.claude/cct-dash-state.json, --fake 시 .fake.json)")
     p.add_argument("--db-file", default=None,
-                   help="히스토리·토큰 DB (기본 ~/.claude/cct-dash-data.sqlite3,"
-                        " --fake 는 .fake.sqlite3)")
+                   help="기록, 토큰 DB (기본 ~/.claude/cct-dash-data.sqlite3,"
+                        " --fake 시 .fake.sqlite3)")
     p.add_argument("--projects-dir", default=str(Path("~/.claude/projects").expanduser()),
-                   help="Claude Code 세션 로그(JSONL) 루트")
+                   help="Claude Code 대화 기록(JSONL) 루트")
     p.add_argument("--token-log", default="~/.claude/cct-token-log.jsonl",
                    help="cct-token.sh 장부 (기본 ~/.claude/cct-token-log.jsonl)")
     p.add_argument("--sessions-file",
                    default=str(Path("~/.claude/cct-sessions.jsonl").expanduser()),
-                   help="cct-session-hook.sh 가 남기는 세션->라벨 기록 (계정별 상세)")
+                   help="cct-session-hook.sh 세션->라벨 기록 (계정별 상세)")
     p.add_argument("--services-dir", default="~/.claude/cct-services",
                    help="외부 서비스 기록 폴더 (기본 ~/.claude/cct-services, README '대시보드')")
     p.add_argument("--proxy-config", default="~/.claude/cct-proxy.json",
-                   help="로컬 프록시 설정 (기본 ~/.claude/cct-proxy.json, 요청 로그 경로·지갑을 여기서 읽음)")
+                   help="로컬 프록시 설정 (기본 ~/.claude/cct-proxy.json, 여기서 요청 로그 경로와 지갑 읽기)")
     p.add_argument("--device-names", default="~/.claude/cct-device-names.json",
                    help="기기 이름 별칭 표 (기본 ~/.claude/cct-device-names.json, 예시 dashboard/device-names.example.json)")
     p.add_argument("--orca-dir", default="~/.orca",
-                   help="Orca 데이터 폴더 - 봇·작업 이름을 읽기만 한다 (기본 ~/.orca, 없으면 건너뜀)")
+                   help="Orca 데이터 폴더: 봇, 작업 이름 읽기 전용 (기본 ~/.orca, 없으면 생략)")
     p.add_argument("--sources-dir", default="~/.local/share/cct-attribution",
-                   help="대화 기록에 없는 요청의 출처표 폴더(<이름>/attribution.jsonl) - 읽기만 한다 (없으면 건너뜀)")
+                   help="대화 기록 외 요청 출처표 폴더(<이름>/attribution.jsonl, 읽기 전용, 없으면 생략)")
     p.add_argument("--codex-log", default="~/.opencodex/usage.jsonl",
-                   help="opencodex 요청 기록 - GPT 카드의 상세가 읽기만 한다 (기본 ~/.opencodex/usage.jsonl, 없으면 건너뜀)")
+                   help="opencodex 요청 기록, GPT 카드 상세에서 읽기만 수행 (기본 ~/.opencodex/usage.jsonl, 없으면 생략)")
     p.add_argument("--codex-dir", default="~/.codex/sessions",
-                   help="codex 세션 기록 폴더 - 폴더와 토큰 수만 읽는다 (기본 ~/.codex/sessions, 없으면 건너뜀)")
+                   help="codex 세션 기록 폴더: 폴더, 토큰 수만 읽기 (기본 ~/.codex/sessions, 없으면 생략)")
     p.add_argument("--agy-dir", default="~/.gemini/antigravity-cli",
-                   help="agy 데이터 폴더 - 대화 기록의 토큰, 폴더, 실행 로그의 번호만 읽는다 (기본 ~/.gemini/antigravity-cli, 없으면 건너뜀)")
+                   help="agy 데이터 폴더: 대화 기록 토큰, 폴더, 실행 로그 번호만 읽기 (기본 ~/.gemini/antigravity-cli, 없으면 생략)")
     p.add_argument("--call-log", default="~/.local/state/cct/calls.jsonl",
-                   help="cct-call.sh 의 기록 - codex 와 agy 를 부른 세션 (기본 ~/.local/state/cct/calls.jsonl, 없으면 건너뜀)")
+                   help="cct-call.sh 기록: codex, agy 부른 세션 (기본 ~/.local/state/cct/calls.jsonl, 없으면 생략)")
     p.add_argument("--call-words", default="~/.claude/cct-call-words.json",
-                   help='codex 나 agy 를 대신 부르는 명령 이름 표 - {"codex": ["my-review"]} (기본 ~/.claude/cct-call-words.json, 없으면 건너뜀)')
+                   help='codex, agy 대신 부르는 명령 이름 표: {"codex": ["my-review"]} (기본 ~/.claude/cct-call-words.json, 없으면 생략)')
     p.add_argument("--no-tokens", action="store_true",
-                   help="JSONL 토큰 스캔과 GPT, agy 요청 기록 읽기 비활성화")
+                   help="JSONL 토큰 스캔과 GPT, agy 요청 기록 읽기 끄기")
     p.add_argument("--cct", default=str(Path("~/.claude/cct.sh").expanduser()),
                    help="cct.sh 경로 (기본 ~/.claude/cct.sh)")
     p.add_argument("--live-file", default=None,
                    help="statusline 캐시 (기본 ~/.claude/orca-usage-cache.json)")
     p.add_argument("--providers-file", default=pv.DEFAULT_STORE,
-                   help="GPT·Grok 자격증명·사용량 캐시 (기본 %s)" % pv.DEFAULT_STORE)
+                   help="GPT, Grok 자격 증명과 사용량 캐시 (기본 %s)" % pv.DEFAULT_STORE)
     p.add_argument("--no-providers", action="store_true",
-                   help="프로바이더 추적 비활성화 (GPT·Grok·agy)")
+                   help="프로바이더 추적 끄기 (GPT, Grok, agy)")
     p.add_argument("--agy", default=None,
-                   help="agy 실행 파일 경로 (기본: PATH, 그다음 ~/.local/bin/agy 등에서 찾음)")
+                   help="agy 실행 파일 경로 (기본 PATH, 이후 ~/.local/bin/agy 등 탐색)")
     p.add_argument("--fake", action="store_true",
-                   help="cct 호출을 픽스처로 대체 (실프로브 0회)")
+                   help="cct 호출을 픽스처로 대체 (프로브 0회)")
     p.add_argument("--fixtures", default=str(here / "tests" / "fixtures"),
-                   help="--fake 픽스처 디렉터리")
+                   help="--fake 픽스처 폴더")
     p.add_argument("--fake-delay", type=float, default=0.3, help="--fake 응답 지연(초)")
     p.add_argument("--log-level", default="info",
                    choices=["debug", "info", "warning", "error"])
@@ -5852,11 +5852,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 바인드 가드: 0.0.0.0 금지. 테일넷 노출은 tailscale serve 가 맡는다.
     if args.bind in ("0.0.0.0", "::", ""):
-        print("거부: 서버는 127.0.0.1 에만 바인드한다 (테일넷 노출은 tailscale serve)",
+        print("거부: 0.0.0.0, ::, 빈 주소 바인드 불가 (테일넷 노출: tailscale serve)",
               file=sys.stderr)
         return 2
     if args.bind not in ("127.0.0.1", "localhost", "::1"):
-        print("경고: 127.0.0.1 이 아닌 주소에 바인드한다 - %s" % args.bind, file=sys.stderr)
+        print("경고: 127.0.0.1 외 주소 바인드: %s" % args.bind, file=sys.stderr)
 
     fixtures = Path(args.fixtures)
     if args.fake:
@@ -5870,7 +5870,7 @@ def main(argv: list[str] | None = None) -> int:
         default_live = Path("~/.claude/orca-usage-cache.json").expanduser()
         default_db = Path("~/.claude/cct-dash-data.sqlite3").expanduser()
         if not Path(args.cct).is_file():
-            print("경고: cct.sh 가 없다 - %s" % args.cct, file=sys.stderr)
+            print("경고: cct.sh 없음: %s" % args.cct, file=sys.stderr)
 
     state = State(args.state_file or default_state)
     db = DashDB(args.db_file or default_db)
@@ -5939,7 +5939,7 @@ def main(argv: list[str] | None = None) -> int:
     log.info("시작 pid=%d 커밋=%s %s:%d fake=%s", os.getpid(), source_commit(), args.bind, app.port, args.fake)
     app.start_scheduler()
     app.start_warm()
-    print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동갱신=%s분"
+    print("cct 대시보드 http://%s:%d/  fake=%s  state=%s  자동 갱신=%s분"
           % (args.bind, app.port, args.fake, state.path, state.auto_min()), file=sys.stderr)
     # launchd 가 내릴 때(SIGTERM)도 아래 정리를 거친다 - 조회 중인 agy 를 남기지 않는다.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
