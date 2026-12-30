@@ -150,7 +150,7 @@ When a cct-launched Claude Code session receives 429 (usage limit), it switches 
 - **Fallback order**: Single order, defaulting to all labels alphabetically and frozen on first run. New `cct add` accounts append at the end, and `cct fallback order` or dashboard "fallback settings" changes it (running sessions read changes on next 429).
 - **Block (30 min)**: Blocks the 429 account and runs one background `cct usage --json` probe to extend until the rejected window resets (7d reset if only premium model is limited).
   - Clears the block if premium probe returns 200 with 7d status and no rejected window. If the probe failed or the 7d window is missing, the block ends at its 30-min expiry. Unblock via `cct add` token replacement or `cct fallback unblock`, and a blocked start label warns and starts on the first usable account.
-- **Forced switch**: Move running sessions with `cct fallback switch <label> <run-id>...|--all` or dashboard active card "force switch".
+- **Forced switch**: Move running sessions with `cct fallback switch <label> <run-id>...|--all` or "강제 전환" (force switch) in the active card's `⋯` menu on the dashboard (edit mode).
 - **Resume**: `cct --resume <session-id>` (`--resume=<id>`, `-r <id>`) without a label starts on that session's last account from `cct-sessions.jsonl`. Applies to that launch only without changing active label or shell env. Explicit label wins, and `-c` or ID-less `--resume` does not restore.
 - **Scope**: State is per run. One run switching does not move another. claude outside cct and child tools inside a session (`claude -p`, gjc, aside) keep the start account.
 

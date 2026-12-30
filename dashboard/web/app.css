@@ -36,7 +36,6 @@ h1,h2,h3{margin:0;font-weight:600}
 a.btn{text-decoration:none}
 .btn:hover:not(:disabled){background:var(--hover);border-color:var(--line-strong);color:var(--fg)}
 .btn:disabled{opacity:.42;cursor:not-allowed}
-.ac-act .btn[data-needs-write]:disabled{opacity:.65}   /* 옆에 이유를 적으므로 글자는 읽히게 둔다 */
 .btn.sm{height:26px;padding:0 10px;font-size:11.5px}
 .btn.icon{width:28px;padding:0}
 .btn.sm.icon{width:26px}

@@ -16,10 +16,11 @@ function element(id){
   return els[id] || (els[id] = new Proxy({}, {
     get(t, k){
       if(k === 'addEventListener') return (ev, fn) => { on[id + ':' + ev] = fn; };
+      if(k === 'querySelector' && t.find) return t.find;
       if(k === 'querySelector' && !/^d(etail|t-)/.test(id)) return () => null;
       if(k === 'querySelectorAll') return () => [];
       if(k === 'showModal') return () => { t.open = true; };
-      if(k === 'close') return () => { t.open = false; };
+      if(k === 'close') return () => { t.open = false; if(on[id + ':close']) on[id + ':close'](); };
       return k in t ? t[k] : k === 'textContent' || k === 'innerHTML' ? '' : k === '_html' || k === '_list' ? undefined : stub[k];
     },
     set(t, k, v){
@@ -113,6 +114,23 @@ const lose = async () => { waits[waits.length-1].rej(new Error('끊김')); await
 const backoffs = () => later.filter(t => t.ms >= 2e3 && t.ms <= 60e3 && t.ms % 1e3 === 0 && ![3200, 5e3, 40e3].includes(t.ms));
 
 const CASES = {
+  async force_focus(){                   // ⋯ 메뉴의 강제 전환: 창을 닫거나 카드를 다시 그려도 포커스는 그 카드의 ⋯ 단추다
+    const FB = '/api/fallback', got = [];
+    element('cards').find = q => { const l = (/^article\[data-l="(\w+)"\] \.menu>summary$/.exec(q) || [])[1]; if(!l) return null;
+      const m = {matches: s => s === '#cards .menu>summary', closest: () => ({getAttribute: () => l}),
+        focus(){ got.push(l); doc.activeElement = m; on['cards:focusin']({target: m}); }};
+      return m; };
+    put(ST, at(1, 'a')); put(FB, {order: [], runs: []}); await boot(); const n = reqs.length;
+    element('dlg-switch').open = element('chk-write').checked = false; await press('fb-force', 'a'); const shut = !element('dlg-switch').open && reqs.length === n;   // 편집 모드가 꺼져 있다
+    element('chk-write').checked = true; await press('fb-force', 'a');
+    const opened = element('dlg-switch').open, none = String(element('sw-list').innerHTML), asked = reqs.slice(n).map(r => r.path);
+    await tell(at(2, 'a', {used: 0.42})); const during = got.length;
+    on['sw-cancel:click'](); const closed = got.slice();
+    doc.activeElement = Object.assign({}, doc.activeElement);
+    const old = doc.activeElement, cards = element('cards'), html = cards.innerHTML;
+    Object.defineProperty(cards, 'innerHTML', {get: () => html, set(){ doc.activeElement = null; }, configurable: true});   // 갈아 끼우면 포커스를 잃는다
+    await tell(at(3, 'a', {used: 0.43})); return {shut, opened, none, asked, during, closed, redrawn: got.length, kept: doc.activeElement !== old && !!doc.activeElement, extra: reqs.length - n - asked.length};
+  },
   async work_rest(){                     // 작업별 비용을 펼쳤다 접고, 값이 바뀐 뒤 다시 펼친다
     const cell = (cost, more) => Object.assign({cost, tokens: 10, guessed: 0, unpriced: 0, unread: 0}, more), none = cell(0, {tokens: 0});
     const src = {state: 'ok', since: 1, bad_lines: 0, sessions_ok: true}, few = '/api/work?days=7&top=15', all = '/api/work?days=7';

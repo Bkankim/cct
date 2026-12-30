@@ -403,6 +403,8 @@ function failWord(a){
   if(a.check && a.check.res==='invalid' && !(a.ok && a.probeAt > a.check.at)) return '토큰 무효';
   return '';
 }
+// 강제 전환은 활성 카드에만 둔다. 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 카드에 "이 계정으로 전환"이 나온다.
+function canForce(a){ return a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label); }
 function cardMenu(a){
   var dis = a.token ? '' : ' disabled';
   return '<details class="menu"><summary class="btn sm icon" title="계정 메뉴" aria-label="계정 메뉴" role="button">&#8943;</summary>'
@@ -410,6 +412,7 @@ function cardMenu(a){
     + '<button class="mi" type="button" data-act="check" data-l="'+esc(a.label)+'"'+dis+'>토큰 점검 <span class="mono">cct check</span></button>'
     + '<button class="mi" type="button" data-act="copy" data-l="'+esc(a.label)+'">명령 복사 <span class="mono">cct '+esc(a.label)+'</span></button>'
     + '<div class="sep write-only"></div>'
+    + (canForce(a) ? '<button class="mi write-only" type="button" data-act="fb-force" data-l="'+esc(a.label)+'" title="실행 중 세션을 이 계정으로 전환">강제 전환</button>' : '')
     + '<button class="mi write-only" type="button" data-act="rename" data-l="'+esc(a.label)+'">이름 변경</button>'
     + (a.isActive ? '' : '<button class="mi write-only" type="button" data-act="hide" data-l="'+esc(a.label)+'">카드 숨기기 <span class="mono">지갑 유지</span></button>')
     + '<button class="mi danger write-only" type="button" data-act="rm" data-l="'+esc(a.label)+'">계정 삭제</button>'
@@ -485,14 +488,9 @@ function accountCard(a, dups, noActive){
   var probeTxt = a.probeAt ? agoTag(a.probeAt) : (a.token ? '<b>미확인</b>' : '<b>-</b>');
   var meta = '<div class="ac-meta"><span class="mi">조회 '+probeTxt+'</span>'+(hasWin(a) ? oldWins(a) : '')+'</div>';
   var dis = a.token ? '' : ' disabled';
-  // sticky 활성 카드라도 전역 계정(429 폴백으로 옮겨 갔을 수 있다)이 다르면 전환 버튼을 낸다
-  var force = a.isActive && !(PX && PX.installed && PX.epoch && PX.label && PX.label !== a.label);
   var act = '<div class="ac-act">'
-    + (force
-        ? '<button class="btn sm" data-act="fb-force" data-l="'+esc(a.label)+'" data-needs-write'+(writeOn() ? '' : ' disabled')+' title="실행 중 세션을 이 계정으로 전환 (편집 모드)">강제 전환</button>'
-        : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+(moving ? ' disabled' : dis)+'>'+(moving ? '전환 중' : '이 계정으로 전환')+'</button>')
+    + (canForce(a) ? '' : '<button class="btn sm link-accent" data-act="use" data-l="'+esc(a.label)+'"'+(moving ? ' disabled' : dis)+'>'+(moving ? '전환 중' : '이 계정으로 전환')+'</button>')
     + '<button class="btn sm" data-act="usage" data-l="'+esc(a.label)+'"'+dis+' title="실제 호출로 사용량 소비 (cct usage)">갱신</button>'
-    + (force ? '<span class="hint write-hint">강제 전환: 편집 모드 필요</span>' : '')
     + '</div>';
   return '<article class="'+cls+'" data-l="'+esc(a.label)+'" title="눌러서 '+esc(a.label)+' 상세 보기"><div class="ac-head">'
     + (a.isActive ? '' : '<button class="drag-h write-only" type="button" data-drag data-l="'+esc(a.label)+'" title="끌어서 순서 바꾸기 (Alt+화살표)" aria-label="'+esc(a.label)+' 카드 순서 옮기기 (Alt+화살표)">&#10303;</button>')
@@ -532,7 +530,9 @@ function renderCards(){
   var open = !!(strip && strip.open);   // 주기 재렌더에도 펼친 상태를 유지한다
   var parts = shown.map(function(a){ return [a.label, accountCard(a, dups, noActive)]; }).concat([['+', addCard()]]);
   if(hidden.length) parts.push(['-', hiddenStrip(hidden, false)]);
+  var had = document.activeElement, on = had && had.matches && had.matches('#cards .menu>summary') ? had.closest('article').getAttribute('data-l') : null;
   patchList(host, parts);
+  if(on && document.activeElement !== had) focusMenu(on);   // 카드를 갈아 끼워도 ⋯ 단추의 포커스를 지킨다
   if(open){ strip = host.querySelector('.hidden-strip'); if(strip) strip.open = true; }
   tickAgo(); syncWrite(host); motion();
 }
@@ -1025,6 +1025,12 @@ function loadTok(){
   }).catch(function(){});
 }
 
+// 카드의 ⋯ 단추로 포커스를 옮긴다. 사람이 고른 것이 아니므로 상세를 미리 받지 않는다(focusin).
+var MENU_FOCUS = false;
+function focusMenu(label){
+  var m = el('cards').querySelector('article[data-l="'+label+'"] .menu>summary'); if(!m) return;
+  MENU_FOCUS = true; m.focus({preventScroll: true}); MENU_FOCUS = false;
+}
 // 숨긴 계정 줄은 세지 않는다 - 펼친 상태는 renderCards 가 유지하고, 펼쳐 둔 동안에도 카드는 갱신돼야 한다
 function menuOpen(){ return !!document.querySelector('#cards details.menu[open]'); }
 function render(skipCards){
@@ -1079,7 +1085,7 @@ function fallbackList(data, write){
 }
 function switchList(data, write){
   var runs = (data && data.runs) || [];
-  if(!runs.length) return '<li class="hint">cct 로 켠 실행 중 세션 없음</li>';
+  if(!runs.length) return '<li class="hint">옮길 세션 없음 (대상: cct 로 켠 프록시 밖 실행 중 세션)</li>';
   return runs.map(function(r){
     var id = esc(r.run);
     var pending = r.force ? ' <span class="badge acc">전환 대기 '+esc(r.force)+'</span>' : '';
@@ -1963,7 +1969,7 @@ function loadProxy(){
     var was = pxCardKey(PX);
     PX = r;
     renderProxy0();
-    // 활성 카드의 "이 계정으로 전환"/"강제 전환" 버튼은 전역 계정(프록시 up 여부 무관)에 따라 달라진다
+    // 활성 카드의 "이 계정으로 전환" 버튼과 메뉴의 "강제 전환"은 전역 계정(프록시 up 여부 무관)에 따라 달라진다
     if(was !== pxCardKey(PX) && S && !menuOpen()) renderCards();
   }).catch(function(){ var was = pxCardKey(PX); PX = null; renderProxy(); if(was && S && !menuOpen()) renderCards(); });
 }
@@ -2499,6 +2505,7 @@ el('providers').addEventListener('click', function(e){
 // 손이 카드로 가는 동안 미리 받는다(마우스를 올릴 때, 누르기 시작할 때)
 ['pointerover', 'pointerdown', 'focusin'].forEach(function(ev){
   el('cards').addEventListener(ev, function(e){
+    if(MENU_FOCUS) return;
     var card = e.target.closest && e.target.closest('article.acct[data-l]');
     if(card) prefetch(card.getAttribute('data-l'));
   }, {passive: true});
@@ -2567,6 +2574,8 @@ el('co-save').addEventListener('click', function(){
 el('co-reset').addEventListener('click', function(){ coSend(this, {reset: true}, '카드 기본 순서 복원 완료'); });
 // 강제 전환 창
 el('sw-cancel').addEventListener('click', function(){ el('dlg-switch').close(); });
+// 창을 연 메뉴 항목은 접혀 있고 카드도 다시 그려졌을 수 있어, 브라우저가 포커스를 되돌리지 못한다
+el('dlg-switch').addEventListener('close', function(){ focusMenu(SW_LABEL); });
 el('sw-list').addEventListener('change', swSync);
 el('sw-picked').addEventListener('click', function(){
   var runs = swSelected(); if(!runs.length) return;
@@ -2581,6 +2590,7 @@ if(window.__cctTest){
   window.__cctTest.fallbackList = fallbackList; window.__cctTest.switchList = switchList; window.__cctTest.fbCanSave = fbCanSave;
   window.__cctTest.fbMergeBlocked = fbMergeBlocked;
   window.__cctTest.syncWrite = syncWrite;
+  window.__cctTest.setProxy = function(px){ PX = px; };
   window.__cctTest.servicesHtml = servicesHtml;
   window.__cctTest.proxyHtml = proxyHtml;
   window.__cctTest.provCard = provCard;

@@ -2,6 +2,11 @@
 
 ## Unreleased - local proxy
 
+- **Dashboard: force switch moves into the card menu**
+  - The active card's action row keeps only "갱신". `강제 전환` is now in that card's `⋯` menu, shown in edit mode only.
+  - An active card whose label differs from the proxy's global account still shows "이 계정으로 전환".
+  - Closing the dialog returns keyboard focus to the card's `⋯` button, and card redraws keep it there.
+  - With no session to move, the dialog states which sessions qualify.
 - **UI, CLI, and docs: rewrite human-readable copy with short sentences and noun-form labels**
   - Behavior, commands, options, exit codes, and JSON output are unchanged.
   - Dashboard label renames: "띄운 봇" -> "부른 봇", "어디서" -> "출처", "리셋" -> "초기화", "못 읽음" -> "읽기 실패", and detail view "지금 조회" -> "갱신".
