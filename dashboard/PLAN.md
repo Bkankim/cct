@@ -55,7 +55,7 @@
 2. 표준 폴백: 1행 상태 코드 비 200 시 `denied=<코드 또는 무응답>` 설정 후 `anthropic-beta: oauth-2025-04-20`, `$CCT_PROBE_MODEL`(기본 claude-haiku-4-5-20251001), max_tokens 1로 재요청
 3. 파싱 헤더: `anthropic-organization-id`(없으면 응답 실패), `anthropic-ratelimit-unified-5h-{utilization,reset,status}`, `...-7d-{...}`, `...-7d_oi-{...}`(7f, 7일 프리미엄, 프리미엄 성공 시만), 값 `utilization`(0~1 소수), `reset`(epoch 초), `status`(allowed, allowed_warning, rejected)
 4. 숫자 가드, 시각 고정: `utilization`은 `''|.|*[!0-9.]*|*.*.*` 필터와 `awk` `LC_ALL=C`(쉼표 로케일 방지), `reset`은 `*[!0-9]*` 필터와 `10#`(10진수 강제), `CCT_USAGE_NOW` 숫자 시 `now` 고정(결정적 테스트)
-5. 비용, 공식 API 불가: 프리미엄 최대 32 출력 토큰과 폴백 1 출력 토큰(실제 호출로 해당 계정 5h, 7d 창 소비, 6계정 30분 주기 시 하루 약 288회, 약 9천 토큰), setup-token은 `user:inference` 스코프뿐이라 공식 `/api/oauth/usage` 403(메모리뱅크 실측, 헤더가 유일 경로라 공식 API 미시도)
+5. 비용, 공식 API 불가: 프리미엄 최대 32 출력 토큰과 폴백 1 출력 토큰(실제 호출로 해당 계정 5h, 7d 창 소비, 6계정 30분 주기 시 하루 약 288회, 약 9천 토큰), setup-token은 `user:inference` 스코프뿐이라 공식 `/api/oauth/usage` 403(메모리뱅크 실측, 헤더가 유일 경로라 공식 API 시도 금지)
 
 ### 2.3 프로브 0회 소스: statusline 캐시
 
