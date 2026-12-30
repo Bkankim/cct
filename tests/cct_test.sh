@@ -677,7 +677,7 @@ SHIM
     wallet_before="$(wallet_sha "$H/wallet")"
     cap="$(cd "$REPO" && HOME="$H" GIT_CONFIG_GLOBAL="$G" SHELL=/bin/bash bash install.sh 2>&1)"; rc=$?
     chk "global ignore warning remains nonfatal" "0" "$rc"
-    chk_has "global ignore warning is explicit" "전역 gitignore 경로에 접근할 수 없어 건너뜁니다" "$cap"
+    chk_has "global ignore warning is explicit" "전역 gitignore 경로 접근 불가(생략)" "$cap"
     chk_not_has "global ignore does not claim success" "전역 gitignore: $MINE" "$cap"
     chk "core.excludesfile remains unchanged" "$MINE" \
       "$(HOME="$H" GIT_CONFIG_GLOBAL="$G" git config --global --get core.excludesfile)"
@@ -692,7 +692,7 @@ SHIM
     backup_before="$(wallet_sha "$H/.claude/tokens.env.bak")"; backup_mode_before="$(wallet_mode "$H/.claude/tokens.env.bak")"
     cap="$(cd "$REPO" && HOME="$H" GIT_CONFIG_GLOBAL="$G" SHELL=/bin/bash bash install.sh 2>&1)"; rc=$?
     chk "local ignore failure rc=1" "1" "$rc"
-    chk_has "local ignore failure is explicit" "로컬 gitignore 경로가 일반 파일이 아닙니다" "$cap"
+    chk_has "local ignore failure is explicit" "로컬 gitignore 경로 일반 파일 아님" "$cap"
     chk_not_has "local ignore failure has no completion claim" "설치 완료" "$cap"
     chk "local ignore failure preserves wallet bytes" "$wallet_before" "$(wallet_sha "$H/.claude/tokens.env")"
     chk "local ignore failure preserves wallet mode" "$wallet_mode_before" "$(wallet_mode "$H/.claude/tokens.env")"
@@ -909,7 +909,7 @@ test_cct(){
 
   echo "-- N3: CRLF token still triggers duplicate warning"
   cap="$(printf '%s\r\n' "sk-good" | cct add dupacct 2>&1)"
-  chk_has "CRLF dup warning fires" "토큰과 같습니다" "$cap"
+  chk_has "CRLF dup warning fires" "토큰과 동일" "$cap"
 
   echo "-- C#3: bare cct injects the default-label setup-token; never the ambient token or keychain"
   export CCT_DEFAULT_LABEL=pick
@@ -1232,7 +1232,7 @@ INSERT INTO auth_credentials VALUES ('openai', NULL);"
   chk "use 가 활성 파일을 기록" "good" "$(cat "$sb/active" 2>/dev/null)"
   chk "use 활성 파일 mode 600" "600" "$(wallet_mode "$sb/active")"
   chk "use 는 claude 를 실행하지 않는다" "" "$(cat "$sb/use-shim.log" 2>/dev/null)"
-  chk_has "use 성공 메시지" "✓ 활성 계정: good" "$cap"
+  chk_has "use 성공 메시지" "✓ 활성: good" "$cap"
   chk_has "use 가 열린 셸 동기화를 안내" "cct refresh" "$cap"
   chk_not_has "use 출력에 토큰 없음" "sk-good" "$cap"
   # 위는 명령치환(서브셸)이라 export 가 harness 셸에 못 온다. env 검증은 현재 셸 실행으로.
@@ -1696,7 +1696,7 @@ test_wallet(){
     after="$(wallet_sha "$CCT_ENV_FILE")"
     chk "aged live lock mutation returns nonzero" "1" "$rc"
     chk "aged live lock preserves wallet SHA-256" "$before" "$after"
-    chk_has "aged live lock reports wallet busy" "지갑이 사용 중입니다" "$cap"
+    chk_has "aged live lock reports wallet busy" "지갑 사용 중" "$cap"
     chk "aged live lock owner remains intact" "yes" "$([ -f "$CCT_ENV_FILE.lock/owner" ] && echo yes || echo no)"
     case "$cap" in *완료*) chk "aged live lock prints no success line" "no" "yes" ;; *) chk "aged live lock prints no success line" "no" "no" ;; esac
     rm -rf "$CCT_ENV_FILE.lock"
@@ -1729,7 +1729,7 @@ SHIM
     cap="$(add_tok second "sk-second-concurrent" 2>&1)"; rc=$?
     chk "concurrent second writer returns nonzero" "1" "$rc"
     chk "concurrent refusal preserves pre-commit wallet" "$before" "$(wallet_sha "$CCT_ENV_FILE")"
-    chk_has "concurrent refusal reports wallet busy" "지갑이 사용 중입니다" "$cap"
+    chk_has "concurrent refusal reports wallet busy" "지갑 사용 중" "$cap"
     : > "$sb/release"
     wait "$first_pid"
     chk "first writer completes after release" "0" "$(cat "$sb/first.rc" 2>/dev/null)"
@@ -1769,7 +1769,7 @@ SHIM
   chk "atomic rotate removes old token" "0" "$(grep -c '^CCT_TOKEN_ALPHA=sk-alpha-old$' "$CCT_ENV_FILE" || true)"
   chk_has "atomic rotate preserves unrelated line" "OTHER=keep" "$(cat "$CCT_ENV_FILE")"
   cap="$(add_tok gamma "sk-beta" 2>&1)"
-  chk_has "duplicate-token warning preserved" "토큰과 같습니다" "$cap"
+  chk_has "duplicate-token warning preserved" "토큰과 동일" "$cap"
 
   echo "-- stale, malformed, and symlink lock handling"
   dead_pid=999999
@@ -1813,7 +1813,7 @@ SHIM
   after="$(wallet_sha "$CCT_ENV_FILE")"
   chk "missing lock owner is refused" "1" "$rc"
   chk "missing lock owner preserves wallet" "$before" "$after"
-  chk_has "missing lock owner reports busy" "지갑이 사용 중입니다" "$cap"
+  chk_has "missing lock owner reports busy" "지갑 사용 중" "$cap"
   rm -rf "$CCT_ENV_FILE.lock"
 
   mkdir "$sb/lock-target"
@@ -2449,7 +2449,7 @@ SHIM
   chk_not_has "unresolved long active status never prints raw label" "$long_active" "$cap"
   cap="$(cct active 2>&1)"; rc=$?
   chk "unresolved long active display -> 0" "0" "$rc"
-  chk_has "unresolved long active display is none" "활성 계정이 없습니다" "$cap"
+  chk_has "unresolved long active display is none" "활성 계정 없음" "$cap"
   chk_not_has "unresolved long active display never prints raw label" "$long_active" "$cap"
   source_cap="$(
     CLAUDE_CODE_OAUTH_TOKEN='' PATH="$sb/bin:$PATH" CCT_ENV_FILE="$CCT_ENV_FILE" \
@@ -2499,7 +2499,7 @@ SHIM
   chk_not_has "malformed active status hides org metadata" "org_id=" "$cap"
   cap="$(cct active 2>&1)"; rc=$?
   chk "malformed active display -> 0" "0" "$rc"
-  chk_has "malformed active display treats value as absent" "활성 계정이 없습니다" "$cap"
+  chk_has "malformed active display treats value as absent" "활성 계정 없음" "$cap"
   chk_not_has "malformed active display hides credential material" "${active_prefix}${active_tail}" "$cap"
   source_cap="$(CLAUDE_CODE_OAUTH_TOKEN='' PATH="$sb/bin:$PATH" CCT_ENV_FILE="$CCT_ENV_FILE" CCT_ACTIVE_FILE="$CCT_ACTIVE_FILE" \
     bash -c ". '$REPO/cct.sh'; printf 'token=[%s]\\n' \"\${CLAUDE_CODE_OAUTH_TOKEN:-<unset>}\"" 2>&1)"
@@ -3322,7 +3322,7 @@ test_lock_active_races(){
   chk_has "non-signalable live owner is WARN" "WARN lock:" "$cap"
   cap="$(printf '%s\n' fixture-new | cct add gamma 2>&1)"; rc=$?
   chk "non-signalable live owner refuses mutation" "1" "$rc"
-  chk_has "non-signalable live owner reports busy" "지갑이 사용 중입니다" "$cap"
+  chk_has "non-signalable live owner reports busy" "지갑 사용 중" "$cap"
   chk "non-signalable live owner lock is preserved" "1" \
     "$(awk 'NR == 1 { print $1 }' "$CCT_ENV_FILE.lock/owner" 2>/dev/null)"
   unset -f kill
@@ -3350,7 +3350,7 @@ test_lock_active_races(){
   chk_has "invisible owner is classified WARN" "WARN lock: owner liveness unknown" "$cap"
   chk_has "invisible owner doctor remains healthy" "doctor-rc=0" "$cap"
   chk_has "invisible owner refuses mutation" "mutation-rc=1" "$cap"
-  chk_has "invisible owner reports busy" "지갑이 사용 중입니다" "$cap"
+  chk_has "invisible owner reports busy" "지갑 사용 중" "$cap"
   chk "invisible owner preserves wallet" "$before" "$(wallet_sha "$CCT_ENV_FILE")"
   chk "invisible owner preserves exact metadata" "$owner_before" \
     "$(wallet_sha "$CCT_ENV_FILE.lock/owner")"
@@ -3550,7 +3550,7 @@ SHIM
   done
   cap="$(cct beta --version 2>&1)"; rc=$?
   chk "selection cannot overtake active remove" "1" "$rc"
-  chk_has "selection racing remove reports busy" "지갑이 사용 중입니다" "$cap"
+  chk_has "selection racing remove reports busy" "지갑 사용 중" "$cap"
   : > "$sb/rm-release"
   wait "$job_pid"
   chk "paused active remove succeeds" "0" "$(cat "$sb/rm.rc" 2>/dev/null)"
@@ -3575,7 +3575,7 @@ SHIM
   done
   cap="$(cct off 2>&1)"; rc=$?
   chk "off cannot overtake active rename" "1" "$rc"
-  chk_has "off racing rename reports busy" "지갑이 사용 중입니다" "$cap"
+  chk_has "off racing rename reports busy" "지갑 사용 중" "$cap"
   : > "$sb/rename-release"
   wait "$job_pid"
   chk "paused active rename succeeds" "0" "$(cat "$sb/rename.rc" 2>/dev/null)"
@@ -3601,7 +3601,7 @@ SHIM
   chk "off preserves active symlink" "yes" \
     "$([ -L "$CCT_ACTIVE_FILE" ] && echo yes || echo no)"
   chk "off preserves active symlink target" "$before" "$(wallet_sha "$target")"
-  chk_not_has "refused symlink off prints no success" "활성 계정 해제 완료" "$cap"
+  chk_not_has "refused symlink off prints no success" "✓ 활성 계정 해제" "$cap"
   chk "refused symlink off releases lock" "no" \
     "$([ -e "$CCT_ENV_FILE.lock" ] && echo yes || echo no)"
   rm -f "$CCT_ACTIVE_FILE"
@@ -3610,7 +3610,7 @@ SHIM
   chk "off refuses active FIFO" "1" "$rc"
   chk "off preserves active FIFO" "yes" \
     "$([ -p "$CCT_ACTIVE_FILE" ] && echo yes || echo no)"
-  chk_not_has "refused FIFO off prints no success" "활성 계정 해제 완료" "$cap"
+  chk_not_has "refused FIFO off prints no success" "✓ 활성 계정 해제" "$cap"
   chk "refused FIFO off releases lock" "no" \
     "$([ -e "$CCT_ENV_FILE.lock" ] && echo yes || echo no)"
   rm -f "$CCT_ACTIVE_FILE"
@@ -3695,7 +3695,7 @@ fb_leak_tests(){
   all="$all$(printf '%s' '{"session_id":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab","error":"rate_limit"}' |
     fbe CCT_RUN_ID="$rid" FB_RUN_FILE="$d/runs/$rid" FB_CURL_LOG="$sb/curl.log" sh "$REPO/cct-fallback.sh" stopfail 2>&1)"
   all="$all$(fbe bash --norc -c ". '$REPO/cct.sh'; cct fallback; cct fallback --json; cct fallback switch gamma --all; cct fallback order gamma beta --json; cct fallback unblock beta" 2>&1)"
-  chk_has "모은 출력이 실제 실행 결과(빈 검사 방지)" "▶ alpha 계정으로 실행" "$all"
+  chk_has "모은 출력이 실제 실행 결과(빈 검사 방지)" "▶ alpha 실행" "$all"
   chk_has "모은 출력에 show 결과" "폴백 순서" "$all"
   chk "debug.log 이 남음" "yes" "$([ -s "$d/debug.log" ] && echo yes || echo no)"
   chk_has "debug.log 에 전환 사유" "rate_limit" "$(cat "$d/debug.log")"
@@ -4590,7 +4590,7 @@ test_proxy(){
   printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
   out="$(pxc 'cct proxy use gamma')"; rc=$?
   chk "막힌 계정 rc=1" "1" "$rc"
-  chk_has "막힘 안내" "막혀 있습니다" "$out"
+  chk_has "막힘 안내" "막힘" "$out"
   rm -f "$d/blocked"
 
   echo "-- 3: version 을 올리는 길목 - 막힘·order·지갑"
@@ -4652,7 +4652,7 @@ test_proxy(){
   echo "-- 6: 런처 - 비상구와 프록시 분기"
   printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
   out="$(pxc '_cct_px_healthz(){ return 1; }; cct alpha --model m')"
-  chk_has "healthz 실패 → 예전 방식 실행" "▶ alpha 계정으로 실행" "$out"
+  chk_has "healthz 실패 → 예전 방식 실행" "▶ alpha 실행" "$out"
   chk_has "비상구는 헬퍼 --settings" "ARG=--settings" "$(cat "$sb/claude.log")"
   chk "비상구는 BASE_URL 없음" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
   out="$(pxc '_cct_px_healthz(){ _cct_px_hlabel=gamma; return 0; }; cct alpha --model m')"
@@ -4664,7 +4664,7 @@ test_proxy(){
   chk_not_has "프록시 분기는 헬퍼 --settings 없음" "ARG=--settings" "$(cat "$sb/claude.log")"
   chk "프록시 분기도 지갑 토큰을 넘김" "fb-tok-alpha" "$(cat "$sb/claude.log.tok")"
   out="$(pxc '_cct_px_healthz(){ _cct_px_hlabel=gamma; return 0; }; cct --resume abc')"
-  chk_not_has "프록시 분기는 resume 복원 없음" "마지막으로 쓴" "$out"
+  chk_not_has "프록시 분기는 resume 복원 없음" "마지막 계정" "$out"
   # 셸에 남은 우리 URL(죽은 프록시)은 비상구에서 claude env 에서 뺀다
   out="$(pxc 'export ANTHROPIC_BASE_URL=http://127.0.0.1:18781 CCT_PROXY_URL=http://127.0.0.1:18781; _cct_px_healthz(){ return 1; }; CCT_STICKY=0 cct alpha')"
   chk "비상구는 남은 우리 URL 을 뺌" "BASE=<unset>" "$(sed -n 1p "$sb/claude.log.env")"
@@ -4712,10 +4712,10 @@ test_proxy(){
   chk "use → sticky delta" "delta" "$(cat "$sb/active")"
   chk "use → 헬퍼 런도 delta 로 강제 전환 표시" "delta" "$(fb_get "$d/runs/$lrid" force)"
   chk_has "use 출력에 전역 계정" "전역 계정 → delta" "$out"
-  chk_has "프록시가 꺼져 있으면 알림" "프록시가 응답하지 않습니다" "$out"
+  chk_has "프록시가 꺼져 있으면 알림" "프록시 응답 없음" "$out"
   out="$(pxc 'set -e; export CCT_STICKY=0; _cct_px_healthz(){ return 1; }; cct proxy use alpha; cct proxy use delta; echo reached')"; rc=$?
   chk "set -e, CCT_STICKY=0 셸에서도 알리고 rc=0" "0" "$rc"
-  chk_has "set -e: 프록시 꺼짐 알림" "프록시가 응답하지 않습니다" "$out"
+  chk_has "set -e: 프록시 꺼짐 알림" "프록시 응답 없음" "$out"
   chk_has "set -e: 다음 명령까지 감" "reached" "$out"
   # 전환 답은 프록시가 새 version 을 적용한 뒤에 나온다. 끝까지 안 되면 끝이 있는 기다림 뒤에 그 사실을 알린다.
   # shellcheck disable=SC2016  # 안쪽 셸이 푼다
@@ -4730,19 +4730,19 @@ test_proxy(){
   # shellcheck disable=SC2016  # 안쪽 셸이 푼다
   out="$(pxc "$hz"' _cct_px_hver=$((_cct_px_ver - 1)); }; cct use delta')"; rc=$?
   chk "끝까지 적용 안 됨 rc=0(상태는 썼음)" "0" "$rc"
-  chk_has "적용 안 됨을 알림" "아직 새 계정을 적용하지 않았습니다" "$out"
+  chk_has "적용 안 됨을 알림" "프록시 적용 전" "$out"
   chk "기다림에 끝이 있음(10초 안)" "yes" "$([ $(( $(date +%s) - t0 )) -le 10 ] && echo yes || echo no)"
   # shellcheck disable=SC2016  # 안쪽 셸이 푼다
   out="$(pxc "$hz"' _cct_px_hpend=2; }; cct use alpha')"
   chk_has "연결된 다른 기기가 남으면 알림" "다른 기기 2대" "$out"
   # shellcheck disable=SC2016  # 안쪽 셸이 푼다
   out="$(pxc "$hz"' _cct_px_hver=$((_cct_px_ver + 1)); _cct_px_hlabel=gamma; }; cct use delta')"
-  chk_has "그 사이 다른 전환이 이기면 알림" "현재 전역 계정은 'gamma'" "$out"
+  chk_has "그 사이 다른 전환이 이기면 알림" "이후 다른 전환 반영, 전역 계정 'gamma'" "$out"
   v="$(px_field "$sb" 2)"
   printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
   out="$(pxc 'cct use gamma')"; rc=$?
   chk "막힌 계정 use rc=1" "1" "$rc"
-  chk_has "막힌 계정 안내" "막혀 있습니다" "$out"
+  chk_has "막힌 계정 안내" "막힘" "$out"
   chk "막힌 계정 use → 전역 그대로" "delta" "$(px_field "$sb" 3)"
   chk "막힌 계정 use → sticky 그대로" "delta" "$(cat "$sb/active")"
   chk "막힌 계정 use → version 그대로" "$v" "$(px_field "$sb" 2)"

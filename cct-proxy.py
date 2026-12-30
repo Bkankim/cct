@@ -595,7 +595,7 @@ class Remote:
                 continue
             if status == 401:
                 if self.state.master_status != "unauthorized":
-                    eprint("마스터가 기기 키를 거부했습니다(401). 마지막 상태를 유지합니다.")
+                    eprint("마스터가 기기 키 거부(401), 마지막 상태로 계속 동작")
                 self.state.master_status = "unauthorized"
                 first = True
                 time.sleep(60)
@@ -1075,7 +1075,7 @@ def make_handler(px: Proxy):
                 up_path = path[len("/_cct/pass"):]
             cred = self._cred()
             if cred is None:
-                return self._err(400, "invalid_request_error", "Authorization과 x-api-key 값이 서로 다릅니다.")
+                return self._err(400, "invalid_request_error", "Authorization, x-api-key 불일치")
             if cred.startswith("sk-ant-api"):
                 mode = "passthrough"  # API 키는 그 키 주인의 과금이다 - 바꾸지 않고 넘긴다
             elif mode == "pass":
@@ -1091,7 +1091,7 @@ def make_handler(px: Proxy):
                 return self._json(200, px.health())
             if u.path == "/_cct/status" and self.command == "GET":
                 if not self._loopback():
-                    return self._err(403, "permission_error", "루프백 접근만 허용합니다.")
+                    return self._err(403, "permission_error", "루프백만")
                 h = px.health()
                 if px.master is not None:
                     h["peers"] = px.master.peers_public()
@@ -1144,7 +1144,7 @@ def make_handler(px: Proxy):
             if mode == "swap":
                 label, tok, pick_v = px.state.current_v()
                 if not tok:
-                    return self._err(503, "api_error", "쓸 계정 토큰이 없습니다. 마스터 상태를 아직 받지 못했습니다.")
+                    return self._err(503, "api_error", "쓸 계정 토큰 없음 (마스터 상태 미수신)")
             else:
                 label = px.state.label_of_token(cred) or ""
                 tok, pick_v = None, -1
@@ -1198,7 +1198,7 @@ def make_handler(px: Proxy):
                 finally:
                     conn.close()
                 if resp.status == 401 and mode == "swap":
-                    eprint(f"upstream 401 label={label} - 자동 전환 생략")
+                    eprint(f"upstream 401 label={label}, 자동 전환 생략")
                 self._log(label, tok or (cred if mode == "pass" else None), up_path, model, resp, t0, usage, retry_from, mode, err)
                 return
 
@@ -1608,7 +1608,7 @@ def drain(px: Proxy, servers: list[Server]) -> None:
         s.shutdown()
         s.finish_backlog()
         s.server_close()
-    eprint(f"종료 요청 pid={os.getpid()} - 진행 중 {px.inflight}건 대기")
+    eprint(f"종료 요청 pid={os.getpid()}, 진행 중 {px.inflight}건 대기")
     t0, idle = time.monotonic(), 0
     while time.monotonic() - t0 < DRAIN_MAX:
         idle = idle + 1 if px.inflight == 0 else 0
@@ -1631,7 +1631,7 @@ def healthz(cfg: dict) -> dict | None:
 def restart(args: argparse.Namespace) -> int:
     """임시 프로세스를 먼저 띄우고, 옛 프로세스가 하던 요청을 끝내면 서비스 관리자(launchd·systemd)가 새로 띄운다."""
     if os.name == "nt":
-        print("restart 명령은 macOS, Linux 전용입니다.", file=sys.stderr)
+        print("restart: macOS, Linux 전용", file=sys.stderr)
         return 2
     import fcntl
     path = expand(args.config) if args.config else default_config_path()
@@ -1641,18 +1641,18 @@ def restart(args: argparse.Namespace) -> int:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("❌ 이미 교대 중입니다.", file=sys.stderr)
+        print("❌ 이미 교대 중", file=sys.stderr)
         return 1
     old = healthz(cfg)
     if not old or not real_pid(old.get("pid")):
-        print("❌ 실행 중인 프록시가 없습니다.", file=sys.stderr)
+        print("❌ 프록시 미실행", file=sys.stderr)
         return 1
     if "drain" not in (old.get("caps") or []):
-        print("❌ 현재 실행 중인 버전은 진행 중인 요청을 마치고 종료하는 기능을 지원하지 않습니다. 다시 시작하면 진행 중인 요청이 끊깁니다.", file=sys.stderr)
+        print("❌ 실행 중인 버전은 요청 완료 후 종료 미지원, 재시작 시 진행 중인 요청 중단", file=sys.stderr)
         return 1
     run = read_run(path) or {}
     if (run.get("pid"), run.get("started")) != (old["pid"], old.get("started")):
-        print("❌ 응답한 프로세스가 프록시 서비스가 아닙니다. 앞선 교대가 아직 끝나지 않았거나 준비 전일 수 있습니다. 잠시 뒤 다시 시도하세요.", file=sys.stderr)
+        print("❌ 응답 프로세스, 프록시 서비스 아님 (교대 미완료 또는 준비 전, 잠시 뒤 재시도)", file=sys.stderr)
         return 1
     log = expand("~/Library/Logs/cct-proxy.log")      # 맥의 서비스 로그. 없으면(리눅스) 설정 옆에 따로 남긴다
     if not log.exists():
@@ -1668,18 +1668,18 @@ def restart(args: argparse.Namespace) -> int:
         if not ready:                     # 기다리다 Ctrl-C 를 받아도 임시를 남기지 않는다
             temp.kill()
     if not ready:
-        print(f"❌ 임시 프로세스가 준비되지 않았습니다. 기존 프로세스는 그대로 둡니다. 원인 로그: {log}", file=sys.stderr)
+        print(f"❌ 임시 프로세스 준비 미완료, 기존 프로세스 유지, 이유: {log}", file=sys.stderr)
         return 1
-    print(f"임시 pid={temp.pid} 준비를 마쳤습니다. 기존 pid={old['pid']} 프로세스에 종료를 요청합니다. 진행 중인 요청이 끝나기를 기다립니다.", flush=True)
+    print(f"임시 pid={temp.pid} 준비 완료, 옛 pid={old['pid']} 종료 요청, 진행 중인 요청 완료 대기", flush=True)
     os.kill(old["pid"], signal.SIGTERM)
     end = time.monotonic() + DRAIN_MAX + 60
     while time.monotonic() < end:
         new = read_run(path)
         if new and new["pid"] != old["pid"] and alive(new["pid"]):
-            print(f"✓ 교대 완료. 새 pid={new['pid']} build={new['build']} (임시 프로세스는 진행 중인 요청을 마치고 스스로 종료합니다)")
+            print(f"✓ 교대 끝, 새 pid={new['pid']} build={new['build']} (임시, 진행 중 요청 뒤 자동 종료)")
             return 0
         time.sleep(0.5)
-    print(f"⚠️  프록시 서비스가 다시 시작되지 않았습니다. 임시 pid={temp.pid} 프로세스가 요청을 계속 처리합니다.", file=sys.stderr)
+    print(f"⚠️  프록시 서비스 재시작 실패, 임시 pid={temp.pid} 요청 계속 처리", file=sys.stderr)
     return 1
 
 
@@ -1691,7 +1691,7 @@ def supervise(args: argparse.Namespace) -> int:
     while True:
         t0 = time.monotonic()
         rc = subprocess.call(cmd)
-        eprint(f"serve 종료 rc={rc} - 재시작")
+        eprint(f"serve 종료 rc={rc}, 재시작")
         if time.monotonic() - t0 > 60:
             backoff = 1.0
         time.sleep(backoff)
@@ -1702,7 +1702,7 @@ def task_cmd(args: argparse.Namespace) -> list[str]:
     import shutil
     uvw = args.uv or shutil.which("uvw") or ""
     if not uvw or not os.path.isabs(uvw):
-        raise SystemExit("uvw 절대 경로를 찾지 못했습니다. --uv <uvw.exe 경로> 옵션으로 지정하세요.")
+        raise SystemExit("uvw 절대 경로 찾기 실패 (--uv <uvw.exe 경로> 지정)")
     script = os.path.abspath(__file__)
     tr = f'"{uvw}" run --script "{script}" supervise'
     if args.config:
@@ -1712,13 +1712,13 @@ def task_cmd(args: argparse.Namespace) -> list[str]:
 
 def install_task(args: argparse.Namespace) -> int:
     if os.name != "nt":
-        print("install-task 명령은 Windows 전용입니다. macOS에서는 cct proxy install 명령을 사용하세요.", file=sys.stderr)
+        print("install-task: Windows 전용 (macOS: cct proxy install)", file=sys.stderr)
         return 2
     rc = subprocess.call(task_cmd(args))
     if rc == 0:
         # schtasks 기본값은 실행 시간 72시간 제한과 배터리 시 시작 안 함·중지다 - supervise 가 3일 뒤 끊기지 않게 푼다.
         if subprocess.call(task_settings_cmd()) != 0:
-            print("⚠ 작업 설정(시간 제한, 배터리)을 바꾸지 못했습니다. 72시간 뒤 멈출 수 있습니다.", file=sys.stderr)
+            print("⚠ 작업 설정(시간 제한, 배터리) 변경 실패, 72시간 뒤 중단 가능", file=sys.stderr)
         subprocess.call(["schtasks", "/Run", "/TN", "cct-proxy"])
     return rc
 
@@ -1739,7 +1739,7 @@ def task_settings_cmd() -> list[str]:
 
 def uninstall_task(args: argparse.Namespace) -> int:
     if os.name != "nt":
-        print("uninstall-task 명령은 Windows 전용입니다.", file=sys.stderr)
+        print("uninstall-task: Windows 전용", file=sys.stderr)
         return 2
     subprocess.call(["schtasks", "/End", "/TN", "cct-proxy"])
     rc = subprocess.call(["schtasks", "/Delete", "/F", "/TN", "cct-proxy"])
