@@ -130,6 +130,7 @@ if(process.argv[4] === 'diag'){
   process.stdout.write(JSON.stringify(state.map(d => T.diagLine(d))));
   process.exit(0);
 }
+if(state.proxy) T.setProxy(state.proxy);
 const v = T.toView(state);
 // 화면에 놓이는 순서: 활성 먼저, 나머지는 저장한 카드 순서. saved 는 저장 순서 그대로여야 한다
 if(process.argv[4] === 'order'){

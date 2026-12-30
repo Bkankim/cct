@@ -21,8 +21,8 @@ HARNESS = HERE / "web_harness.js"
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node 없음")
 
 
-def render_cards(tmp_path: Path, accounts: list[dict]) -> dict[str, str]:
-    state = {"server": {}, "status": {}, "accounts": accounts, "settings": {}}
+def render_cards(tmp_path: Path, accounts: list[dict], proxy: dict | None = None) -> dict[str, str]:
+    state = {"server": {}, "status": {}, "accounts": accounts, "settings": {}, "proxy": proxy}
     p = tmp_path / "state.json"
     p.write_text(json.dumps(state), encoding="utf-8")
     r = subprocess.run(["node", str(HARNESS), str(APP_JS), str(p)],
@@ -85,14 +85,37 @@ FB = {
 }
 
 
-def test_active_card_has_force_switch_instead_of_copy(tmp_path):
-    a = account("main", {"5h": None, "7d": None})
+def test_force_switch_lives_in_active_card_menu(tmp_path):
+    a, b = account("main", {"5h": None, "7d": None}), account("alt", {"5h": None, "7d": None})
     a["active"] = True
-    html = render_cards(tmp_path, [a])["main"]
-    assert 'data-act="fb-force"' in html and "강제 전환" in html
-    assert "data-needs-write" in html            # 편집 모드가 아니면 비활성
-    assert "cct main 복사</button>" not in html   # 복사는 ⋯ 메뉴의 명령 복사로
-    assert "명령 복사" in html
+
+    def parts(proxy=None):
+        out = {}
+        for label, html in render_cards(tmp_path, [a, b], proxy).items():
+            menu, rest = html.split('<details class="menu">')[1].split("</details>")
+            out[label] = (menu, rest.split('<div class="ac-act">')[1])
+        return out
+    got = parts()
+    menu, row = got["main"]
+    item = re.search(r'<button class="([^"]*)"[^>]*data-act="fb-force" data-l="main"[^>]*>강제 전환</button>', menu)
+    assert item and "write-only" in item.group(1).split()            # 편집 모드가 꺼지면 이름 변경, 삭제처럼 숨는다
+    assert re.findall(r'data-act="([^"]*)"', row) == ["usage"] and "강제 전환" not in row and "편집 모드" not in row
+    assert "명령 복사" in menu
+    menu, row = got["alt"]
+    assert "강제 전환" not in menu and re.findall(r'data-act="([^"]*)"', row) == ["use", "usage"]
+    # 전역 계정이 다르면 활성 카드도 "이 계정으로 전환"이고 강제 전환은 없다
+    px = {"installed": True, "epoch": "e", "label": "alt"}
+    menu, row = parts(px)["main"]
+    assert "강제 전환" not in menu and re.findall(r'data-act="([^"]*)"', row) == ["use", "usage"]
+    menu, row = parts({**px, "label": "main"})["main"]
+    assert "강제 전환" in menu and re.findall(r'data-act="([^"]*)"', row) == ["usage"]
+
+
+def test_force_switch_dialog_returns_focus_to_the_menu_button():
+    got = net("force_focus")
+    assert "옮길 세션 없음" in got.pop("none")
+    assert got == {"shut": True, "opened": True, "asked": ["/api/fallback"], "during": 0, "closed": ["a"],
+                   "redrawn": 2, "kept": True, "extra": 0}
 
 
 def test_fallback_panel_rows(tmp_path):
@@ -391,13 +414,9 @@ def test_money_has_thousands_separators(tmp_path):
     assert "$12,346" in out["dets"][0]["tiles"] and "구독료 $1,200" in out["dets"][0]["tiles"]
 
 
-def test_force_switch_says_why_it_is_off(tmp_path):
+def test_card_names_7f_like_the_detail(tmp_path):
     a = account("main", {"7d": {"utilization": 0.1, "reset": int(time.time()) + 86400, "status": "allowed"}})
-    a["active"] = True
     html = render_cards(tmp_path, [a])["main"]
-    assert '<span class="hint write-hint">강제 전환: 편집 모드 필요</span>' in html
-    a["active"] = False
-    assert "강제 전환" not in render_cards(tmp_path, [a])["main"]
     assert 'title="7일 프리미엄 (7f)"' in html                   # 카드의 7f 도 상세와 같은 이름
 
 
