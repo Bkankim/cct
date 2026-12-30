@@ -32,7 +32,7 @@ cct는 여러 Claude 계정의 setup-token을 로컬 지갑에 두고 사용자�
 
 - `CCT_ENV_FILE`이 없으면 실제 지갑(`~/.claude/tokens.env`)을 읽는다.
 - 로컬 프록시(맥 `com.cct.proxy`, 포트 8781, 8782) 실행 중이면 그 프록시를 거친 요청은 실제 계정을 쓴다. 테스트는 가짜 upstream만 쓴다.
-- `cct usage`, `cct check`, `cct fp`, `cct who`는 실제 API 호출로 사용량을 쓴다. 인자 파싱도 임시 `CCT_ENV_FILE`과 가짜 `claude`, `curl`(PATH)로 감싼다(`tests/cct_test.sh`).
+- `cct usage`는 실제 API 호출로 사용량을 쓴다. 인자 파싱도 임시 `CCT_ENV_FILE`과 가짜 `claude`, `curl`(PATH)로 감싼다(`tests/cct_test.sh`).
 - 대시보드 확인은 `--fake`(픽스처)를 쓴다. 실제 지갑 서버(기본 8790)는 갱신 한 번에 실제 호출이 나간다.
 - 토큰은 출력, 로그, 테스트 기대값, 커밋에 넣지 않는다.
 

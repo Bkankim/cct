@@ -385,14 +385,39 @@ def test_refresh_unknown_and_no_token(client):
 
 
 def test_check_endpoint(client, app):
+    app.fake_cct.usage_lines["team"].update(state="token_invalid")      # 401 을 받은 cct usage --json 의 답
     code, out = client.post("/api/check", {"label": "main"})
     assert code == 200 and out["result"] == "valid"
-    assert out["state"]["budget"]["check_probes"] == 1
-    assert out["state"]["budget"]["est_tokens"] == 1
+    assert sorted(out) == ["label", "ok", "result", "state"]
+    assert out["state"]["budget"]["check_probes"] == 1 and out["state"]["budget"]["usage_probes"] == 0
+    assert out["state"]["budget"]["est_tokens"] == srv.TOK_PER_USAGE
+    assert [c["args"] for c in app.fake_cct.calls if "main" in c["args"]] == [["usage", "--json", "main"]]
     assert client.post("/api/check", {"label": "team"})[1]["result"] == "invalid"
     assert client.post("/api/check", {"label": "spare"})[1]["result"] == "missing"
     account = [a for a in client.get("/api/state")[1]["accounts"] if a["label"] == "team"][0]
     assert account["check"]["result"] == "invalid" and account["check"]["at"] > 0
+    assert account["usage"] is None                  # 점검은 토큰만 판정한다. 사용률은 "갱신"이 적는다
+
+
+@pytest.mark.parametrize("denied", ["429", "529", "403", "no_response"])
+def test_check_does_not_blame_the_token_without_401(client, app, denied):
+    """한도, 과부하, 모델 권한, 끊긴 연결은 토큰 탓이 아니다. 무효도 토큰 없음도 아닌 unknown 이다."""
+    app.fake_cct.usage_lines["team"].update(state="no_response", windows=None, probe={"denied": denied, "fallback": True})
+    code, out = client.post("/api/check", {"label": "team"})
+    assert code == 200 and out["result"] == "unknown"
+    assert out["state"]["log"][0]["note"] == "no_response"
+
+
+def test_check_of_a_limited_account_is_valid(client, app):
+    """한도를 다 쓴 계정도 토큰은 유효하다(예전 cct check 는 무효로 답했다)."""
+    app.fake_cct.usage_lines["main"]["windows"]["7d"].update(utilization=1.0, status="rejected")
+    assert client.post("/api/check", {"label": "main"})[1]["result"] == "valid"
+
+
+def test_check_with_unreadable_answer_is_unknown(client, app, monkeypatch):
+    for r in (srv.CctResult(124, "", "시간 초과 (60초)", 1, "cct usage --json main"), srv.CctResult(0, "not json", "", 1, "x")):
+        monkeypatch.setattr(app.cct, "run", lambda *a, r=r, **k: r)
+        assert app.cct.check("main")[0] == "unknown"
 
 
 def test_fp_derives_duplicates(client):
@@ -593,7 +618,7 @@ def test_build_env_is_clean(monkeypatch):
     env = cct.build_env()
     assert sorted(env) == ["CCT_STICKY", "CCT_SWITCH_BY", "HOME", "LC_ALL", "PATH", "TERM"]
     assert env["CCT_STICKY"] == "0" and env["LC_ALL"] == "C" and env["TERM"] == "dumb"
-    assert env["PATH"].endswith("/tmp/fixture-home/.local/bin")   # cct check 가 claude 를 찾는 경로
+    assert env["PATH"].endswith("/tmp/fixture-home/.local/bin")   # cct status 가 claude 를 찾는 경로
     assert "CCT_STICKY" not in cct.build_env({"CCT_STICKY": None})
     assert cct.build_env({"CCT_STICKY": "1"})["CCT_STICKY"] == "1"
 
@@ -663,9 +688,9 @@ def test_real_timeouts_and_sticky_override(monkeypatch):
     cct.check("main")
     cct.use("main")
     assert seen[0][1]["timeout"] == srv.TIMEOUT_USAGE == 60
-    assert seen[1][1]["timeout"] == srv.TIMEOUT_CHECK == 45
-    assert seen[0][0][-3:] == ["usage", "--json", "main"]
-    # use 만 sticky 를 켠다(clean env 의 0 이면 cct use 가 rc 1).
+    assert seen[1][1]["timeout"] == srv.TIMEOUT_USAGE        # 점검도 같은 조회라 같은 시간을 준다
+    assert seen[0][0][-3:] == seen[1][0][-3:] == ["usage", "--json", "main"]
+    # use 만 sticky 를 켠다(clean env 의 0 이면 활성 계정을 쓰지 않는다).
     assert seen[2][1]["env"]["CCT_STICKY"] == "1"
     assert "CCT_STICKY" not in srv.Cct("/tmp/cct.sh").build_env({"CCT_STICKY": None})
 
@@ -2192,7 +2217,7 @@ def test_fallback_real_cct_contract(tmp_path):
 def test_fallback_accepts_existing_legacy_reserved_label(client, app):
     # 예약어가 되기 전에 등록한 'fallback' 라벨도 지갑에 있으면 순서·해제·전환 대상으로 받는다.
     fake = app.fake_cct
-    fake.accounts["fallback"] = {"has_token": True, "check_rc": 0}
+    fake.accounts["fallback"] = {"has_token": True}
     fake.order.append("fallback")
     code, body = client.post("/api/fallback/order", {"labels": ["fallback", "main"]}, WRITE)
     assert code == 200, body

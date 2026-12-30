@@ -32,7 +32,7 @@ chk_not_has(){
 }
 
 # Fake claude shim: prints received args+token to stderr; exits 1 if the token
-# contains BAD (lets a single `cct check` run produce a mixed result), else 0.
+# contains BAD, else 0.
 mk_shim(){ # $1 = bin dir
   mkdir -p "$1"
   cat > "$1/claude" <<'SHIM'
@@ -852,7 +852,7 @@ SHIM
 test_cct(){
   echo "== cct.sh behavior =="
   # cct.sh targets interactive bash/zsh (no `set -u`); run this section without -u
-  # so unbound-positional reads (e.g. `cct check` with no label) behave as in real use.
+  # so unbound-positional reads (e.g. bare `cct` with no label) behave as in real use.
   set +u
   local sb cap rc
   sb="$(mktemp -d)"; mk_shim "$sb/bin"
@@ -863,14 +863,8 @@ test_cct(){
   . "$REPO/cct.sh"
   _cct_system(){ command "$@"; }
 
-  echo "-- C#2: cct check exit codes (0 valid / 1 invalid / 2 missing; aggregate)"
   add_tok good "sk-good" >/dev/null 2>&1
-  cct check >/dev/null 2>&1; chk "aggregate all-valid -> 0" "0" "$?"
-  cct check good >/dev/null 2>&1; chk "single valid -> 0" "0" "$?"
   add_tok bad "sk-BAD" >/dev/null 2>&1
-  cct check bad >/dev/null 2>&1; chk "single invalid -> 1" "1" "$?"
-  cct check nosuchlabel >/dev/null 2>&1; chk "missing token -> 2" "2" "$?"
-  cct check >/dev/null 2>&1; chk "aggregate mixed -> 1" "1" "$?"
 
   echo "-- C#1/M4: strict lowercase label validation"
   cct add 'a@b' >/dev/null 2>&1; chk "a@b rejected -> 2" "2" "$?"
@@ -887,12 +881,12 @@ test_cct(){
   add_tok work "sk-work3" >/dev/null 2>&1; chk "same-label refresh silent -> rc 0" "0" "$?"
   chk "refreshed: token now sk-work3" "sk-work3" "$(_cct_envtok CCT_TOKEN_WORK)"
 
-  echo "-- C#1/M4: invalid run/check labels are rejected instead of aliasing existing keys"
+  echo "-- C#1/M4: invalid run/usage labels are rejected instead of aliasing existing keys"
   printf 'CCT_TOKEN_AB=sk-ab1\n' >> "$CCT_ENV_FILE"
   cap="$(cct 'a@b' 2>&1 >/dev/null)"; rc=$?
   chk "invalid run label -> 2" "2" "$rc"
   case "$cap" in *"tok=[sk-ab1]"*) chk "invalid run did not inject normalized token" "y" "n" ;; *) chk "invalid run did not inject normalized token" "y" "y" ;; esac
-  cct check 'a@b' >/dev/null 2>&1; chk "invalid check label -> 2" "2" "$?"
+  cct usage 'a@b' >/dev/null 2>&1; chk "invalid usage label -> 2" "2" "$?"
 
   echo "-- C#1 (d): cct ls shows no phantom label from annotation"
   cap="$(cct ls 2>&1)"
@@ -950,16 +944,6 @@ test_cct(){
   chk "opt-out preserves parent web disables" "1,1,1" \
     "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-<unset>},${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-<unset>},${CLAUDE_CODE_DISABLE_BACKGROUND_PLUGIN_REFRESH:-<unset>}"
 
-  echo "-- N6: check probes the real binary, not a shell claude function/alias"
-  # shellcheck disable=SC2329
-  # shellcheck disable=SC2317
-  claude(){ echo "SHADOW-FN" >&2; return 9; }   # shadowing function must be bypassed
-  cct check good >/dev/null 2>&1; chk "probe bypasses claude function -> 0" "0" "$?"
-  unset -f claude
-  cap="$(PATH="/usr/bin:/bin" cct check good 2>&1)"; rc=$?
-  chk "claude off PATH -> rc 1" "1" "$rc"
-  chk_has "claude off PATH -> probe-unavailable msg" "점검 불가" "$cap"
-
   echo "-- H2: update path leaves tokens.env at mode 600"
   chk "tokens.env mode 600" "600" "$(stat -c '%a' "$CCT_ENV_FILE" 2>/dev/null || stat -f '%Lp' "$CCT_ENV_FILE")"
 
@@ -995,15 +979,15 @@ test_extra(){
   chk "tilde path expanded to HOME/sub/ig" "yes" "$([ -f "$H/sub/ig" ] && echo yes || echo no)"
   chk "no literal ~ dir leaked into repo" "no" "$([ -e "$REPO/~" ] && echo yes || echo no)"
 
-  echo "-- bash set -u smoke: bare cct and cct check do not read unbound positional args"
+  echo "-- bash set -u smoke: bare cct and cct usage --all do not read unbound positional args"
   sbz="$(mktemp -d)"; mk_shim "$sbz/bin"
   printf 'CCT_TOKEN_MAIN=sk-uenv\n' > "$sbz/u.env"
   out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/u.env" bash -uc ". '$REPO/cct.sh'; cct" 2>&1)"; rc=$?
   chk "bash set -u: bare cct -> 0" "0" "$rc"
   chk_has "bash set -u: bare cct injects default-label token" "tok=[sk-uenv]" "$out"
-  out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/empty.env" bash -uc ". '$REPO/cct.sh'; cct check" 2>&1)"; rc=$?
-  chk "bash set -u: cct check, 점검한 계정 0개 -> 2" "2" "$rc"
-  chk_has "bash set -u: cct check reports empty" "등록된 계정 없음" "$out"
+  out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/empty.env" bash -uc ". '$REPO/cct.sh'; cct usage --all" 2>&1)"; rc=$?
+  chk "bash set -u: cct usage --all, 등록 계정 0개 -> 0" "0" "$rc"
+  chk_has "bash set -u: cct usage --all reports empty" "등록된 계정 없음" "$out"
 
   echo "-- bash set -e + pipefail smoke: expected misses still print diagnostics"
   sbz="$(mktemp -d)"; mk_shim "$sbz/bin"
@@ -1011,14 +995,16 @@ test_extra(){
   chk "bash set -e pipefail: missing run -> 1" "1" "$rc"
   chk_has "bash set -e pipefail: missing run prints token error" "토큰 없음" "$out"
   printf 'CCT_TOKEN_GOOD=sk-good\n' > "$sbz/e.env"
-  out="$(PATH="/usr/bin:/bin" CCT_ENV_FILE="$sbz/e.env" bash -e -o pipefail -c ". '$REPO/cct.sh'; cct check good" 2>&1)"; rc=$?
-  chk "bash set -e pipefail: missing claude probe -> 1" "1" "$rc"
-  chk_has "bash set -e pipefail: missing claude probe prints diagnostic" "점검 불가" "$out"
+  printf '#!/bin/sh\ncat > /dev/null\nexit 7\n' > "$sbz/bin/curl"; chmod 700 "$sbz/bin/curl"
+  out="$(PATH="$sbz/bin:/usr/bin:/bin" CCT_ENV_FILE="$sbz/e.env" bash -e -o pipefail -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage --all; echo reached" 2>&1)"; rc=$?
+  chk "bash set -e pipefail: failed probe -> 0" "0" "$rc"
+  chk_has "bash set -e pipefail: failed probe prints diagnostic" "응답 실패" "$out"
+  chk_has "bash set -e pipefail: caller goes on after usage --all" "reached" "$out"
   out="$(printf 'sk-first\n' | PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/new.env" bash -e -o pipefail -c ". '$REPO/cct.sh'; cct add first >/dev/null; cct first" 2>&1)"; rc=$?
   chk "bash set -e pipefail: first add and run -> 0" "0" "$rc"
   chk_has "bash set -e pipefail: first add injects token" "tok=[sk-first]" "$out"
 
-  echo "-- fingerprint sends Authorization only through curl stdin"
+  echo "-- usage --all sends Authorization only through curl stdin"
   sbz="$(mktemp -d)"; mkdir "$sbz/bin"
   fp_token="fixture-fp-secret"
   write_account_fixture "$sbz/tokens.env" \
@@ -1038,27 +1024,29 @@ SHIM
   chmod 700 "$sbz/bin/curl"
   out="$(PATH="$sbz/bin:/usr/bin:/bin" CCT_ENV_FILE="$sbz/tokens.env" \
     CCT_CURL_ARGV="$sbz/curl.argv" CCT_CURL_STDIN="$sbz/curl.stdin" \
-    bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct fp alpha" 2>&1)"; rc=$?
+    bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage --all" 2>&1)"; rc=$?
   fp_stdin="$(cat "$sbz/curl.stdin" 2>/dev/null)"
-  chk "fingerprint fake request -> 0" "0" "$rc"
-  chk_not_has "fingerprint token absent from curl argv" "$fp_token" "$(cat "$sbz/curl.argv" 2>/dev/null)"
-  chk_not_has "fingerprint token absent from output" "$fp_token" "$out"
-  chk "fingerprint Authorization arrives only on stdin" "Authorization: Bearer $fp_token" "$fp_stdin"
-  chk_has "fingerprint uses curl stdin header file" "@-" "$(cat "$sbz/curl.argv" 2>/dev/null)"
-  chk_has "fingerprint output semantics preserved" "org:org12345" "$out"
+  chk "usage fake request -> 0" "0" "$rc"
+  chk_not_has "usage token absent from curl argv" "$fp_token" "$(cat "$sbz/curl.argv" 2>/dev/null)"
+  chk_not_has "usage token absent from output" "$fp_token" "$out"
+  chk "usage Authorization arrives only on stdin" "Authorization: Bearer $fp_token" "$fp_stdin"
+  chk_has "usage uses curl stdin header file" "@-" "$(cat "$sbz/curl.argv" 2>/dev/null)"
+  chk_has "usage output shows the window" " 25%" "$out"
+  chk_not_has "usage output hides the org id" "org12345" "$out"
   rm -rf "$sbz"
 
   if command -v zsh >/dev/null 2>&1; then
     echo "-- zsh smoke: cct.sh sources and runs under zsh (exercises zsh-only branches)"
     sbz="$(mktemp -d)"; mk_shim "$sbz/bin"
     printf 'CCT_TOKEN_MAIN=sk-z0\n' > "$sbz/t.env"
+    printf '#!/bin/sh\ncat > /dev/null\nprintf "%%s\\n" "HTTP/1.1 200 OK" "anthropic-organization-id: org1" "anthropic-ratelimit-unified-5h-utilization: 0.25"\n' > "$sbz/bin/curl"; chmod 700 "$sbz/bin/curl"
     chk "zsh -n parses cct.sh" "0" "$(zsh -n "$REPO/cct.sh" >/dev/null 2>&1; echo $?)"
     out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/t.env" CCT_CLAUDE_FLAGS='--za --zb' zsh -c "set +u; . '$REPO/cct.sh'; cct" 2>&1)"
     chk_has "zsh: skip-perms flag present" "--dangerously-skip-permissions" "$out"
     chk_has "zsh: CCT_CLAUDE_FLAGS split (--za)" "--za" "$out"
     chk_has "zsh: CCT_CLAUDE_FLAGS split (--zb)" "--zb" "$out"
-    out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/t.env" zsh -c "set +u; . '$REPO/cct.sh'; printf 'sk-z\n' | cct add zlabel >/dev/null 2>&1; cct check zlabel" 2>&1)"
-    chk_has "zsh: add+check works" "✅ 유효" "$out"
+    out="$(PATH="$sbz/bin:$PATH" CCT_ENV_FILE="$sbz/t.env" zsh -c "set +u; . '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; printf 'sk-z\n' | cct add zlabel >/dev/null 2>&1; cct usage zlabel" 2>&1)"
+    chk_has "zsh: add+usage works" "zlabel 5h [█████" "$out"
   else
     echo "-- zsh smoke skipped (no zsh)"
   fi
@@ -1487,7 +1475,80 @@ SHIM
   chk "--all rc=0" "0" "$rc"
   chk_has "--all: alpha 포함" "alpha" "$out"
   chk_has "--all: beta 포함" "beta" "$out"
-  chk "--all: 라벨 사이 빈 줄 1개 (2라벨)" "1" "$(printf '%s' "$out" | grep -c '^$')"
+  chk "--all: 빈 줄은 라벨 사이 1개(2라벨)와 중복 알림 앞 1개" "2" "$(printf '%s' "$out" | grep -c '^$')"
+  chk "--all: 중복 알림은 맨 끝 한 줄" "  중복 계정: alpha, beta (조직과 7d 초기화 시각 같음)" "$(printf '%s\n' "$out" | tail -n 1)"
+
+  echo "-- --all: 같은 계정에 속한 라벨 알림 (org 와 7d 초기화 시각이 모두 같을 때만)"
+  # 토큰마다 "HTTP 코드|org|7d 초기화". 같은 org 라도 7d 가 다르면 팀 요금제의 다른 사람이다.
+  write_account_fixture "$sb/dup.env" 'CCT_TOKEN_A1=t-a1' 'CCT_TOKEN_TEAM1=t-team1' 'CCT_TOKEN_A2=t-a2' 'CCT_TOKEN_TEAM2=t-team2' \
+    'CCT_TOKEN_B1=t-b1' 'CCT_TOKEN_B2=t-b2' 'CCT_TOKEN_A3=t-a3' 'CCT_TOKEN_NOORG1=t-noorg1' 'CCT_TOKEN_NOORG2=t-noorg2' \
+    'CCT_TOKEN_NO7D1=t-no7d1' 'CCT_TOKEN_NO7D2=t-no7d2' 'CCT_TOKEN_DEAD1=t-dead1' 'CCT_TOKEN_DEAD2=t-dead2' \
+    'CCT_TOKEN_BUSY1=t-busy1' 'CCT_TOKEN_BUSY2=t-busy2' 'CCT_TOKEN_NONE1=' 'CCT_TOKEN_NONE2=' \
+    'CCT_TOKEN_REJ1=t-rej1' 'CCT_TOKEN_REJ2=t-rej2' 'CCT_TOKEN_OVER1=t-over1' 'CCT_TOKEN_OVER2=t-over2' 'CCT_TOKEN_LIM1=t-lim1' 'CCT_TOKEN_LIM2=t-lim2'
+  cat > "$sb/bin/curl" <<'SHIM'
+#!/bin/sh
+echo x >> "$DUP_CALLS"
+code=200 org= r7=1000135000
+case "$(cat)" in
+  *t-a[123]) org=orgsecret-aaaa ;;
+  *t-b1) org=orgsecret-bbbb r7=1000200000 ;;
+  *t-b2) org=orgsecret-bbbb r7=1000200000 ;;
+  *t-team1) org=orgsecret-team r7=1000100000 ;;
+  *t-team2) org=orgsecret-team r7=1000100060 ;;
+  *t-no7d?) org=orgsecret-no7d r7= ;;
+  *t-dead?) code=401 org=orgsecret-dead r7= ;;
+  *t-busy?) code=529 org=orgsecret-busy r7= ;;
+  *t-rej?) code=401 org=orgsecret-rej ;;
+  *t-over?) code=529 org=orgsecret-over ;;
+  *t-lim?) code=429 org=orgsecret-lim ;;
+esac
+printf '%s\n' "HTTP/1.1 $code X"
+[ -z "$org" ] || printf '%s\n' "anthropic-organization-id: $org"
+[ "$code" != 200 ] || printf '%s\n' 'anthropic-ratelimit-unified-5h-utilization: 0.25' 'anthropic-ratelimit-unified-5h-reset: 1000005000'
+[ -z "$r7" ] || printf '%s\n' "anthropic-ratelimit-unified-7d-reset: $r7"
+SHIM
+  chmod 700 "$sb/bin/curl"
+  local sh want
+  for sh in /bin/bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+    dup_run(){ : > "$sb/dup.calls"; env -i HOME="$sb" DUP_CALLS="$sb/dup.calls" PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="${DUP_ENV:-$sb/dup.env}" CCT_PROXY_CONFIG="$sb/none.json" TZ=UTC \
+      CCT_USAGE_NOW=1000000000 "$sh" -f -c '. "$1"; _cct_system(){ command "$@"; }; shift; cct usage "$@"' dup "$REPO/cct.sh" "$@" 2>&1; }
+    out="$(dup_run --all)"; rc=$?
+    chk "[$sh] 중복 알림 rc=0" "0" "$rc"
+    want="  중복 계정: a1, a2, a3 (조직과 7d 초기화 시각 같음)
+  중복 계정: b1, b2 (조직과 7d 초기화 시각 같음)
+  중복 계정: lim1, lim2 (조직과 7d 초기화 시각 같음)"
+    chk "[$sh] 같은 계정만 한 줄씩(팀의 다른 사람, org 없음, 7d 없음, 토큰 없음, 7d 가 실려 온 401 과 529 는 빠짐)" "$want" "$(printf '%s\n' "$out" | grep '중복')"
+    chk_not_has "[$sh] org 원문은 안 찍음" "orgsecret" "$out"
+    # 호출은 라벨당 1회, 200 과 401 이 아니면(429, 529) 폴백 1회 더. 중복 판정이 더한 호출은 없다.
+    chk "[$sh] 호출 수 그대로" "27" "$(grep -c x "$sb/dup.calls")"
+    chk "[$sh] --json 에는 중복 줄 없음" "23" "$(dup_run --all --json | grep -c '^{"label":')"
+    chk_not_has "[$sh] --json 출력 그대로" "중복" "$(dup_run --all --json)"
+    chk_not_has "[$sh] 라벨 하나면 견주지 않음" "중복" "$(dup_run a1)"
+    printf 'CCT_TOKEN_A1=t-a1\nCCT_TOKEN_B1=t-b1\n' > "$sb/nodup.env"
+    chk_not_has "[$sh] 중복이 없으면 아무 말 없음" "중복" "$(DUP_ENV="$sb/nodup.env" dup_run --all)"
+    # 사람용 출력이 못 잰 까닭을 가른다
+    chk_has "[$sh] 401 은 토큰 거부" "토큰 거부 (401)" "$(dup_run dead1)"
+    chk_has "[$sh] 529 는 응답 실패" "응답 실패" "$(dup_run busy1)"
+    chk_has "[$sh] 빈 토큰은 토큰 없음" "토큰 없음" "$(dup_run none1)"
+  done
+  unset -f dup_run
+
+  echo "-- 401 이 아닌 실패는 토큰 탓으로 말하지 않음"
+  local code
+  for code in 429 403 500 503 529 none; do
+    if [ "$code" = none ]; then printf '#!/bin/sh\ncat > /dev/null\nexit 7\n' > "$sb/bin/curl"
+    else printf '#!/bin/sh\ncat > /dev/null\nprintf "%%s\\n" "HTTP/1.1 %s X" "anthropic-organization-id: org1"\n' "$code" > "$sb/bin/curl"; fi
+    out="$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha; echo \"human=\$?\"; cct usage --json alpha" 2>&1)"; rc=$?
+    chk_has "$code: 사람용 rc=0" "human=0" "$out"
+    chk "$code: --json rc=0" "0" "$rc"
+    chk_has "$code: 사람용은 응답 실패" "응답 실패" "$out"
+    chk_has "$code: --json 은 no_response" '"state":"no_response"' "$out"
+    chk_not_has "$code: 토큰 거부라 하지 않음" "거부" "$out"
+    chk_not_has "$code: 토큰 무효라 하지 않음" "invalid" "$out"
+    chk_not_has "$code: 토큰 없음이라 하지 않음" "토큰 없음" "$out"
+  done
 
   echo "-- 실패 경로: 토큰없음·응답실패·라벨 오류·잉여 인자"
   out="$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" \
@@ -2997,8 +3058,8 @@ test_final4_runtime_security(){
   chk "symlink wallet creates no backup" "no" \
     "$([ -e "$CCT_ENV_FILE.bak" ] && echo yes || echo no)"
   chk_not_has "symlink wallet add prints no success" "완료" "$cap"
-  cap="$(cct list 2>&1)"; rc=$?
-  chk "symlink wallet list is refused" "1" "$rc"
+  cap="$(cct ls 2>&1)"; rc=$?
+  chk "symlink wallet ls is refused" "1" "$rc"
   cap="$(cct alpha --version 2>&1)"; rc=$?
   chk "symlink wallet launch is refused" "1" "$rc"
 
@@ -3084,10 +3145,10 @@ test_final4_runtime_security(){
     case "$data" in *fixture-existing-material*) : > "$marker.curl" ;; esac
     builtin printf '%s\n' 'anthropic-organization-id: 12345678'
   }
-  cct fp alpha >/dev/null 2>&1
+  cct usage alpha >/dev/null 2>&1
   rc=$?
   unset -f curl
-  chk "fingerprint probe remains callable" "0" "$rc"
+  chk "usage probe remains callable" "0" "$rc"
   chk "hostile curl cannot observe bearer material" "safe" \
     "$([ -e "$marker.curl" ] && echo captured || echo safe)"
   (
@@ -3278,16 +3339,14 @@ test_final4_runtime_security(){
   rm -rf "$CCT_ENV_FILE.lock"
 
   echo "-- fixed-arity commands reject surplus operands"
-  for fixed_command in help list active off; do
+  for fixed_command in help ls active off; do
     cct "$fixed_command" extra >/dev/null 2>&1
     chk "$fixed_command extra -> misuse" "2" "$?"
   done
   cct add alpha extra >/dev/null 2>&1
   chk "add alpha extra -> misuse" "2" "$?"
-  cct check alpha extra >/dev/null 2>&1
-  chk "check with two labels -> misuse" "2" "$?"
-  cct fp alpha extra >/dev/null 2>&1
-  chk "fp with two labels -> misuse" "2" "$?"
+  cct usage alpha extra >/dev/null 2>&1
+  chk "usage with two labels -> misuse" "2" "$?"
 
   rm -rf "$sb"
 }
@@ -4493,6 +4552,56 @@ SHIM
   }
 }
 
+# 뺀 이름: 안내 한 줄과 종료 코드 2 뿐이다. 네트워크, claude 실행, 파일 변경이 없다.
+test_removed(){
+  echo "== 뺀 명령 =="
+  set +u
+  local sb sh sticky row name to out before
+  sb="$(mktemp -d)"; mkdir "$sb/bin"
+  # 예약어가 되기 전에 등록한 같은 이름의 라벨이 있어도 라벨로 읽지 않는다
+  write_account_fixture "$sb/tokens.env" 'CCT_TOKEN_MAIN=rm-tok-main' 'CCT_TOKEN_LIST=rm-tok-list' 'CCT_TOKEN_WHO=rm-tok-who' \
+    'CCT_TOKEN_FP=rm-tok-fp' 'CCT_TOKEN_CHECK=rm-tok-check'
+  printf 'main\n' > "$sb/active"; chmod 600 "$sb/active"
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
+  mkdir -m 700 "$sb/tokens.env.fallback"
+  printf '0123456789abcdef\t3\tmain\t3\t1\tuse\n' > "$sb/tokens.env.fallback/proxy"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  printf '#!/bin/sh\necho "${0##*/} $*" >> "%s"\n' "$sb.called" > "$sb/bin/curl"; cp "$sb/bin/curl" "$sb/bin/claude"; chmod 700 "$sb/bin/"*
+  : > "$sb.called"
+  tree(){ ( cd "$sb" && find . -exec ls -ld {} + && find . -type f -exec shasum {} + ) | sort; }
+  before="$(tree)"
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    for sticky in 0 1; do
+      for row in 'list|cct ls' 'who|cct usage --all' 'who main|cct usage --all' 'fp|cct usage --all' 'fp main|cct usage --all' \
+        'check|cct usage <라벨>' 'check main|cct usage <라벨>' 'proxy use|cct use <라벨>' 'proxy use main|cct use <라벨>'; do
+        name="${row%%|*}"; to="${row#*|}"
+        # source 뒤의 호출만 센다. _cct_system 이 절대 경로로 부르는 curl 도 가짜로 돌린다.
+        # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+        out="$(px_env "$sb" env CCT_STICKY="$sticky" CALLED="$sb.called" "$sh" -f -c '. "$1"; shift; : > "$CALLED"
+          _cct_system(){ command "$@"; }; { cct "$@" 2>&1 >&3 | sed "s/^/err:/"; } 3>&1; cct "$@" >/dev/null 2>&1; echo "rc=$?"' \
+          r "$REPO/cct.sh" ${name:+$(printf '%s' "$name")} 2>&1)"
+        chk "[$sh, CCT_STICKY=$sticky] cct $name: stderr 안내 한 줄, rc=2" "err:cct ${name% main} 제거됨 (대신: $to)
+rc=2" "$out"
+        chk "[$sh, CCT_STICKY=$sticky] cct $name: curl 과 claude 0회" "" "$(cat "$sb.called")"
+      done
+    done
+  done
+  chk "뺀 명령: 지갑, 활성, 전역 상태 파일 그대로" "$before" "$(tree)"
+  # 이름은 예약어로 남는다
+  for name in list who fp check; do
+    # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+    out="$(printf 'x\n' | px_env "$sb" bash --norc -c '. "$1"; cct add "$2"' r "$REPO/cct.sh" "$name" 2>&1)"
+    chk "cct add $name 거부 rc=2" "2" "$?"
+  done
+  out="$(px_env "$sb" bash --norc -c ". '$REPO/cct.sh'; cct help")"
+  for name in 'cct list' 'cct who' 'cct fp' 'cct check' 'proxy use' label-of svc-429; do
+    chk_not_has "help 에 $name 없음" "$name" "$out"
+  done
+  unset -f tree
+  rm -rf "$sb" "$sb.called"
+}
+
 # ── 로컬 프록시 (cct proxy, docs/proxy-plan.md) ────────────────────────
 px_mk_claude(){ # $1 bin dir - 받은 인자와 프록시 관련 env 만 남긴다(토큰은 따로)
   mkdir -p "$1"
@@ -4538,8 +4647,9 @@ test_proxy(){
   chk "proxy 는 예약어(add 거부)" "2" "$rc"
   chk "상태 파일 안 만듦(조회만)" "no" "$([ -e "$d/proxy" ] && echo yes || echo no)"
 
-  echo "-- 2: proxy use - epoch·version·label_since"
-  out="$(pxc 'cct proxy use beta')"; rc=$?
+  echo "-- 2: 마스터의 cct use - epoch, version, label_since"
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"   # 설정은 있고 프록시는 꺼져 있다
+  out="$(pxc 'cct use beta')"; rc=$?
   chk "use beta rc=0" "0" "$rc"
   chk "전역 라벨 beta" "beta" "$(px_field "$sb" 3)"
   ep="$(px_field "$sb" 1)"; v="$(px_field "$sb" 2)"
@@ -4551,44 +4661,49 @@ test_proxy(){
   chk "이력 mode 600" "600" "$(wallet_mode "$d/switches.jsonl" 2>/dev/null)"
   chk_has "이력 내용" '"to":"beta","reason":"use","by":"cli","session":"","version":' "$(cat "$d/switches.jsonl" 2>/dev/null)"
   chk_not_has "이력에 토큰 없음" "sk-ant" "$(cat "$d/switches.jsonl" 2>/dev/null)"
-  out="$(pxc 'cct proxy use beta')"
+  out="$(pxc 'cct use beta')"
   chk_has "같은 라벨이면 그대로" "이미" "$out"
   chk "같은 라벨이면 version 안 바뀜" "$v" "$(px_field "$sb" 2)"
-  out="$(pxc 'set -u; cct proxy use beta')"; rc=$?
-  chk "set -u 셸, 프록시 설정 없음 rc=0" "0" "$rc"
+  out="$(pxc 'set -u; cct use beta')"; rc=$?
+  chk "set -u 셸 rc=0" "0" "$rc"
   chk_not_has "set -u 셸에서 unbound 없음" "unbound" "$out"
+  # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+  out="$(pxc 'set -u; export CCT_PROXY_CONFIG="$HOME/none.json"; cct use alpha; cct use beta')"; rc=$?
+  chk "set -u 셸, 프록시 설정 없음 rc=0" "0" "$rc"
+  chk_not_has "설정 없는 set -u 셸에서 unbound 없음" "unbound" "$out"
+  chk "프록시 설정 없음 → 전역 상태 그대로" "$v" "$(px_field "$sb" 2)"
   chk "같은 라벨이면 이력도 그대로" "1" "$(wc -l < "$d/switches.jsonl" 2>/dev/null | tr -d ' ')"
-  pxc 'CLAUDE_CODE_SESSION_ID=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab cct proxy use alpha' >/dev/null
+  pxc 'CLAUDE_CODE_SESSION_ID=0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab cct use alpha' >/dev/null
   chk_has "세션 안에서 바꾸면 그 세션" '"from":"beta","to":"alpha","reason":"use","by":"session","session":"0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab"' "$(tail -n1 "$d/switches.jsonl")"
-  pxc 'CCT_SWITCH_BY=dashboard CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct proxy use beta' >/dev/null
+  pxc 'CCT_SWITCH_BY=dashboard CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct use beta' >/dev/null
   chk_has "대시보드가 바꾸면 dashboard" '"from":"alpha","to":"beta","reason":"use","by":"dashboard","session":""' "$(tail -n1 "$d/switches.jsonl")"
-  pxc 'CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct proxy use alpha; cct proxy use beta' >/dev/null
+  pxc 'CLAUDE_CODE_SESSION_ID="x\",\"to\":\"evil" cct use alpha; cct use beta' >/dev/null
   chk_not_has "이상한 세션 값은 안 적음" "evil" "$(cat "$d/switches.jsonl")"
   chk "history 는 끝에서 N줄" "2" "$(pxc 'cct proxy history 2' | grep -c '"version"')"
   out="$(pxc 'cct proxy history 0')"; rc=$?
   chk "history 0 rc=2" "2" "$rc"
   awk 'BEGIN{for(i=0;i<1005;i++) print "{\"old\":" i "}"}' > "$d/switches.jsonl"
-  pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
+  pxc 'cct use alpha; cct use beta' >/dev/null
   chk "이력은 1000줄까지" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
   if [ "$(id -u)" != 0 ]; then
     chmod 200 "$d/switches.jsonl"
-    pxc 'cct proxy use alpha; cct proxy use beta' >/dev/null
+    pxc 'cct use alpha; cct use beta' >/dev/null
     chmod 600 "$d/switches.jsonl"
     chk "이력을 못 읽으면 덮어쓰지 않음" "1000" "$(wc -l < "$d/switches.jsonl" | tr -d ' ')"
   fi
   rm -f "$d/switches.jsonl"; ln -s "$sb/elsewhere" "$d/switches.jsonl"
-  pxc 'cct proxy use alpha' >/dev/null
+  pxc 'cct use alpha' >/dev/null
   chk "링크면 따라가 쓰지 않음" "no" "$([ -e "$sb/elsewhere" ] && echo yes || echo no)"
   chk "이력을 못 써도 전환은 됨" "alpha" "$(px_field "$sb" 3)"
   rm -f "$d/switches.jsonl"
-  pxc 'cct proxy use beta' >/dev/null
+  pxc 'cct use beta' >/dev/null
   chk "restart: 설치본이 없으면 rc=1" "1" "$(pxc 'cct proxy restart >/dev/null; echo $?' | tail -n1)"
-  out="$(pxc 'cct proxy use nosuch')"; rc=$?
+  out="$(pxc 'cct use nosuch')"; rc=$?
   chk "토큰 없는 라벨 rc=1" "1" "$rc"
-  out="$(pxc 'cct proxy use BAD')"; rc=$?
+  out="$(pxc 'cct use BAD')"; rc=$?
   chk "형식 오류 rc=2" "2" "$rc"
   printf 'gamma\t%s\trate_limit\t1\tfp\tr1\n' "$(( $(date +%s) + 999 ))" > "$d/blocked"
-  out="$(pxc 'cct proxy use gamma')"; rc=$?
+  out="$(pxc 'cct use gamma')"; rc=$?
   chk "막힌 계정 rc=1" "1" "$rc"
   chk_has "막힘 안내" "막힘" "$out"
   rm -f "$d/blocked"
@@ -4624,7 +4739,7 @@ test_proxy(){
   chk "새 epoch" "yes" "$([ "$(px_field "$sb" 1)" != "$ep" ] && echo yes || echo no)"
 
   echo "-- 5: proxy-429 네 갈래"
-  pxc 'cct proxy use alpha' >/dev/null
+  pxc 'cct use alpha' >/dev/null
   fpa="$(pxc '_cct_fb_fp alpha')"
   v="$(px_field "$sb" 2)"
   px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 alpha "$(date +%s)" 000000000000 "$v"
@@ -4647,7 +4762,7 @@ test_proxy(){
   px_env "$sb" "$REPO/cct-fallback.sh" proxy-429 delta "$(date +%s)" "$fpd" "$(( $(px_field "$sb" 4) - 1 ))"
   chk "429 전환 라벨의 옛 version 보고 → 막힘" "delta" "$(awk -F '\t' 'NR==1{print $1}' "$d/blocked" 2>/dev/null)"
   rm -f "$d/blocked"
-  pxc 'cct proxy use delta' >/dev/null
+  pxc 'cct use delta' >/dev/null
 
   echo "-- 6: 런처 - 비상구와 프록시 분기"
   printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
@@ -4701,7 +4816,7 @@ test_proxy(){
   local lrid=4444444444444444 lst
   printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
   rm -f "$d/blocked"
-  pxc 'cct proxy use alpha' >/dev/null
+  pxc 'cct use alpha' >/dev/null
   lst="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ | awk '{ $1 = $1; print }')"
   printf '%s\n' 'label=alpha' 'start_label=alpha' "pid=$$" "pid_start=$lst" 'created=1000' 'history=alpha@1000:start' > "$d/runs/$lrid"
   chmod 600 "$d/runs/$lrid"
@@ -4713,7 +4828,7 @@ test_proxy(){
   chk "use → 헬퍼 런도 delta 로 강제 전환 표시" "delta" "$(fb_get "$d/runs/$lrid" force)"
   chk_has "use 출력에 전역 계정" "전역 계정 → delta" "$out"
   chk_has "프록시가 꺼져 있으면 알림" "프록시 응답 없음" "$out"
-  out="$(pxc 'set -e; export CCT_STICKY=0; _cct_px_healthz(){ return 1; }; cct proxy use alpha; cct proxy use delta; echo reached')"; rc=$?
+  out="$(pxc 'set -e; export CCT_STICKY=0; _cct_px_healthz(){ return 1; }; cct use alpha; cct use delta; echo reached')"; rc=$?
   chk "set -e, CCT_STICKY=0 셸에서도 알리고 rc=0" "0" "$rc"
   chk_has "set -e: 프록시 꺼짐 알림" "프록시 응답 없음" "$out"
   chk_has "set -e: 다음 명령까지 감" "reached" "$out"
@@ -4747,16 +4862,35 @@ test_proxy(){
   chk "막힌 계정 use → sticky 그대로" "delta" "$(cat "$sb/active")"
   chk "막힌 계정 use → version 그대로" "$v" "$(px_field "$sb" 2)"
   rm -f "$d/blocked"
-  out="$(pxc 'CCT_STICKY=0 cct use alpha')"; rc=$?
-  chk "CCT_STICKY=0 use rc=1(예전 계약)" "1" "$rc"
-  chk "CCT_STICKY=0 use → 전역 그대로" "delta" "$(px_field "$sb" 3)"
-  out="$(pxc 'cct proxy use alpha')"; rc=$?
-  chk "proxy use rc=0" "0" "$rc"
-  chk "proxy use → sticky 도 alpha" "alpha" "$(cat "$sb/active")"
-  out="$(pxc 'CCT_STICKY=0 cct proxy use delta')"; rc=$?
-  chk "CCT_STICKY=0 proxy use rc=0" "0" "$rc"
-  chk "CCT_STICKY=0 proxy use → 전역 delta" "delta" "$(px_field "$sb" 3)"
-  chk "CCT_STICKY=0 proxy use → sticky 그대로" "alpha" "$(cat "$sb/active")"
+  out="$(pxc 'cct use alpha')"; rc=$?
+  chk "use rc=0" "0" "$rc"
+  chk "use → sticky 도 alpha" "alpha" "$(cat "$sb/active")"
+  # CCT_STICKY=0: 마스터는 전역 계정만, 마스터가 아니면 까닭을 알리고 거부
+  local cfg
+  for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
+    # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+    px_env "$sb" "$sh" -f -c '. "$1"; cct use alpha' u "$REPO/cct.sh" >/dev/null 2>&1
+    # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+    out="$(px_env "$sb" env CCT_STICKY=0 "$sh" -f -c '. "$1"; cct use delta; echo "rc=$? tok=${CLAUDE_CODE_OAUTH_TOKEN-unset}"' u "$REPO/cct.sh" 2>&1)"
+    chk_has "[$sh] CCT_STICKY=0 마스터 use rc=0, 셸 토큰 안 바꿈" "rc=0 tok=unset" "$out"
+    chk "[$sh] CCT_STICKY=0 마스터 use → 전역 delta" "delta" "$(px_field "$sb" 3)"
+    chk "[$sh] CCT_STICKY=0 마스터 use → sticky 그대로" "alpha" "$(cat "$sb/active")"
+    chk_not_has "[$sh] CCT_STICKY=0 마스터 use 는 활성 전환이라 하지 않음" "✓ 활성" "$out"
+    v="$(px_state "$sb")"
+    for cfg in '{"port": 18781, "master": "http://m.example:8782", "device": "pc-one"}' ''; do
+      if [ -n "$cfg" ]; then printf '%s\n' "$cfg" > "$sb/px.json"; n="원격"; else rm -f "$sb/px.json"; n="설정 없음"; fi
+      # shellcheck disable=SC2016  # 안쪽 셸이 푼다
+      out="$(px_env "$sb" env CCT_STICKY=0 "$sh" -f -c '. "$1"; cct use beta 2>&1 >/dev/null; echo "rc=$?"' u "$REPO/cct.sh")"
+      chk "[$sh] CCT_STICKY=0 비마스터($n) use 는 까닭 한 줄과 rc=1" \
+        "❌ cct use 효과 없음 (CCT_STICKY=0이라 활성 계정을 저장하지 않고, 프록시 마스터가 아니라 바꿀 전역 계정도 없음)
+rc=1" "$out"
+      chk "[$sh] CCT_STICKY=0 비마스터($n) use → 전역 그대로" "$v" "$(px_state "$sb")"
+      chk "[$sh] CCT_STICKY=0 비마스터($n) use → sticky 그대로" "alpha" "$(cat "$sb/active")"
+    done
+  done
+  printf '{"port": 18781, "master": "local"}\n' > "$sb/px.json"
   # 수동 전환 뒤 늦게 온 옛 계정 429: 그 계정만 막고 전역은 그대로 (폴백이 수동 선택을 덮지 않음)
   pxc 'cct use alpha' >/dev/null
   fpd2="$(pxc '_cct_fb_fp delta')"
@@ -4992,9 +5126,10 @@ case "${1:-all}" in
   install-hook) test_install_hook ;;
   fallback) test_fallback ;;
   proxy)   test_proxy ;;
+  removed) test_removed ;;
   fixture) shift; make_fixture "$@"; exit $? ;;
-  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback; test_proxy; test_call ;;
-  *) echo "usage: $0 [call|install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|proxy|fixture|all]"; exit 2 ;;
+  all)     test_install; test_cct; test_extra; test_sticky; test_onboarding; test_usage; test_wallet; test_accounts; test_lock_active_races; test_diagnostics; test_runtime_regressions; test_final4_runtime_security; test_label_env; test_label_of; test_svc; test_svcfb; test_session_hook; test_install_hook; test_fallback; test_proxy; test_removed; test_call ;;
+  *) echo "usage: $0 [call|install|cct|extra|sticky|onboarding|usage|wallet|accounts|races|diagnostics|runtime|final4|label|label_of|svc|svcfb|hook|install-hook|fallback|proxy|removed|fixture|all]"; exit 2 ;;
 esac
 
 echo

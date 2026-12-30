@@ -6,21 +6,20 @@
 #   cct [claude 인자...]        → 활성(sticky) 또는 기본 라벨로 실행
 #   cct <라벨> [claude 인자...] → 해당 계정을 명시 선택해 실행
 #   cct run <라벨> [...]        → 예약어 라벨을 포함해 명시 실행
-#   cct ls|list                 → 등록 계정 목록 (값 미표시)
+#   cct ls                      → 등록 계정 목록 (값 미표시)
 #   cct add <라벨>              → setup-token 등록/교체 (화면 미표시 입력)
 #   cct rm <라벨> [--force]     → 계정 삭제 (기본 확인)
 #   cct rename <기존> <새>      → 토큰 값을 유지하고 라벨 변경
 #   cct status                  → 지갑/활성 계정/Claude 로컬 상태 (오프라인)
 #   cct doctor                  → 지갑 구조/권한/잠금 진단 (오프라인)
-#   cct check [라벨]            → 토큰 유효성 점검 (실제 호출)
-#   cct fp|who [라벨]           → 계정 지문 (실제 호출)
-#   cct usage [라벨|--all]      → 구독 사용량 5h/7d/7f(프리미엄) 사용률·리셋 (실제 호출, 기본 활성 라벨, --json 은 라벨당 JSON 한 줄)
+#   cct usage [라벨|--all]      → 구독 사용량 5h/7d/7f(프리미엄) 사용률, 초기화, 토큰 거부(401) (실제 호출, 기본 활성 라벨, --json 은 라벨당 JSON 한 줄)
+#                                 --all 은 같은 계정에 속한 라벨도 알린다
 #   cct label-of < 토큰         → stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 일치 0/불일치 1/사용법 2/지갑 3)
 #   cct svc-use <서비스> <라벨|--clear> → 외부 서비스가 쓸 계정 지정·해제 (서비스 폴더 auth/token, 오프라인)
 #   cct svc-ls [--json]         → 계정 지정을 받는 서비스와 지정된 라벨 (오프라인)
 #   cct svc-fallback <서비스> on|off → 서비스가 429 를 받으면 cct 폴백 순서로 넘어갈지 (오프라인)
 #   cct svc-429 <서비스> <라벨> <epoch> → 서비스 감시가 429 를 알린다 (폴백 전환, 프로브 1회)
-#   cct use <라벨>              → claude 실행 없이 활성(sticky) 라벨만 전환 (대시보드·스크립트용)
+#   cct use <라벨>              → claude 실행 없이 전환: 활성(sticky) 라벨, 프록시 마스터면 전역 계정도 (CCT_STICKY=0 이면 전역 계정만)
 #   cct active                  → 현재 활성(sticky) 라벨 표시
 #   cct refresh                 → 디스크의 활성 라벨을 현재 셸 env 에 재적용 (다른 터미널 전환 동기화)
 #   cct off                     → 활성 라벨과 현재 셸 인증 환경 해제
@@ -39,10 +38,8 @@
 #   CCT_FIX_ONBOARDING=0 → 실행 전 hasCompletedOnboarding 자동 보정 끄기
 #   CCT_GJC_WARN=0       → gjc(가재코드) 저장 자격증명 잔존 경고 끄기
 #
-# 종료코드 (cct check):  0 유효 / 1 무효(또는 점검불가) / 2 토큰없음.  전체 점검은 하나라도 문제면 1.
-#
 # 호환성 메모(BREAKING) — 자세한 내용은 CHANGELOG.md:
-#   - cct check 가 실패 시 비제로 종료코드를 반환(이전엔 항상 0).
+#   - proxy use, who, list, fp, check 는 뺐다(안내 한 줄, 종료코드 2). 대신: use, usage, ls.
 #   - 라벨 없는 cct 는 키체인 폴백 없이 기본 라벨(CCT_DEFAULT_LABEL, 기본 main)의 setup-token 으로 실행.
 #   - 기본이 sticky: cct <라벨> 가 활성 프로필을 저장+현재 셸 export 하고, 새 셸도 source 시 자동 로드.
 #     그냥 claude / cc / 새 터미널도 마지막 선택 계정을 유지(cct <다른라벨>/cct off 전까지). 끄려면 CCT_STICKY=0.
@@ -303,47 +300,17 @@ _cct_timeout_path() {
   builtin printf '%s' "$limiter"
 }
 
-# 토큰 점검.  rc 0 유효 / 1 무효 또는 점검불가 / 2 토큰없음.
-_cct_check_one() {  # $1 = 라벨
-  local tok cb
-  _cct_validate_label "${1-}" || return 2
-  tok="$(_cct_envtok "$(_cct_key "$1")")"
-  if [ -z "$tok" ]; then echo "  $1 : ❓ 토큰 없음"; return 2; fi
-  # N6: claude 실제 바이너리를 절대경로로 해석(사용자 claude 함수/alias 우회). timeout/gtimeout 는 이미 함수를
-  #     우회하지만 perl·무제한 fallback 은 아니므로 절대경로를 모든 분기에 동일하게 넘긴다.
-  if [ -n "${ZSH_VERSION:-}" ]; then cb="$(whence -p claude 2>/dev/null || true)"; else cb="$(type -P claude 2>/dev/null || true)"; fi
-  if [ -z "$cb" ]; then echo "  $1 : ⚠️ 점검 불가 (PATH에 claude 없음)"; return 1; fi
-  # </dev/null 필수: 전체 점검 루프에서 claude 가 while 루프의 stdin(다음 라벨)을 삼키는 것 방지
-  # ANTHROPIC_OAUTH_TOKEN 도 검사 라벨로 덮는다 - sticky 셸의 활성 계정 미러 상속 차단.
-  # 현재 claude 는 이 변수를 인증에 쓰지 않지만(실측), 프로브 env 자기일관성을 위한 방어.
-  # CCT_LABEL 도 검사 라벨로 - 세션 훅이 프로브 세션을 sticky 셸의 다른 계정에 귀속하지 않게.
-  # 서브셸에서 프록시 URL 을 뺀다 - 프록시는 지갑 토큰을 전역 계정으로 바꿔 보내므로 이 라벨 토큰을 점검하지 못한다.
-  if ( _cct_px_unset_env; CCT_LABEL="$1" CLAUDE_CODE_OAUTH_TOKEN="$tok" ANTHROPIC_OAUTH_TOKEN="$tok" _cct_run_limited 30 "$cb" -p "ok" --model "$CCT_PROBE_MODEL" </dev/null >/dev/null 2>&1 ); then
-    echo "  $1 : ✅ 유효"; return 0
-  else
-    echo "  $1 : ❌ 무효나 실패 (재발급 필요 가능성)"; return 1
-  fi
-}
-
-# 전체/단일 점검.  단일은 _cct_check_one 의 rc 그대로, 전체는 하나라도 비제로면 1.
-_cct_check() {
-  [ "$#" -le 1 ] || {
-    echo "사용법: cct check [라벨]" >&2
-    return 2
-  }
-  if [ -n "${1-}" ]; then _cct_check_one "$1"; return; fi
-  local labels lc rc=0
-  labels="$(_cct_labels)"
-  [ -n "$labels" ] || { echo "  (등록된 계정 없음)"; return 2; }   # 점검한 계정이 0개면 통과가 아니다
-  echo "전체 토큰 점검 (실제 호출, 계정당 수 초)"
-  # here-string 으로 루프를 현재 셸에서 실행(파이프 서브셸 금지) → rc 보존
-  while IFS= read -r lc; do
-    [ -n "$lc" ] || continue
-    _cct_check_one "$lc" || rc=1
-  done <<EOF
-$labels
-EOF
-  return "$rc"
+# 뺀 이름: 대신 쓸 명령만 알리고 아무 일도 하지 않는다. 이름은 예약어로 남는다(라벨로 읽혀 claude 가 실행되지 않게).
+_cct_removed() {  # $1 뺀 이름
+  local to
+  case "$1" in
+    list) to="cct ls" ;;
+    check) to="cct usage <라벨>" ;;
+    "proxy use") to="cct use <라벨>" ;;
+    *) to="cct usage --all" ;;
+  esac
+  echo "cct $1 제거됨 (대신: $to)" >&2
+  return 2
 }
 
 _cct_wallet_mode() {
@@ -854,7 +821,7 @@ _cct_add_internal() {
   }
   unset _cct_wallet_token
   echo "✓ [$label] $action 완료"
-  echo "→ 사용: cct $label, 점검: cct check $label"
+  echo "→ 사용: cct $label, 점검: cct usage $label"
 }
 
 _cct_add() {
@@ -930,29 +897,6 @@ _cct_add() {
     return "$rc"
   fi
 }
-
-# 계정 지문: org-id + rate-limit 윈도. 7d_reset 가 동일하면 같은 계정(중복)
-_cct_fp_one() (
-  local tok H org r5 r7 u5
-  unset -f read printf tr awk curl timeout gtimeout perl mktemp chmod cp mv command builtin 2>/dev/null || true
-  _cct_validate_label "${1-}" || return
-  tok="$(_cct_envtok "$(_cct_key "$1")")"
-  [ -n "$tok" ] || { printf '  %-8s 토큰 없음\n' "$1"; return; }
-  H="$(
-    builtin printf 'Authorization: Bearer %s\n' "$tok" |
-      _cct_system curl -s -m 25 -D - -o /dev/null https://api.anthropic.com/v1/messages \
-        -H @- -H "anthropic-version: 2023-06-01" \
-        -H "anthropic-beta: oauth-2025-04-20" -H "content-type: application/json" \
-        -d "{\"model\":\"$CCT_PROBE_MODEL\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
-        2>/dev/null || true
-  )"
-  org="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-organization-id"{print $2}' | tr -d '\r' | cut -c1-8 || true)"
-  r5="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-reset"{print $2}' | tr -d '\r' || true)"
-  r7="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-7d-reset"{print $2}' | tr -d '\r' || true)"
-  u5="$(printf '%s' "$H" | awk -F': ' 'tolower($1)=="anthropic-ratelimit-unified-5h-utilization"{print $2}' | tr -d '\r' || true)"
-  [ -n "$org" ] || { printf '  %-8s 응답 실패\n' "$1"; return; }
-  printf '  %-8s org:%s  7d_reset:%-11s  5h_reset:%-11s  util5h:%s\n' "$1" "$org" "$r7" "$r5" "$u5"
-)
 
 # stdin 첫 줄의 토큰이 지갑의 어느 라벨인지 라벨만 출력한다(오프라인). 외부 서비스가 쓰는
 # 토큰을 계정에 귀속할 때 지갑 형식을 직접 파싱하지 않게 하려는 것이다.
@@ -1309,23 +1253,10 @@ _cct_svc_ls() {
   done
 }
 
-_cct_fp() {
-  [ "$#" -le 1 ] || {
-    echo "사용법: cct fp [라벨]" >&2
-    return 2
-  }
-  echo "계정 지문 (실제 호출): 7d_reset 같으면 중복 계정"
-  if [ -n "${1-}" ]; then _cct_fp_one "$1"; return; fi
-  local labels lc
-  labels="$(_cct_labels)"
-  [ -n "$labels" ] || { echo "  (등록된 계정 없음)"; return; }
-  printf '%s\n' "$labels" | while IFS= read -r lc; do [ -n "$lc" ] && _cct_fp_one "$lc"; done
-}
-
 # ── 구독 사용량 (usage) ───────────────────────────────────────────────
 # /v1/messages 1토큰 프로브 응답의 unified rate-limit 헤더로 5h/7d 사용률·리셋을 보여준다.
 # setup-token 은 user:profile scope 가 없어 공식 /api/oauth/usage 가 403 → 헤더가 유일한 창구.
-# 종료코드는 fp 규약: 사용법·라벨 형식 오류만 2, 토큰없음·응답실패는 출력으로 알리고 0.
+# 종료코드: 사용법이나 라벨 형식 오류만 2, 토큰 없음, 토큰 거부, 응답 실패는 출력(--json 은 state)으로 알리고 0.
 
 _cct_usage_pct() {  # $1=0.505 → "51%" (빈 값·비숫자 → "-")
   # 숫자(단일 소수점)만 허용 — 손상 헤더(비숫자·다중 점·점 단독)가 awk 강제변환으로
@@ -1459,10 +1390,11 @@ _cct_usage_json_probe() {  # $1=프리미엄 모델 $2=프리미엄 응답코드
 }
 
 _cct_usage_one() (
-  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp jprobe why
+  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp fhttp jprobe why
   unset -f read printf tr awk curl date timeout gtimeout perl mktemp chmod cp mv command builtin 2>/dev/null || true
   _cct_validate_label "${1-}" || return 2
-  # $2 = json 이면 기계 판독(NDJSON) 출력. 서브셸이라 전역 변수로는 못 받고 인자로 받는다.
+  # $2 = json 이면 기계 판독(NDJSON) 출력, all 이면 사람용 출력에 더해 계정 지문을 fd 3 으로 낸다.
+  # 서브셸이라 전역 변수로는 못 받고 인자로 받는다.
   mode="${2-}"
   # 활성 라벨은 TTY 에서 붉은색 강조 — %-6s 패딩을 먼저 하고 ANSI 로 감싸야
   # 이스케이프 바이트가 폭 계산에 끼어 게이지 정렬이 틀어지지 않는다.
@@ -1487,7 +1419,7 @@ _cct_usage_one() (
   # 성공 응답에만 프리미엄 7d_oi(=7f) 창 헤더가 실려 오고, 에뮬레이션 없이는
   # 프리미엄 모델이 헤더 없는 429 로 게이트된다. 프로브 비용: 입력 수십 토큰 + 출력 1토큰
   # (max_tokens 1 이어도 5h/7d/7d_oi 헤더가 같다. 2026-12-29 실호출 1회).
-  # fp 와 동일: Authorization 은 argv 노출 없이 curl stdin(@-)으로만 전달
+  # Authorization 은 argv 노출 없이 curl stdin(@-)으로만 전달
   pm="${CCT_USAGE_PROBE_MODEL:-claude-fable-5}"
   H="$(
     builtin printf 'Authorization: Bearer %s\n' "$tok" |
@@ -1527,7 +1459,8 @@ _cct_usage_one() (
   org="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-organization-id"{print $2}' | _cct_system tr -d '\r' || true)"
   # 못 잰 이유. 401 은 upstream 이 토큰을 거부한 것이라 응답이 없던 것(네트워크·과부하)과 할 일이 다르다.
   why=no_response
-  [ "$(printf '%s\n' "$H" | _cct_system awk 'NR==1{sub(/\r$/, ""); print $2}')" != 401 ] || why=token_invalid
+  fhttp="$(printf '%s\n' "$H" | _cct_system awk 'NR==1{sub(/\r$/, ""); print $2}')"
+  [ "$fhttp" != 401 ] || why=token_invalid
   if [ -z "$org" ]; then
     if [ "$mode" = json ]; then
       builtin printf '{"label":"%s","state":"'"$why"'","org":null,"now":%s,"probe":%s,"windows":null}\n' \
@@ -1571,6 +1504,11 @@ _cct_usage_one() (
       "$(_cct_usage_json_window "$uo" "$ro" "$so")"
     return 0
   fi
+  # 계정 지문: 라벨, 7d 초기화 시각, org(원문은 화면에 내지 않는다). 둘 다 있어야 견줄 수 있다.
+  # 401 이나 과부하 같은 실패 응답은 헤더가 실려 와도 견주지 않는다. 429 는 한도에 닿은 계정의 정상 답이다.
+  case "$mode:$fhttp" in
+    all:200|all:429) [ -z "$r7" ] || builtin printf '%s %s %s\n' "$1" "$r7" "$org" >&3 ;;
+  esac
   local flag5="" flag7="" pct5 pct7
   [ -n "$s5" ] && [ "$s5" != "allowed" ] && flag5="  [5h-status:$s5]"
   [ -n "$s7" ] && [ "$s7" != "allowed" ] && flag7="  [7d-status:$s7]"
@@ -1594,6 +1532,17 @@ _cct_usage_one() (
       "$(_cct_usage_when "$(_cct_usage_remaining "$ro" "$now")" "$(_cct_usage_epoch_fmt "$ro")")" "$flago"
   fi
 )
+
+# org 와 7d 초기화 시각이 모두 같은 라벨은 같은 계정이다. org 만 같으면 팀 요금제의 다른 사람일 수 있어 알리지 않는다.
+_cct_usage_dups() {  # $1 = "라벨 7d초기화 org" 줄들(잰 라벨만)
+  [ -n "$1" ] || return 0
+  builtin printf '%s\n' "$1" | _cct_system awk '
+    { label = $1; key = substr($0, length(label) + 2) }
+    seen[key]++ { same[key] = same[key] ", " label; next }
+    { order[++n] = key; same[key] = label }
+    END { for (i = 1; i <= n; i++) if (seen[order[i]] > 1) printf "\n  중복 계정: %s (조직과 7d 초기화 시각 같음)\n", same[order[i]] }
+  '
+}
 
 _cct_usage() {
   local label="" json=0 pos=0 arg mode=""
@@ -1623,22 +1572,25 @@ _cct_usage() {
   # JSON 모드 stdout 은 라벨당 JSON 한 줄뿐이다. 헤더 문구·구분 빈 줄·ANSI 를 내지 않는다.
   [ "$json" -eq 1 ] || echo "구독 사용량(실제 호출, 1토큰 프로브)"
   if [ "$label" = "--all" ]; then
-    local labels lc first=1
+    local labels lc first=1 keys
     labels="$(_cct_labels)"
     if [ -z "$labels" ]; then
       [ "$json" -eq 1 ] || echo "  (등록된 계정 없음)"
       return 0
     fi
-    # 라벨마다 2~3줄 게이지가 붙어 보이지 않게 라벨 사이 빈 줄로 구분
-    printf '%s\n' "$labels" | while IFS= read -r lc; do
-      [ -n "$lc" ] || continue
-      if [ "$json" -eq 1 ]; then
-        _cct_usage_one "$lc" json
-        continue
-      fi
-      if [ "$first" = 1 ]; then first=0; else echo ""; fi
-      _cct_usage_one "$lc"
-    done
+    if [ "$json" -eq 1 ]; then
+      printf '%s\n' "$labels" | while IFS= read -r lc; do [ -z "$lc" ] || _cct_usage_one "$lc" json; done
+      return 0
+    fi
+    # 라벨마다 2~3줄 게이지가 붙어 보이지 않게 라벨 사이 빈 줄로 구분. 화면 출력은 fd 4 로 바로 내고 지문만 모은다.
+    { keys="$(
+      printf '%s\n' "$labels" | while IFS= read -r lc; do
+        [ -n "$lc" ] || continue
+        if [ "$first" = 1 ]; then first=0; else echo ""; fi
+        _cct_usage_one "$lc" all
+      done 3>&1 1>&4
+    )"; } 4>&1
+    _cct_usage_dups "$keys"
     return 0
   fi
   _cct_usage_one "$label" "$mode"
@@ -1653,22 +1605,18 @@ _cct_help() {
     "  cct [claude 인자...]        활성 라벨 실행 (없으면 CCT_DEFAULT_LABEL, 기본 main)" \
     "  cct <라벨> [claude 인자...] 계정 직접 선택, Claude 인자 전달" \
     "  cct run <라벨> [...]        예약어 라벨 직접 실행 (예: cct run rm --version)" \
-    "  cct ls | cct list           등록 계정 목록 (토큰 미표시)" \
+    "  cct ls                      등록 계정 목록 (토큰 미표시)" \
     "  cct add <라벨>              setup-token 등록, 교체(입력 숨김)" \
     "  cct rm <라벨> [--force]     계정 삭제 (기본 확인 [y/N])" \
     "  cct rename <기존> <새>      토큰 유지, 라벨과 활성 상태 변경" \
     "  cct status                  지갑, 활성 계정, Claude 상태 (오프라인)" \
     "  cct doctor                  지갑 구조, 권한, 백업, 잠금 진단 (오프라인)" \
-    "  cct check [라벨]            토큰 유효성 점검 (실제 호출)" \
-    "  cct fp [라벨] | cct who [라벨]  계정 지문, 중복 점검 (실제 호출)" \
     "  cct usage [--json] [라벨|--all]  구독 5h, 7d, 7f(프리미엄) 사용률, 초기화 (실제 호출, 기본: 활성)" \
+    "                                 토큰 거부(401), --all이면 중복 계정도 표시" \
     "                                 --json: 라벨당 JSON 1줄(NDJSON) (대시보드, 스크립트용)" \
-    "  cct label-of < 토큰         stdin 토큰이 지갑의 어느 라벨인지 출력 (오프라인, 외부 서비스 귀속용)" \
-    "                                 종료: 일치 0, 불일치 1, 사용법 2, 지갑 읽기 실패 3" \
     "  cct svc-use <서비스> <라벨|--clear>  외부 서비스 계정 지정, 해제 (오프라인)" \
     "  cct svc-ls [--json]         계정 지정 대상 서비스와 라벨 (오프라인)" \
     "  cct svc-fallback <서비스> on|off  429 때 cct 폴백 순서 적용 여부(오프라인)" \
-    "  cct svc-429 <서비스> <라벨> <epoch>  서비스 감시 429 보고 (전환, 프로브 1회)" \
     "  cct use <라벨>              claude 실행 없이 전환: 활성 계정, 프록시 마스터면 전 기기 전역 계정 (열린 다른 셸: cct refresh)" \
     "  cct active                  활성 라벨" \
     "  cct refresh                 디스크 활성 라벨을 현재 셸 환경에 재적용 (다른 터미널의 전환 반영)" \
@@ -1678,7 +1626,6 @@ _cct_help() {
     "  cct fallback switch <라벨> <런 ID>... | --all  실행 중 세션 강제 전환 (캐시 무효화)" \
     "  cct fallback unblock <라벨> 막힘 해제" \
     "  cct proxy [state [--json]]  로컬 프록시, 전역 계정 상태 (선택, 오프라인)" \
-    "  cct proxy use <라벨>        cct use와 동일 (전역과 활성 계정, 프록시 설정 없어도 전역 상태 기록)" \
     "  cct proxy pair <기기> --master <URL> --out <파일> | unpair <기기> | devices   원격 기기 키" \
     "  cct proxy install | uninstall   이 기기 프록시 서비스 등록, 해제 (launchd, systemd user)" \
     "  cct proxy restart               진행 중 요청 끊지 않고 새 코드로 교대" \
@@ -1686,7 +1633,7 @@ _cct_help() {
     "  cct help                    이 도움말" \
     "" \
     "종료코드: 대체로 성공 0, 실행이나 상태 실패 1, 사용법이나 라벨 오류 2" \
-    "          check: 유효 0, 무효나 점검 불가 1, 토큰 없음 2 (전체: 하나라도 문제면 1)" \
+    "          usage: 토큰 없음, 토큰 거부, 응답 실패도 0 (판정: --json의 state)" \
     "          doctor: FAIL 없음 0, 상태 FAIL 1, 사용법 오류 2" \
     "라벨:     [a-z0-9_][a-z0-9_]* (예약어 라벨: cct run)" \
     "지갑:     \${CCT_ENV_FILE:-~/.claude/tokens.env}, 백업 .bak, 변경 중 잠금 .lock/" \
@@ -1885,6 +1832,7 @@ _cct_active_change_locked() (
 # 이 기기가 프록시 마스터면(설정의 "master": "local") 전역 계정과 헬퍼 모드 런도 같은 계정으로 옮긴다
 # (_cct_px_switch). 원격 기기·프록시 미설치면 예전처럼 sticky 만. "이 계정으로 전환" 하나로 이 기기의
 # 새 셸·cct-token.sh·프록시를 거치는 전 기기 런타임이 같은 계정을 쓰게 하려는 것이다(2026-12-11).
+# CCT_STICKY=0 이면 활성 파일을 쓰지 않는 계약이라 마스터에서는 전역 계정만 옮기고, 마스터가 아니면 할 일이 없어 거부한다.
 _cct_use() {
   local label="${1-}" key tok
   if [ "$#" -ne 1 ] || [ -z "$label" ]; then
@@ -1894,8 +1842,8 @@ _cct_use() {
   _cct_reserved_label "$label" && { echo "❌ '$label' 라벨 불가 (서브커맨드 예약어)" >&2; return 2; }
   _cct_validate_label "$label" || return 2
   if [ "${CCT_STICKY:-1}" = "0" ]; then
-    # sticky 가 꺼져 있으면 활성 파일 자체를 쓰지 않는 계약이라 use 는 무의미하다.
-    echo "❌ cct use 효과 없음 (활성 기능 꺼져 있음, CCT_STICKY=0)" >&2
+    if _cct_px_is_master; then _cct_px_switch "$label"; return; fi
+    echo "❌ cct use 효과 없음 (CCT_STICKY=0이라 활성 계정을 저장하지 않고, 프록시 마스터가 아니라 바꿀 전역 계정도 없음)" >&2
     return 1
   fi
   _cct_wallet_require_safe || return 1
@@ -3764,8 +3712,8 @@ _cct_px_switch() (  # $1 라벨
 $(_cct_fb_live_runs)
 CCT_PX_RUNS
   _cct_fb_unlock
-  applied=""   # 빈 값 = 프록시 설정 없음(기다리지 않음)
-  [ ! -f "$(_cct_px_config)" ] || { applied=0; _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver" || applied=$?; }
+  applied=0
+  _cct_px_wait_applied "$_cct_px_epoch" "$_cct_px_ver" || applied=$?
   if [ "$same" = 1 ]; then
     echo "이미 전역 계정 '$label'"
   else
@@ -3773,29 +3721,16 @@ CCT_PX_RUNS
   fi
   [ "$marked" = 0 ] || echo "✓ 프록시 밖 실행 중 세션 ${marked}개 → $label (다음 요청 한 번 뒤부터)"
   case "$applied" in
-    ''|0) ;;
+    0) ;;
     1) echo "⚠️  프록시 응답 없음, 재시작 시 이 계정 사용, 그사이 새 cct도 직결로 사용" ;;
     3) echo "⚠️  다른 기기 ${_cct_px_hpend}대 적용 전, 이 기기 적용 완료 (조회: cct proxy state)" ;;
     *) echo "⚠️  프록시 적용 전, 곧 전환되나 그전 요청은 이전 계정으로 갈 수 있음 (확인: cct proxy state)" ;;
   esac
-  if [ -n "$applied" ] && [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
+  if [ "$applied" != 1 ] && [ -n "$_cct_px_hlabel" ] && [ "$_cct_px_hlabel" != "$label" ] && [ "${_cct_px_hver:-0}" -gt "$_cct_px_ver" ]; then
     echo "⚠️  이후 다른 전환 반영, 전역 계정 '$_cct_px_hlabel'"
   fi
   exit 0
 )
-
-# cct proxy use: cct use 와 같은 전환(전역 + 헬퍼 런 + sticky). 프록시 설정이 없어도 전역 상태는 쓴다.
-# CCT_STICKY=0 이면 sticky 만 건너뛴다.
-_cct_px_use() {  # $1 라벨
-  local label="${1-}"
-  if [ "${CCT_STICKY:-1}" = "0" ]; then
-    _cct_px_switch "$label"
-    return
-  fi
-  _cct_validate_label "$label" || return 2
-  _cct_wallet_require_safe || return 1
-  _cct_switch_all "$label"
-}
 
 _cct_px_status_json() {  # 로컬 프록시 /_cct/status 본문(없으면 빈 출력)
   local tmp code
@@ -3823,7 +3758,7 @@ _cct_px_state() {
   if [ -n "$_cct_px_epoch" ]; then
     echo "전역 계정: ${_cct_px_label:-(없음)}  v$_cct_px_ver  사유 ${_cct_px_reason:--}"
   else
-    echo "전역 계정: 상태 없음 (cct proxy use <라벨>)"
+    echo "전역 계정: 상태 없음 (프록시 마스터에서 cct use <라벨>)"
   fi
 }
 
@@ -4004,7 +3939,7 @@ _cct_proxy() {
   local sub="${1-}"
   [ "$#" -eq 0 ] || shift
   case "$sub" in
-    use) [ "$#" -eq 1 ] || { echo "사용법: cct proxy use <라벨>" >&2; return 2; }; _cct_px_use "$1" ;;
+    use) _cct_removed "proxy use" ;;
     state|"") _cct_px_state "$@" ;;
     pair) _cct_px_pair "$@" ;;
     unpair) [ "$#" -eq 1 ] || { echo "사용법: cct proxy unpair <기기>" >&2; return 2; }; _cct_px_unpair "$1" ;;
@@ -4013,7 +3948,7 @@ _cct_proxy() {
     uninstall) [ "$#" -eq 0 ] || { echo "사용법: cct proxy uninstall" >&2; return 2; }; _cct_px_uninstall ;;
     restart) [ "$#" -eq 0 ] || { echo "사용법: cct proxy restart" >&2; return 2; }; _cct_px_restart ;;
     history) [ "$#" -le 1 ] || { echo "사용법: cct proxy history [줄 수]" >&2; return 2; }; _cct_px_history "$@" ;;
-    *) echo "사용법: cct proxy [state [--json] | use <라벨> | pair <기기> --master <URL> --out <파일> | unpair <기기> | devices [--json] | history [줄 수] | install | restart | uninstall]" >&2; return 2 ;;
+    *) echo "사용법: cct proxy [state [--json] | pair <기기> --master <URL> --out <파일> | unpair <기기> | devices [--json] | history [줄 수] | install | restart | uninstall]" >&2; return 2 ;;
   esac
 }
 
@@ -4205,7 +4140,7 @@ cct() {
   local label="" _CCT_LABEL_EXPLICIT=0   # 라벨을 사용자가 직접 줬는지(--resume 복원은 직접 주지 않았을 때만)
   case "${1-}" in
     help)     shift; [ "$#" -eq 0 ] || { echo "사용법: cct help" >&2; return 2; }; _cct_help; return ;;
-    ls|list)  shift; [ "$#" -eq 0 ] || { echo "사용법: cct list" >&2; return 2; }; _cct_list; return ;;
+    ls)       shift; [ "$#" -eq 0 ] || { echo "사용법: cct ls" >&2; return 2; }; _cct_list; return ;;
     add)      shift; _cct_add "$@"; return ;;
     run)      shift
               [ -n "${1-}" ] || { echo "사용법: cct run <라벨> [claude 인자...]" >&2; return 2; }
@@ -4216,10 +4151,9 @@ cct() {
     rename)   shift; _cct_rename "$@"; return ;;
     status)   shift; _cct_status "$@"; return ;;
     doctor)   shift; _cct_doctor "$@"; return ;;
-    check)    shift; _cct_check "$@"; return ;;
-    fp|who)   shift; _cct_fp "$@"; return ;;
     usage)    shift; _cct_usage "$@"; return ;;
     label-of) shift; _cct_label_of "$@"; return ;;
+    list|who|fp|check) _cct_removed "$1"; return ;;
     svc-use)  shift; _cct_svc_use "$@"; return ;;
     svc-ls)   shift; _cct_svc_ls "$@"; return ;;
     svc-fallback) shift; _cct_svc_fallback "$@"; return ;;

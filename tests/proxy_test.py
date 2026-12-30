@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -230,6 +231,9 @@ class Env:
         (self.bin / "curl").write_text("#!/bin/sh\nexit 7\n")
         os.chmod(self.bin / "curl", 0o755)
         self.procs: list[subprocess.Popen] = []
+        # 셸의 cct 가 보는 마스터 설정. master() 가 같은 파일을 실제 포트로 다시 쓴다. 그전에는 아무도 듣지 않는 포트다
+        # (기본 포트를 두면 이 기기에서 도는 실제 프록시를 부른다).
+        self.cfg = self.write_cfg("master.json", {"port": free_port(), "master": "local"})
 
     def env(self, **extra) -> dict:
         e = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C",
@@ -241,7 +245,7 @@ class Env:
 
     def cct(self, *args: str, check=True) -> subprocess.CompletedProcess:
         r = subprocess.run(["bash", "-c", 'source "$1"; shift; cct "$@"', "t", str(REPO / "cct.sh"), *args],
-                           env=self.env(), capture_output=True, text=True, timeout=30)
+                           env=self.env(CCT_PROXY_CONFIG=str(self.cfg)), capture_output=True, text=True, timeout=30)
         if check:
             assert r.returncode == 0, (r.stdout, r.stderr)
         return r
@@ -265,7 +269,7 @@ class Env:
                "upstream": f"http://127.0.0.1:{up.port}", "log": str(self.tmp / "mac-log.jsonl"),
                "wallet": str(self.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")}
         cfg.update(kw)
-        path = self.write_cfg("master.json", cfg)
+        path = self.write_cfg(self.cfg.name, cfg)
         proc = self.start(path)
         self.wait_healthy(port, path)
         return {"port": port, "mport": mport, "proc": proc, "cfg": path}
@@ -339,9 +343,26 @@ def read_log(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
 
 
+# ── 0. 프록시를 깔기 전에 정한 활성 계정 ─────────────────────────────
+def test_first_start_takes_the_active_account(env, up):
+    """설정이 없는 기기의 cct use 는 활성 계정만 정한다. 프록시를 처음 켜면 그 계정이 전역 계정이 된다."""
+    env.cfg.unlink()
+    r = subprocess.run(["bash", "-c", 'source "$1"; cct use b', "t", str(REPO / "cct.sh")],
+                       env=env.env(CCT_PROXY_CONFIG=str(env.cfg), CCT_STICKY="1"), capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    state = env.wallet.parent / "tokens.env.fallback" / "proxy"
+    assert (env.wallet.parent / "cct-active").read_text().strip() == "b" and not state.exists()
+    m = env.master(up)
+    assert health(m["port"])["label"] == "b"
+    call(m["port"])
+    assert up.requests[-1]["auth"] == "Bearer " + TOK["b"]
+    _epoch, version, label, _since, _at, reason = state.read_text().rstrip("\n").split("\t")
+    assert (version, label, reason) == ("1", "b", "init")
+
+
 # ── 1. 헤더 교체 ─────────────────────────────────────────────────────
 def test_header_swap(env, up):
-    env.cct("proxy", "use", "b")
+    env.cct("use", "b")
     m = env.master(up)
     r, data = call(m["port"], headers={"x-api-key": TOK["a"], "Accept-Encoding": "gzip, br, zstd"})
     assert r.status == 200
@@ -462,7 +483,7 @@ def test_reconnect_and_master_down(env, up):
     r, _ = call(r1["port"], tok=r1["cfg"]["client_key"])
     assert r.status == 200 and up.requests[-1]["auth"] == "Bearer " + TOK["a"]
     # 마스터가 없는 동안 전역 계정을 바꾸고 마스터를 다시 올리면 현재 상태부터 받는다
-    env.cct("proxy", "use", "c")
+    env.cct("use", "c")
     proc = env.start(m["cfg"])
     wait_until(lambda: health(m["port"])["ok"])
     wait_until(lambda: health(r1["port"])["label"] == "c", timeout=40)
@@ -523,12 +544,18 @@ def test_global_sync(env, up):
     call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
     assert up.requests[-1]["auth"] == "Bearer " + TOK["b"]
     # 수동 전환 → 이미 열린 keep-alive 연결의 다음 요청이 새 토큰으로
-    env.cct("proxy", "use", "c")
+    # cct use 는 적용을 기다렸다가 답하므로, 답한 때가 아니라 상태 파일에 쓴 때부터 잰다
+    state = env.wallet.parent / "tokens.env.fallback" / "proxy"
+    pool = ThreadPoolExecutor(1)
+    use = pool.submit(env.cct, "use", "c")
+    wait_until(lambda: state.read_text().split("\t")[2] == "c", step=0.005)
     t0 = time.monotonic()
     # 목표: 전환 뒤 마스터 1초 + 기기 1초 = 2초 안에 마스터·원격 모두 새 계정
     wait_until(lambda: health(m["port"])["label"] == "c" and health(r1["port"])["label"] == "c"
                and health(r2["port"])["label"] == "c", timeout=2.0, step=0.02)
     assert time.monotonic() - t0 < 2.0
+    use.result(30)   # 명령이 실패했으면 여기서 그 예외가 난다
+    pool.shutdown()
     call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
     assert up.requests[-1]["auth"] == "Bearer " + TOK["c"]
     # 마스터 상태에 기기별 적용 버전이 남는다
@@ -862,11 +889,11 @@ def slow_upstream(up, header="X-Slow"):
 
 
 def test_switch_answer_means_applied(env, up):
-    """`cct proxy use` 가 답한 뒤 시작한 첫 요청은 새 계정으로 간다(기다리지 않으면 상태 파일 감시 간격만큼 옛 계정)."""
+    """`cct use` 가 답한 뒤 시작한 첫 요청은 새 계정으로 간다(기다리지 않으면 상태 파일 감시 간격만큼 옛 계정)."""
     m = env.master(up)
     n = 0
     for lab in ("b", "c", "a", "c", "b"):
-        r = subprocess.run(["bash", "-c", 'source "$1"; cct proxy use "$2"', "t", str(REPO / "cct.sh"), lab],
+        r = subprocess.run(["bash", "-c", 'source "$1"; cct use "$2"', "t", str(REPO / "cct.sh"), lab],
                            env=env.env(CCT_PROXY_CONFIG=str(m["cfg"])), capture_output=True, text=True, timeout=30)
         assert r.returncode == 0 and "⚠️" not in r.stdout, (r.stdout, r.stderr)
         call(m["port"])
@@ -888,7 +915,7 @@ def test_late_429_follows_the_users_switch(env, up):
     th = threading.Thread(target=late)
     th.start()
     assert arrived.wait(10)
-    env.cct("proxy", "use", "c")
+    env.cct("use", "c")
     wait_until(lambda: health(m["port"])["label"] == "c")
     gate.set()
     th.join(20)
@@ -1053,7 +1080,7 @@ def test_switch_during_a_snapshot_is_not_lost(env, monkeypatch):
         monkeypatch.setenv(k, v)
     st = cp.State()
     mst = cp.Master({"wallet": str(env.wallet), "cct_fallback": str(REPO / "cct-fallback.sh")}, st, cp.RequestLog(None))
-    env.cct("proxy", "use", "a")
+    env.cct("use", "a")
     mst.refresh()
     assert st.label == "a"
     real, calls = mst.call, []
@@ -1062,10 +1089,10 @@ def test_switch_during_a_snapshot_is_not_lost(env, monkeypatch):
         calls.append(a)
         r = real(*a, **k)
         if len(calls) == 1:
-            env.cct("proxy", "use", "c")
+            env.cct("use", "c")
         return r
     monkeypatch.setattr(mst, "call", call)
-    env.cct("proxy", "use", "b")
+    env.cct("use", "b")
     for _ in range(3):
         mst.refresh()
     assert st.label == "c" and len(calls) == 2
@@ -1078,7 +1105,7 @@ def test_health_counts_connected_peers_behind(env, up):
     wait_until(lambda: health(m["port"])["pending"] == 0 and health(r1["port"])["label"] == "a")
     r1["proc"].terminate()
     r1["proc"].wait(5)
-    env.cct("proxy", "use", "b")
+    env.cct("use", "b")
     wait_until(lambda: health(m["port"])["label"] == "b")
     assert health(m["port"])["pending"] == 1         # 방금까지 연결돼 있던 기기가 아직 적용하지 않았다
     mst = cp.Master({"wallet": str(env.wallet)}, cp.State(), cp.RequestLog(None))

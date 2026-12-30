@@ -12,38 +12,31 @@
   "accounts": [
     {
       "label": "main",
-      "has_token": true,
-      "check_rc": 0
+      "has_token": true
     },
     {
       "label": "alt4",
-      "has_token": true,
-      "check_rc": 0
+      "has_token": true
     },
     {
       "label": "alt5",
-      "has_token": true,
-      "check_rc": 0
+      "has_token": true
     },
     {
       "label": "alt2",
-      "has_token": true,
-      "check_rc": 0
+      "has_token": true
     },
     {
       "label": "alt4b",
-      "has_token": true,
-      "check_rc": 0
+      "has_token": true
     },
     {
       "label": "team",
-      "has_token": true,
-      "check_rc": 1
+      "has_token": true
     },
     {
       "label": "spare",
-      "has_token": false,
-      "check_rc": 2
+      "has_token": false
     }
   ]
 }

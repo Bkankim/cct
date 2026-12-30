@@ -100,7 +100,7 @@ def test_force_switch_lives_in_active_card_menu(tmp_path):
     item = re.search(r'<button class="([^"]*)"[^>]*data-act="fb-force" data-l="main"[^>]*>강제 전환</button>', menu)
     assert item and "write-only" in item.group(1).split()            # 편집 모드가 꺼지면 이름 변경, 삭제처럼 숨는다
     assert re.findall(r'data-act="([^"]*)"', row) == ["usage"] and "강제 전환" not in row and "편집 모드" not in row
-    assert "명령 복사" in menu
+    assert "명령 복사" in menu and '토큰 점검 <span class="mono">cct usage</span>' in menu
     menu, row = got["alt"]
     assert "강제 전환" not in menu and re.findall(r'data-act="([^"]*)"', row) == ["use", "usage"]
     # 전역 계정이 다르면 활성 카드도 "이 계정으로 전환"이고 강제 전환은 없다
@@ -200,6 +200,18 @@ def test_card_hides_org_and_check_but_flags_problems(tmp_path):
     assert "토큰 무효" in cards["bad"]
     assert "토큰 무효" not in cards["recovered"]      # 점검 뒤 조회가 성공했으면 지난 일이다
     assert "추천" not in "".join(cards.values())
+
+
+def test_check_result_words(tmp_path):
+    """답을 못 받은 점검(unknown)은 "확인 못 함"이고, 토큰이 없는 계정(missing)만 "토큰 없음"이다."""
+    words = {"valid": "유효", "invalid": "무효", "missing": "토큰 없음", "unknown": "확인 못 함", None: "미확인"}
+    accs = [account(str(res).lower(), {}) for res in words]
+    for a, res in zip(accs, words):
+        a["check"] = res and {"result": res, "at": a["usage_at"] + 5}
+    heads = run_mode(tmp_path, {"server": {}, "status": {}, "accounts": accs, "settings": {}}, "dethead")
+    got = {k: re.search(r'토큰 점검 <b class="(\w*)">([^<]*)</b>', h).groups() for k, h in heads.items()}
+    assert {k: v[1] for k, v in got.items()} == {str(res).lower(): w for res, w in words.items()}
+    assert got["unknown"][0] == "warn" and "토큰 무효" not in heads["unknown"] and "토큰 무효" in heads["invalid"]
 
 
 def test_hidden_strip_shows_probe_failure(tmp_path):
