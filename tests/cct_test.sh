@@ -1483,7 +1483,8 @@ SHIM
   write_account_fixture "$sb/dup.env" 'CCT_TOKEN_A1=t-a1' 'CCT_TOKEN_TEAM1=t-team1' 'CCT_TOKEN_A2=t-a2' 'CCT_TOKEN_TEAM2=t-team2' \
     'CCT_TOKEN_B1=t-b1' 'CCT_TOKEN_B2=t-b2' 'CCT_TOKEN_A3=t-a3' 'CCT_TOKEN_NOORG1=t-noorg1' 'CCT_TOKEN_NOORG2=t-noorg2' \
     'CCT_TOKEN_NO7D1=t-no7d1' 'CCT_TOKEN_NO7D2=t-no7d2' 'CCT_TOKEN_DEAD1=t-dead1' 'CCT_TOKEN_DEAD2=t-dead2' \
-    'CCT_TOKEN_BUSY1=t-busy1' 'CCT_TOKEN_BUSY2=t-busy2' 'CCT_TOKEN_NONE1=' 'CCT_TOKEN_NONE2='
+    'CCT_TOKEN_BUSY1=t-busy1' 'CCT_TOKEN_BUSY2=t-busy2' 'CCT_TOKEN_NONE1=' 'CCT_TOKEN_NONE2=' \
+    'CCT_TOKEN_REJ1=t-rej1' 'CCT_TOKEN_REJ2=t-rej2' 'CCT_TOKEN_OVER1=t-over1' 'CCT_TOKEN_OVER2=t-over2' 'CCT_TOKEN_LIM1=t-lim1' 'CCT_TOKEN_LIM2=t-lim2'
   cat > "$sb/bin/curl" <<'SHIM'
 #!/bin/sh
 echo x >> "$DUP_CALLS"
@@ -1497,6 +1498,9 @@ case "$(cat)" in
   *t-no7d?) org=orgsecret-no7d r7= ;;
   *t-dead?) code=401 org=orgsecret-dead r7= ;;
   *t-busy?) code=529 org=orgsecret-busy r7= ;;
+  *t-rej?) code=401 org=orgsecret-rej ;;
+  *t-over?) code=529 org=orgsecret-over ;;
+  *t-lim?) code=429 org=orgsecret-lim ;;
 esac
 printf '%s\n' "HTTP/1.1 $code X"
 [ -z "$org" ] || printf '%s\n' "anthropic-organization-id: $org"
@@ -1513,12 +1517,13 @@ SHIM
     out="$(dup_run --all)"; rc=$?
     chk "[$sh] 중복 알림 rc=0" "0" "$rc"
     want="  중복 계정: a1, a2, a3 (조직과 7d 초기화 시각 같음)
-  중복 계정: b1, b2 (조직과 7d 초기화 시각 같음)"
-    chk "[$sh] 같은 계정만 한 줄씩(팀의 다른 사람, org 없음, 7d 없음, 401, 529, 토큰 없음은 빠짐)" "$want" "$(printf '%s\n' "$out" | grep '중복')"
+  중복 계정: b1, b2 (조직과 7d 초기화 시각 같음)
+  중복 계정: lim1, lim2 (조직과 7d 초기화 시각 같음)"
+    chk "[$sh] 같은 계정만 한 줄씩(팀의 다른 사람, org 없음, 7d 없음, 토큰 없음, 7d 가 실려 온 401 과 529 는 빠짐)" "$want" "$(printf '%s\n' "$out" | grep '중복')"
     chk_not_has "[$sh] org 원문은 안 찍음" "orgsecret" "$out"
-    # 호출은 라벨당 1회, 200 과 401 이 아니면(529) 폴백 1회 더. 중복 판정이 더한 호출은 없다.
-    chk "[$sh] 호출 수 그대로" "17" "$(grep -c x "$sb/dup.calls")"
-    chk "[$sh] --json 에는 중복 줄 없음" "17" "$(dup_run --all --json | grep -c '^{"label":')"
+    # 호출은 라벨당 1회, 200 과 401 이 아니면(429, 529) 폴백 1회 더. 중복 판정이 더한 호출은 없다.
+    chk "[$sh] 호출 수 그대로" "27" "$(grep -c x "$sb/dup.calls")"
+    chk "[$sh] --json 에는 중복 줄 없음" "23" "$(dup_run --all --json | grep -c '^{"label":')"
     chk_not_has "[$sh] --json 출력 그대로" "중복" "$(dup_run --all --json)"
     chk_not_has "[$sh] 라벨 하나면 견주지 않음" "중복" "$(dup_run a1)"
     printf 'CCT_TOKEN_A1=t-a1\nCCT_TOKEN_B1=t-b1\n' > "$sb/nodup.env"
@@ -1535,8 +1540,9 @@ SHIM
   for code in 429 403 500 503 529 none; do
     if [ "$code" = none ]; then printf '#!/bin/sh\ncat > /dev/null\nexit 7\n' > "$sb/bin/curl"
     else printf '#!/bin/sh\ncat > /dev/null\nprintf "%%s\\n" "HTTP/1.1 %s X" "anthropic-organization-id: org1"\n' "$code" > "$sb/bin/curl"; fi
-    out="$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha; cct usage --json alpha" 2>&1)"; rc=$?
-    chk "$code: rc=0" "0" "$rc"
+    out="$(PATH="$sb/bin:/usr/bin:/bin" CCT_ENV_FILE="$sb/tokens.env" bash -c ". '$REPO/cct.sh'; _cct_system(){ command \"\$@\"; }; cct usage alpha; echo \"human=\$?\"; cct usage --json alpha" 2>&1)"; rc=$?
+    chk_has "$code: 사람용 rc=0" "human=0" "$out"
+    chk "$code: --json rc=0" "0" "$rc"
     chk_has "$code: 사람용은 응답 실패" "응답 실패" "$out"
     chk_has "$code: --json 은 no_response" '"state":"no_response"' "$out"
     chk_not_has "$code: 토큰 거부라 하지 않음" "거부" "$out"
@@ -4876,7 +4882,7 @@ test_proxy(){
     for cfg in '{"port": 18781, "master": "http://m.example:8782", "device": "pc-one"}' ''; do
       if [ -n "$cfg" ]; then printf '%s\n' "$cfg" > "$sb/px.json"; n="원격"; else rm -f "$sb/px.json"; n="설정 없음"; fi
       # shellcheck disable=SC2016  # 안쪽 셸이 푼다
-      out="$(px_env "$sb" env CCT_STICKY=0 "$sh" -f -c '. "$1"; cct use alpha 2>&1 >/dev/null; echo "rc=$?"' u "$REPO/cct.sh")"
+      out="$(px_env "$sb" env CCT_STICKY=0 "$sh" -f -c '. "$1"; cct use beta 2>&1 >/dev/null; echo "rc=$?"' u "$REPO/cct.sh")"
       chk "[$sh] CCT_STICKY=0 비마스터($n) use 는 까닭 한 줄과 rc=1" \
         "❌ cct use 효과 없음 (CCT_STICKY=0이라 활성 계정을 저장하지 않고, 프록시 마스터가 아니라 바꿀 전역 계정도 없음)
 rc=1" "$out"

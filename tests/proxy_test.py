@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -545,15 +546,16 @@ def test_global_sync(env, up):
     # 수동 전환 → 이미 열린 keep-alive 연결의 다음 요청이 새 토큰으로
     # cct use 는 적용을 기다렸다가 답하므로, 답한 때가 아니라 상태 파일에 쓴 때부터 잰다
     state = env.wallet.parent / "tokens.env.fallback" / "proxy"
-    th = threading.Thread(target=env.cct, args=("use", "c"))
-    th.start()
+    pool = ThreadPoolExecutor(1)
+    use = pool.submit(env.cct, "use", "c")
     wait_until(lambda: state.read_text().split("\t")[2] == "c", step=0.005)
     t0 = time.monotonic()
     # 목표: 전환 뒤 마스터 1초 + 기기 1초 = 2초 안에 마스터·원격 모두 새 계정
     wait_until(lambda: health(m["port"])["label"] == "c" and health(r1["port"])["label"] == "c"
                and health(r2["port"])["label"] == "c", timeout=2.0, step=0.02)
     assert time.monotonic() - t0 < 2.0
-    th.join(30)
+    use.result(30)   # 명령이 실패했으면 여기서 그 예외가 난다
+    pool.shutdown()
     call(r2["port"], tok=r2["cfg"]["client_key"], conn=c2)
     assert up.requests[-1]["auth"] == "Bearer " + TOK["c"]
     # 마스터 상태에 기기별 적용 버전이 남는다

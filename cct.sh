@@ -1390,7 +1390,7 @@ _cct_usage_json_probe() {  # $1=프리미엄 모델 $2=프리미엄 응답코드
 }
 
 _cct_usage_one() (
-  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp jprobe why
+  local tok H org u5 r5 s5 u7 r7 s7 uo ro so now denied pm mode phttp fhttp jprobe why
   unset -f read printf tr awk curl date timeout gtimeout perl mktemp chmod cp mv command builtin 2>/dev/null || true
   _cct_validate_label "${1-}" || return 2
   # $2 = json 이면 기계 판독(NDJSON) 출력, all 이면 사람용 출력에 더해 계정 지문을 fd 3 으로 낸다.
@@ -1459,7 +1459,8 @@ _cct_usage_one() (
   org="$(printf '%s' "$H" | _cct_system awk -F': ' 'tolower($1)=="anthropic-organization-id"{print $2}' | _cct_system tr -d '\r' || true)"
   # 못 잰 이유. 401 은 upstream 이 토큰을 거부한 것이라 응답이 없던 것(네트워크·과부하)과 할 일이 다르다.
   why=no_response
-  [ "$(printf '%s\n' "$H" | _cct_system awk 'NR==1{sub(/\r$/, ""); print $2}')" != 401 ] || why=token_invalid
+  fhttp="$(printf '%s\n' "$H" | _cct_system awk 'NR==1{sub(/\r$/, ""); print $2}')"
+  [ "$fhttp" != 401 ] || why=token_invalid
   if [ -z "$org" ]; then
     if [ "$mode" = json ]; then
       builtin printf '{"label":"%s","state":"'"$why"'","org":null,"now":%s,"probe":%s,"windows":null}\n' \
@@ -1504,7 +1505,10 @@ _cct_usage_one() (
     return 0
   fi
   # 계정 지문: 라벨, 7d 초기화 시각, org(원문은 화면에 내지 않는다). 둘 다 있어야 견줄 수 있다.
-  if [ "$mode" = all ] && [ -n "$r7" ]; then builtin printf '%s %s %s\n' "$1" "$r7" "$org" >&3; fi
+  # 401 이나 과부하 같은 실패 응답은 헤더가 실려 와도 견주지 않는다. 429 는 한도에 닿은 계정의 정상 답이다.
+  case "$mode:$fhttp" in
+    all:200|all:429) [ -z "$r7" ] || builtin printf '%s %s %s\n' "$1" "$r7" "$org" >&3 ;;
+  esac
   local flag5="" flag7="" pct5 pct7
   [ -n "$s5" ] && [ "$s5" != "allowed" ] && flag5="  [5h-status:$s5]"
   [ -n "$s7" ] && [ "$s7" != "allowed" ] && flag7="  [7d-status:$s7]"
