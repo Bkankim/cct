@@ -53,7 +53,7 @@
   - `epoch`: 최초 생성 시 무작위 16진 16자(삭제 후 재생성 시 변경)
   - `version`: 폴백 잠금 내 전역 라벨 변경(`use`, `rate_limit`, `wallet`), `_cct_fb_blocked_put`(막힘 추가, 연장, 해제, 프로브 반영), `order` 저장, 지갑 변경(`_cct_fb_on_wallet_change`)마다 +1(상태 파일 없으면 미동작)
   - `label_since`: 현재 전역 라벨이 된 version(늦은 429 필터용, 4절)
-- **초기화와 지갑 변경**: 상태 파일 없으면 `proxy-snapshot`이 생성(유효 토큰 활성 라벨, 없으면 `_cct_svc_pick_next ""` 첫 계정, 지갑 비면 빈 라벨로 `ok:false`, 503), rename은 새 이름으로 이동, rm은 `_cct_svc_pick_next` 다음 계정(후보 없으면 빈 라벨, 사유 `wallet`)
+- **초기화와 지갑 변경**: 상태 파일 없으면 `proxy-snapshot`이 생성(유효 토큰 활성 라벨, 없으면 `_cct_svc_pick_next ""` 첫 계정, 지갑 비면 빈 라벨로 `ok:false`, 503), rename이 전역 라벨을 바꾸면 새 이름으로, rm이 전역 라벨을 지우면 `_cct_svc_pick_next` 다음 계정(후보 없으면 빈 라벨, 사유 `wallet`)
 - **`cct proxy` 서브커맨드** (오프라인, 대시보드 공용):
   - `cct proxy use <라벨>`: 전역 전환, 상태 파일만 기록(미존재 시 생성), 막힌 계정 거부(rc 1, `fallback switch` 동일), 토큰 없음 rc 1, 형식 오류 rc 2, 2026-12-11 변경으로 `cct use`와 통합(마스터 기기 `cct use`도 전역 전환, 헬퍼 런과 활성 계정 포함, [구조와 계정 전환](../README.md#구조와-계정-전환))
   - `cct proxy state [--json]`: 상태 파일과 `/_cct/status`(기기별 마지막 접속, 적용 버전) 출력(토큰 없음, 무응답 시 `"proxy":"down"`)

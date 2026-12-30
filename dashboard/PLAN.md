@@ -136,7 +136,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 |---|---|---|---|
 | GET / | `web/index.html` | - | 캐시 금지 헤더 |
 | GET /api/state | 캐시 상태 조회 | `status`, `doctor`, `ls`(5초 캐시 오프라인) | 프로브 금지 |
-| POST /api/refresh `{"label":"main"}` 또는 `{"all":true}` | usage 프로브 | `usage --json <라벨>` 병렬(최대 6) | 비동기 시작(진행 중 200 `started: false`), 60초 429 `too_soon`([갱신 정책](README.md#갱신-정책)) |
+| POST /api/refresh `{"label":"main"}` 또는 `{"all":true}` | usage 프로브 | `usage --json <라벨>` 병렬(최대 6) | 비동기 시작(진행 중 200 `started: false`), 같은 라벨 60초 내 재요청은 429 `too_soon`([갱신 정책](README.md#갱신-정책)) |
 | POST /api/check `{"label"}` | 토큰 점검 | `check <라벨>`(rc → valid, invalid, missing) | 실제 호출, 결과와 시각 저장 |
 | POST /api/fp `{"label"}` | 지문(선택) | `fp <라벨>` 또는 usage 파생 | 파생 대체 가능 |
 | POST /api/use `{"label"}` | 활성 전환 | `use <라벨>` | `hint: "열린 터미널은 cct refresh"` |
@@ -190,7 +190,7 @@ my-pc 브라우저 ──https(tailnet only)──▶ tailscale serve :8444 ─�
 - 격리, 타임아웃, 마스킹: `CLEAN_ENV = {"HOME": home, "PATH": "/opt/homebrew/bin:/usr/bin:/bin:" + home + "/.local/bin", "LC_ALL": "C", "TERM": "dumb", "CCT_STICKY": "0"}`(서버 `ANTHROPIC_*`, `CLAUDE_*` 미상속, `~/.local/bin`은 `cct check`용 `claude` 경로), 타임아웃 usage 60초(curl 25초 × 2 + 여유), check 45초, 그 외 15초(초과 시 rc 124 로깅), 저장과 로깅 전 `re.sub(r"sk-ant-[A-Za-z0-9_-]{8,}", "sk-ant-***", s)` 마스킹, `/api/add`는 stdin 기록과 예외 포함 금지
 - `State`: 잠금, 임시 파일 후 `os.replace` 원자 저장(mode 600), 키 `accounts{label:{usage,usage_at,check}}`, `settings{auto_min}`, `budget{day,usage_probes,check_probes}`, `log[≤200]`
 - `Cct`, `FakeCct`: `usage(label) -> dict`(NDJSON 첫 줄 파싱, 실패 시 `state:"parse_error"`, rc와 stderr 로깅), `status()`, `doctor()`, `ls()`(정규식 `^\s*cct (\S+)(\s+\(비어있음\))?(\s+← 활성)?\s*$`), `check(label) -> rc`, `use`, `off`, `add`, `rm`, `rename`, `FakeCct`는 `dashboard/tests/fixtures/*.ndjson`과 텍스트 픽스처(목업 7계정 시나리오)를 0.3초 지연 반환
-- 실행기, 스케줄러, 리더, 예산, 정적: `ThreadPoolExecutor(max_workers=6)`, 라벨별 `Lock`, 전역 `refreshing`, 60초 내 `too_soon`, 스케줄러 `settings.auto_min`(0 비활성, 하한 15) 주기 `refresh_all`과 `next_auto_at` 노출(시작 직후 미실행, [갱신 정책](README.md#갱신-정책)), statusline 리더는 mtime과 화이트리스트 추출(10분 이상 `stale:true`), 예산은 로컬 자정 초기화(`est_tokens = usage_probes*32 + fallback 횟수 + check_probes*1`), 정적 서빙 `web/` 정규화(상위 탈출 차단, `Cache-Control: no-store`)
+- 실행기, 스케줄러, 리더, 예산, 정적: `ThreadPoolExecutor(max_workers=6)`, 라벨별 `Lock`, 전역 `refreshing`, 라벨별 마지막 프로브 시각으로 60초 `too_soon`, 스케줄러 `settings.auto_min`(0 비활성, 하한 15) 주기 `refresh_all`과 `next_auto_at` 노출(시작 직후 미실행, [갱신 정책](README.md#갱신-정책)), statusline 리더는 mtime과 화이트리스트 추출(10분 이상 `stale:true`), 예산은 로컬 자정 초기화(`est_tokens = usage_probes*32 + fallback 횟수 + check_probes*1`), 정적 서빙 `web/` 정규화(상위 탈출 차단, `Cache-Control: no-store`)
 - 테스트(`dashboard/tests/test_server.py`), 수용: `uv run --with pytest pytest dashboard/tests -q`, 전부 `--fake`(실제 `cct` 호출 테스트 금지), 항목은 NDJSON과 `status`, `doctor`, `ls` 파서, 토큰 마스킹, 쓰기 게이트 403, `too_soon` 429, `settings` 하한 400, mode 600 저장과 재시작 복원, `/api/add` stdin(`token\n`, `token\ny\n`)과 argv 미포함(`FakeCct` 인자 검사), 시작 직후 자동 프로브 미실행, statusline 화이트리스트(경로 제외), 수용 기준은 `--fake` 4.3절 스키마와 전 엔드포인트 동작, WP5 승인 전 실프로브 0회
 
 ### WP3. 프론트 `dashboard/web/index.html`
