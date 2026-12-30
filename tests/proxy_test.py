@@ -1265,14 +1265,14 @@ def test_restart_keeps_streams_and_accepts_new_requests(env, up):
         n += 1
         time.sleep(0.02)
     out = rs.stdout.read()
-    assert rs.returncode == 0 and "교대 끝" in out, out
+    assert rs.returncode == 0 and "교대 완료" in out, out
     wait_until(lambda: revived and health(m["port"])["pid"] == revived[0].pid)
     assert n > 20 and revived[0].pid != old["pid"]
     side = Path(f"{m['cfg']}.standby.log")                                    # 맥의 서비스 로그가 없는 기기
     assert "(교대용 임시)" in side.read_text() and side.stat().st_mode & 0o777 == 0o600
     wait_until(lambda: not Path(f"{m['cfg']}.standby").exists())
     err = errf.read_text()
-    assert "진행 중 1건을 기다림" in err and "끊긴 요청 0건" in err
+    assert "진행 중 1건 대기" in err and "끊긴 요청 0건" in err
 
 
 def test_restart_killed_midway_or_run_twice_cuts_nothing(env, up):
@@ -1300,7 +1300,7 @@ def test_restart_killed_midway_or_run_twice_cuts_nothing(env, up):
     rs.kill()                                                                 # 기다리던 쪽이 죽었다
     rs.wait()
     r = subprocess.run(cmd, env=env.env(), capture_output=True, text=True, timeout=10)
-    assert r.returncode == 1 and "서비스의 것이 아님" in r.stderr
+    assert r.returncode == 1 and "프록시 서비스가 아닙니다" in r.stderr
     assert m["proc"].poll() is None and t.is_alive()
     up.gate.set()
     t.join(10)
@@ -1348,9 +1348,9 @@ def test_restart_refuses_a_proxy_that_cannot_drain(env, tmp_path, capsys, monkey
     args = type("A", (), {"config": str(path)})
     killed = []
     monkeypatch.setattr(cp.os, "kill", lambda *a: killed.append(a))
-    assert cp.restart(args) == 1 and "도는 프록시가 없음" in capsys.readouterr().err
+    assert cp.restart(args) == 1 and "실행 중인 프록시가 없습니다" in capsys.readouterr().err
     monkeypatch.setattr(cp, "healthz", lambda cfg: {"ok": True, "pid": 999999, "caps": ["from"]})
-    assert cp.restart(args) == 1 and "끊긴다" in capsys.readouterr().err and killed == []
+    assert cp.restart(args) == 1 and "끊깁니다" in capsys.readouterr().err and killed == []
     for pid in (0, 1, -5, True, os.getpid(), "7", None):                      # 0 과 음수는 프로세스 묶음 전체를 뜻한다
         monkeypatch.setattr(cp, "healthz", lambda cfg, pid=pid: {"ok": True, "pid": pid, "caps": ["drain"]})
-        assert cp.restart(args) == 1 and "도는 프록시가 없음" in capsys.readouterr().err and killed == []
+        assert cp.restart(args) == 1 and "실행 중인 프록시가 없습니다" in capsys.readouterr().err and killed == []
