@@ -2418,7 +2418,7 @@ function renderDetail(){
     + '<div class="dt-filters">'+detFilters()+'</div>'
     + '<div class="legend dt-legend">'+detLegend()+'</div><div class="p-body"><div class="dt-scroll" id="dt-chart"></div></div></section>'
     + '<section class="panel"><div class="p-head"><h3>'+detWinName()+' 창 기록</h3><span class="hint">초기화마다 끊은 창, 최근 '+DET_DAYS+'일</span></div><div class="p-body">'+detWindows()+'</div></section>'
-    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+'(으)로 실행된 세션, 누르면 요청별 펼치기(대화 내용 미표시)</span>'
+    + '<section class="panel"><div class="p-head"><h3>세션</h3><span class="hint">'+esc(DET_LABEL)+' 계정으로 실행한 세션입니다. 대화 내용은 표시하지 않습니다. 누르면 요청 단위로 펼칩니다.</span>'
     + '<label class="swlabel dt-titles" title="Claude Code가 붙인 대화 요약 한 줄 표시"><input type="checkbox" data-titles'+(DET.show_titles ? ' checked' : '')+'><span>세션 제목 보기</span></label></div><div class="p-body">'+detSessions()+'</div></section>'
     + '<div class="cols dt-cols"><section class="panel"><div class="p-head"><h3>출처</h3><span class="hint">최근 '+DET_DAYS+'일, API 환산</span></div><div class="p-body">'
     + hbars(DET.origins || [], function(r){ return r.origin; }, function(r){ return originColor(r.origin); }) + '</div></section>'
