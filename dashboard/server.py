@@ -66,7 +66,7 @@ VIEW_TTL = 30           # 만들어 둔 응답의 수명(초). 자료가 그대�
 VIEWED_SEC = 180        # 이 안에 누가 본 화면만 미리 만든다
 MAX_BODY = 64 * 1024    # 요청 바디 상한
 # 수집 중에 지우거나 이름·토큰을 바꾸면 늦게 끝난 프로브가 옛 계정의 값을 그 라벨에 남긴다
-PROBING_MSG = "'%s' 를 갱신하는 중입니다 - 끝난 뒤 다시 시도하세요"
+PROBING_MSG = "'%s' 계정을 갱신하는 중입니다. 끝난 뒤 다시 시도하세요"
 PROBE_WORKERS = 10      # usage 프로브 병렬도 - 답이 없는 계정 몇이 자리를 오래 잡아도 나머지가 줄을 서지 않게
 
 # 갱신을 누르면 묻기 전에 이미 아는 값부터 본다
@@ -216,9 +216,9 @@ def valid_label(label: Any) -> bool:
 
 # 조회 실패의 원인별 문구. 할 일이 서로 달라 뭉뚱그리지 않는다(401 만 토큰 문제다).
 PROBE_FAIL_TEXT = {
-    "token_invalid": "토큰 무효(401) - 다시 발급해 교체",
-    "no_response": "사용률을 재지 못함 - 토큰이 무효인지는 확인 못 함",
-    "parse_error": "조회 출력 해석 실패 - 서버 로그 확인",
+    "token_invalid": "토큰 무효(401) - 다시 발급해 교체하세요",
+    "no_response": "사용률 조회 실패 - 토큰 무효 여부는 알 수 없습니다",
+    "parse_error": "조회 출력 해석 실패 - 서버 로그를 확인하세요",
 }
 
 
@@ -231,9 +231,9 @@ def alert_text(item: dict) -> str:
     util = item.get("util")
     pct = ("%d%%" % round(util * 100)) if isinstance(util, (int, float)) else "-"
     if item.get("status") == "rejected":
-        return "%s %s 창 차단(rejected) - 리셋까지 대기" % (label, win)
+        return "%s %s 창 차단(rejected) - 초기화까지 기다리세요" % (label, win)
     kind = "위험" if level == "crit" else "주의"
-    return "%s %s %s - %s 임계 초과" % (label, win, pct, kind)
+    return "%s %s %s - %s 임계값 초과" % (label, win, pct, kind)
 
 
 # ---------------------------------------------------------------- 파서
@@ -594,7 +594,7 @@ class DashDB:
                         self.conn.execute("ALTER TABLE proxy_requests ADD COLUMN %s %s" % (col, typ))
                 self.conn.execute("DELETE FROM meta WHERE key LIKE 'proxy_log_pos:%'")
                 if self.conn.execute("SELECT 1 FROM proxy_requests LIMIT 1").fetchone():     # 새로 만든 DB 면 할 말이 없다
-                    log.info("프록시 기록 표에 새 칸 - 로그를 처음부터 다시 읽는다")
+                    log.info("프록시 기록 표에 새 열을 추가했습니다. 프록시 기록을 처음부터 다시 읽습니다")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_rid ON proxy_requests(rid)")
             # 실패한 줄만 담는다 - proxy_errors 의 조건과 글자까지 같아야 쓰인다
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_failed ON proxy_requests(at)"
@@ -1566,7 +1566,7 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
                     else:
                         bad += 1
         except OSError as exc:
-            log.warning("프록시 기록을 읽지 못함: %s", type(exc).__name__)
+            log.warning("프록시 기록 읽기 실패: %s", type(exc).__name__)
             return 0, start
         db.session_links_put([(r[20], r[21], "proxy") for r in rows if r[20] and r[21]])
         return db.proxy_add(rows), pos
@@ -1587,7 +1587,7 @@ def proxy_ingest(db: "DashDB", path: str | Path) -> int:
     added += n
     db.meta_set(key, "%d:%d" % (st.st_ino, off))
     if bad:
-        log.warning("프록시 기록 %d줄은 형식이 달라 건너뜀", bad)
+        log.warning("프록시 기록 %d줄은 형식이 달라 건너뛰었습니다", bad)
     return added
 
 
@@ -2163,7 +2163,7 @@ class TokenScanner:
             # 다시 읽을 때 기존 행의 빈 칸(at·session·project)은 채운다(add_entries). 로그가 이미 지워진 행은
             # 빈 칸으로 남지만 지우는 것보다 낫다.
             if db.meta_get("pricing_version"):
-                log.info("단가표나 집계 형식이 바뀜 - 비용을 다시 계산하고 기록을 처음부터 다시 읽는다")
+                log.info("단가표나 집계 형식이 바뀌었습니다. 비용을 다시 계산하고 기록을 처음부터 다시 읽습니다")
             db.recost_entries()
             db.meta_set("pricing_version", pricing_version())
             self.scanned_at = None
@@ -2225,7 +2225,7 @@ class TokenScanner:
             if not self._summed or secs >= SLOW_SCAN_SEC or skipped or bad_new:
                 self._summed = True
                 log.log(logging.WARNING if skipped or bad_new else logging.INFO,
-                        "토큰 스캔: 파일 %d개 중 바뀐 %d개를 읽음(사용량 줄 %d개), 못 연 파일 %d개, 깨진 줄 %d개, %.1f초",
+                        "토큰 스캔: 전체 파일 %d개 중 바뀐 파일 %d개 읽기 완료(사용량 줄 %d개), 못 연 파일 %d개, 깨진 줄 %d개, %.1f초",
                         len(files), read, seen, skipped, bad_new, secs)
         except Exception as exc:                          # 스캐너는 죽지 않는다
             self.error = type(exc).__name__
@@ -3447,7 +3447,7 @@ class App:
             try:
                 self._proxy_tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
-                log.warning("프록시 로그 반영 실패: %s", type(exc).__name__)
+                log.warning("프록시 기록 반영 실패: %s", type(exc).__name__)
             try:
                 self.calls.tick()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
@@ -3483,7 +3483,7 @@ class App:
                 for job in self._refresh(labels)[0].values():     # 방금 재었거나 토큰이 무효인 라벨은 쏘지 않는다
                     job.result()
             except Exception as exc:                      # 스케줄러는 죽지 않는다
-                log.warning("자동갱신 실패: %s", type(exc).__name__)
+                log.warning("자동 갱신 실패: %s", type(exc).__name__)
             finally:
                 self.next_auto_at = self._compute_next(now_i())
 
@@ -4030,7 +4030,7 @@ class App:
             if label not in known:
                 return self._err(404, "unknown_label", "'%s' 계정이 지갑에 없습니다" % label)
             if not known[label]["has_token"]:
-                return self._err(409, "no_token", "'%s' 는 토큰이 비어 있습니다" % label)
+                return self._err(409, "no_token", "'%s' 계정은 토큰이 비어 있습니다" % label)
             targets = [label]
         if not targets:
             return self._err(409, "no_token", "프로브할 계정이 없습니다")
@@ -4064,7 +4064,7 @@ class App:
         rec = self.state.account(label)
         usage = rec.get("usage") or {}
         if usage.get("state") != "ok":
-            return self._err(409, "no_usage", "'%s' 의 usage 결과가 없습니다. 먼저 갱신하세요" % label)
+            return self._err(409, "no_usage", "'%s' 계정의 사용률 조회 결과가 없습니다. 먼저 갱신하세요" % label)
         windows = usage.get("windows") or {}
         w7 = windows.get("7d") or {}
         org, reset = usage.get("org"), w7.get("reset")
@@ -4100,7 +4100,7 @@ class App:
                 errs = [ln.strip() for ln in strip_ansi(r.err or "").splitlines() if ln.strip()]
                 if r.rc not in (2, 124) and errs:
                     # sticky 는 바뀌고 전역 전환만 실패하면 stdout 첫 줄이 성공 줄이다 - 실패 사유(stderr)를 보인다
-                    return self._err(409, "cct_failed", " · ".join(errs))
+                    return self._err(409, "cct_failed", " / ".join(errs))
                 return self._cct_err(r)
             # 전환 뒤의 상태를 함께 읽는다. 이어지는 화면의 읽기도 이 값을 받는다
             with ThreadPoolExecutor(max_workers=3, thread_name_prefix="switch") as pool:
@@ -4113,12 +4113,12 @@ class App:
             notes = lines[1:]
             for row in rows or []:
                 if row.get("label") and row["label"] != label:
-                    notes.append("서비스 %s 는 지정 계정 %s 유지 (cct svc-use)" % (row["name"], row["label"]))
+                    notes.append("%s 서비스는 지정 계정 %s 그대로 유지합니다 (cct svc-use)" % (row["name"], row["label"]))
             if isinstance(px, dict) and px.get("installed"):
-                notes.append("프록시를 거치지 않고 토큰을 이미 받아 든 도구(프록시 전에 연 셸의 gjc·claude -p 등)는"
+                notes.append("프록시를 거치지 않고 토큰을 이미 받아 든 도구(프록시 전에 연 셸의 gjc, claude -p 등)는"
                              " cct refresh 또는 재시작 뒤 바뀝니다")
             return self._ok({"label": label, "message": r.message, "lines": lines, "notes": notes,
-                             "proxy": px, "hint": "열린 터미널은 cct refresh"})
+                             "proxy": px, "hint": "열린 터미널에서 cct refresh 를 실행하세요"})
 
     def api_off(self) -> tuple[int, dict]:
         r = self.cct.off()
@@ -4200,7 +4200,7 @@ class App:
             return err
         hidden = body.get("hidden")
         if not isinstance(hidden, bool):
-            return self._err(400, "bad_request", "hidden 은 true/false 여야 합니다")
+            return self._err(400, "bad_request", "hidden 은 true 또는 false 여야 합니다")
         self.state.set_hidden(label, hidden)
         self.state.save()
         return self._ok({"label": label, "hidden": hidden})
@@ -4235,9 +4235,9 @@ class App:
             if not isinstance(labels, list) or not labels:
                 return self._err(400, "bad_request", "포함할 계정이 하나 이상 필요합니다")
             if not all(label_format_ok(l) for l in labels):
-                return self._err(400, "bad_label", "라벨은 [a-z0-9_] 형식이어야 하고 예약어일 수 없습니다")
+                return self._err(400, "bad_label", "라벨은 [a-z0-9_] 형식이어야 합니다.")
             if len(set(labels)) != len(labels):
-                return self._err(400, "bad_request", "같은 계정이 두 번 들어 있습니다")
+                return self._err(400, "bad_request", "중복된 계정이 들어 있습니다")
         data, r = self.cct.fallback_order(labels)
         self.invalidate()
         self.state.log_add(r.cmd, r.rc, r.ms)
@@ -4253,7 +4253,7 @@ class App:
         runs = body.get("runs")
         all_runs = body.get("all") is True
         if all_runs == (runs is not None):
-            return self._err(400, "bad_request", "runs 또는 all 중 하나만 주세요")
+            return self._err(400, "bad_request", "runs 또는 all 중 하나만 지정하세요")
         if not all_runs and (not isinstance(runs, list) or not runs
                              or not all(isinstance(x, str) and RUN_RE.match(x) for x in runs)):
             return self._err(400, "bad_request", "runs 는 16자리 런 ID 목록이어야 합니다")
@@ -4353,7 +4353,7 @@ class App:
             if 0 < value < FLOOR_MIN:
                 # 하한은 서버가 강제한다(클라이언트 값 불신).
                 return self._err(400, "below_floor",
-                                 "자동갱신 하한은 %d분입니다 (프로브가 사용량을 소비)" % FLOOR_MIN)
+                                 "자동 갱신 하한은 %d분입니다. 프로브가 사용량을 소비합니다" % FLOOR_MIN)
             self.state.set_auto_min(value)
             self.next_auto_at = self._compute_next(now_i())
             touched = True
@@ -4366,7 +4366,7 @@ class App:
                     return self._err(400, "bad_request", "%s 은 정수여야 합니다" % name)
             if not 1 <= warn < crit <= 99:
                 return self._err(400, "bad_threshold",
-                                 "임계는 1 <= 주의 < 위험 <= 99 여야 합니다")
+                                 "임계값은 1 <= 주의 < 위험 <= 99 여야 합니다")
             self.state.set_setting("alert_warn", warn)
             self.state.set_setting("alert_crit", crit)
             touched = True
@@ -4385,13 +4385,13 @@ class App:
         if "show_titles" in body:
             v = body.get("show_titles")
             if not isinstance(v, bool):
-                return self._err(400, "bad_request", "show_titles 는 true/false 여야 합니다")
+                return self._err(400, "bad_request", "show_titles 는 true 또는 false 여야 합니다")
             self.state.set_setting("show_titles", v)
             touched = True
         if "notify" in body:
             notify = body.get("notify")
             if notify not in NOTIFY_LEVELS:
-                return self._err(400, "bad_request", "notify 는 off/crit/warn 중 하나입니다")
+                return self._err(400, "bad_request", "notify 는 off, crit, warn 중 하나여야 합니다")
             self.state.set_setting("notify", notify)
             touched = True
         if not touched:
@@ -4576,7 +4576,7 @@ class App:
             try:
                 body = read() if ready else None
             except Exception as exc:          # 하나가 죽어도 페이지는 열린다. 화면이 따로 물어 이유를 받는다
-                log.warning("첫 화면 자료를 못 실음(%s): %s", url.split("?")[0], type(exc).__name__)
+                log.warning("첫 화면 자료 불러오기 실패(%s): %s", url.split("?")[0], type(exc).__name__)
                 return
             if isinstance(body, pb.Body):
                 out[url] = body
@@ -5286,7 +5286,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if length > MAX_BODY:
             self.close_connection = True                 # 본문을 읽지 않고 거부 - 남은 바이트가 다음 요청이 되지 않게
-            self._error(413, "too_large", "요청 바디가 너무 큽니다")
+            self._error(413, "too_large", "요청 본문이 너무 큽니다")
             return None
         if length <= 0:
             return {}
@@ -5309,7 +5309,7 @@ class Handler(BaseHTTPRequestHandler):
         base = self.app.web_dir
         if not base.is_dir():
             self._error(404, "web_missing",
-                        "web 디렉터리가 아직 없습니다 (WP3 프론트 미배치): %s" % base)
+                        "web 폴더가 없습니다: %s" % base)
             return
         target, why = resolve_static(base, path)
         if why == "forbidden":
@@ -5365,7 +5365,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = reads[path]()
             except Exception as exc:                     # 한 읽기가 죽어도 화면은 이유를 받고 나머지를 그린다
-                log.exception("읽기 예외: %s", type(exc).__name__)
+                log.exception("읽기 실패: %s", type(exc).__name__)
                 result = App._err(500, "internal", "서버 내부 오류: %s" % type(exc).__name__)
             self._reply(path, result)
             return
@@ -5451,7 +5451,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         except Exception as exc:
             # 예외 문자열에 요청 바디가 섞이지 않도록 종류만 남긴다.
-            log.exception("핸들러 예외: %s", type(exc).__name__)
+            log.exception("핸들러 오류: %s", type(exc).__name__)
             self._error(500, "internal", "서버 내부 오류: %s" % type(exc).__name__)
             return
         finally:

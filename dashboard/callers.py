@@ -90,7 +90,7 @@ class Callers:
         except Exception as exc:                   # 남의 파일이라 무엇이 들어 있을지 모른다
             if not self._closed:
                 self.ok, self._behind = False, True
-                log.warning("부른 세션을 찾지 못함: %s", type(exc).__name__)
+                log.warning("부른 세션 찾기 실패: %s", type(exc).__name__)
         self._at = time.monotonic()
 
     def of(self, conv: str) -> tuple[str, str] | None:
@@ -106,7 +106,7 @@ class Callers:
             except OSError:
                 lost += 1
         if lost and self.ok:
-            log.warning("부른 세션을 찾을 기록 %d개를 열지 못함", lost)
+            log.warning("부른 세션을 찾을 기록 %d개를 열지 못했습니다", lost)
         self.ok = not lost
         self.link()
 
@@ -210,7 +210,7 @@ class Callers:
             try:
                 extra = json.loads(self.words.read_text(encoding="utf-8"))
             except (ValueError, RecursionError):   # 고치는 중일 수 있다. 빈 표로 여기면 지난 추정이 지워진다
-                raise OSError("명령 이름 표의 형식이 어긋남") from None
+                raise OSError("명령 이름 표의 형식이 올바르지 않습니다") from None
         rx, plain = {}, set(WORDS)
         for tool, base in WORDS.items():
             more = extra.get(tool) if isinstance(extra, dict) else None

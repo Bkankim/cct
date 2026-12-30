@@ -123,10 +123,10 @@ const CASES = {
     const toggle = async () => { on['detail:click']({target: {closest: s => s === '[data-wk-more]' ? {} : null}}); await flush(); };
     ctx.location.hash = '#/work'; put(few, page(10, 15)); put(all, page(20, 20)); await boot(); await toggle(); const opened = look();
     put(few, page(30, 15)); await toggle(); const folded = look();
-    hold.add(all); dead.add(all); await toggle(); const waiting = [look()[0], html().includes('접기')]; await free(all); const failed = look(), said = html().includes('새 값을 받지 못했습니다');
+    hold.add(all); dead.add(all); await toggle(); const waiting = [look()[0], html().includes('접기')]; await free(all); const failed = look(), said = html().includes('새 값을 불러오지 못했습니다');
     dead.delete(all); put(all, page(40, 20)); clock += 1e3; await toggle(); const again = look();
     dead.add(few); hold.add(few); clock += 60e3; ctx.location.hash = ''; on['win:hashchange'](); ctx.location.hash = '#/work'; on['win:hashchange'](); await flush();       // 돌아와도 본 것보다 옛 값은 없다
-    const back = look(), asking = /1분 전<\/b> 값 · 확인 중/.test(html());
+    const back = look(), asking = /1분 전<\/b> 값 - 불러오는 중/.test(html());
     await free(few); return {opened, folded, waiting, failed, said, again, back, dated: [asking, /dt-meta bad">[^<]* 값</.test(html())]};
   },
   async pushed(){                        // 누른 갱신의 결과는 서버가 밀어 준 답으로 바로 보인다 - 다시 묻지 않는다
@@ -201,7 +201,7 @@ const CASES = {
     put(USE, {error: {code: 'cct_failed', message: '프록시'}}, {status: 502}); put(ST, stateOf('b')); await switchTo('b');   // 바뀌고 나서 난 오류
     const partly = [look(), card('b').includes('활성 계정은 바뀌었지만'), cards().includes('그대로입니다')];
     dead.add(ST); await switchTo('c'); const unsure = card('c').includes('확인하지 못했습니다'); dead.clear();
-    return {partly, unsure, after, note: text.includes('전환 실패') && text.includes('잠금 &lt;사용 중&gt;'), toast: toasts.some(t => /전환 실패/.test(t)), next};
+    return {partly, unsure, after, note: text.includes('전환에 실패해') && text.includes('잠금 &lt;사용 중&gt;'), toast: toasts.some(t => /전환 실패/.test(t)), next};
   },
   async answer_lost(){                   // 전환은 됐는데 답이 끊기고, 확인한 뒤 또 끊겨도 확인한 상태를 보인다
     await boot(); dead.add(USE); put(ST, stateOf('b'), {last: true}); await switchTo('b');
@@ -210,7 +210,7 @@ const CASES = {
   async list_unread(){                   // 전환은 됐는데 목록을 못 읽었으면 '계정이 없다'고 하지 않고 바로 다시 읽는다
     await boot(); hold.add(ST); put(USE, {ok: true, state: Object.assign(stateOf('b'), {accounts: [], degraded: ['계정 목록']}), notes: [], message: 'ok'});
     put(ST, stateOf('b')); await switchTo('b'); const gap = cards(); await free(ST);
-    return {said: gap.includes('계정 목록을 읽지 못했습니다'), wrong: gap.includes('등록된 계정이 없습니다'), after: look()};
+    return {said: gap.includes('계정 목록 읽기 실패'), wrong: gap.includes('등록된 계정이 없습니다'), after: look()};
   },
   async queued(){                        // 다른 작업이 도는 중에 누른 전환은 버리지 않고 이어서 한다
     await boot(); put('/api/check', {ok: true, state: stateOf('a')}); hold.add('/api/check');
@@ -271,14 +271,14 @@ const CASES = {
     const p = '/api/account?label=b&days=7&top=10'; put(p, detail(11)); await boot(); ctx.location.hash = '#/account/b'; on['win:hashchange'](); await flush();
     const n = count('GET', p); clock += 3 * 3600e3; hold.add(p); put(p, detail(22)); on['doc:visibilitychange']({}); await flush();
     const at_once = String(element('detail').innerHTML); await free(p);
-    return {asked: count('GET', p) - n, marked: /3시간 전<\/b> 값 · 확인 중/.test(at_once), then: /요청 22/.test(String(element('detail').innerHTML))};
+    return {asked: count('GET', p) - n, marked: /3시간 전<\/b> 값 - 불러오는 중/.test(at_once), then: /요청 22/.test(String(element('detail').innerHTML))};
   },
   async rest_failed(){                   // 나머지 세션을 못 받으면 보이던 줄과 그 시각으로 돌아간다
     const p = '/api/account?label=b&days=7'; put(p + '&top=10', detail(11, {sessions_total: 30})); dead.add(p);
     await boot(); ctx.location.hash = '#/account/b'; on['win:hashchange'](); await flush();
     const more = async () => { on['detail:click']({target: {closest: s => s === '[data-more]' ? {getAttribute: () => 'ses'} : null}}); await flush(); return String(element('detail').innerHTML); };
     const html = await more(), n = count('GET', p); await more();
-    return {asked: n, again: count('GET', p), waiting: /받는 중/.test(html), marked: /값 · 다시 확인하지 못했습니다/.test(html), toast: toasts.some(t => /상세 불러오기 실패/.test(t))};
+    return {asked: n, again: count('GET', p), waiting: /불러오는 중/.test(html), marked: /값 - 다시 확인하지 못했습니다/.test(html), toast: toasts.some(t => /상세 불러오기 실패/.test(t))};
   },
   async hidden(){                        // 안 보이는 탭은 묻지 않고, 돌아오면 바로 묻는다
     await boot(); doc.hidden = true; const n = reqs.length; for(const e of [10e3, 30e3, 300e3, 600e3]) await poll(e);
@@ -292,8 +292,8 @@ const CASES = {
     const pre = reqs.filter(r => r.path === p);
     clock += 60e3; hold.add(p); put(p, detail(22)); ctx.location.hash = '#/account/b'; on['win:hashchange'](); await flush();
     const at_once = String(element('detail').innerHTML); await free(p); const then = String(element('detail').innerHTML);
-    return {pre: pre.length, low: pre.every(r => r.low), at_once: /요청 11/.test(at_once), marked: /1분 전<\/b> 값 · 확인 중/.test(at_once),
-            then: /요청 22/.test(then), cleared: !/확인 중/.test(then)};
+    return {pre: pre.length, low: pre.every(r => r.low), at_once: /요청 11/.test(at_once), marked: /1분 전<\/b> 값 - 불러오는 중/.test(at_once),
+            then: /요청 22/.test(then), cleared: !/불러오는 중/.test(then)};
   },
 };
 

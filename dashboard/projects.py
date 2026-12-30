@@ -125,7 +125,7 @@ class Projects:
             try:
                 read()
             except Exception as exc:           # 남의 파일이라 무엇이 들어 있을지 모른다 - 나머지는 계속 읽는다
-                log.warning("바깥 자료 읽기 실패(%s): %s", read.__name__.removeprefix("_read_"), type(exc).__name__)
+                log.warning("외부 자료 읽기 실패(%s): %s", read.__name__.removeprefix("_read_"), type(exc).__name__)
         with self._lock:
             self._git = {k: v for k, v in self._git.items() if v}     # 못 찾은 폴더는 다시 본다
         self.reload()
@@ -152,7 +152,7 @@ class Projects:
                     else:
                         bad += 1
             self.db.request_sources_put(name, rows, ("request_sources:" + name, sig))
-            log.info("출처표 %s: %d줄 적재, %d줄 버림", name, len(rows), bad)
+            log.info("출처표 %s: %d줄 적재, %d줄 제외", name, len(rows), bad)
 
     def _read_bots(self) -> None:
         rows, now = [], int(time.time())

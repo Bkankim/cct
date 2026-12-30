@@ -812,15 +812,15 @@ def test_page_tells_unknown_from_zero(w, tmp_path):
     other = w.view(ca.UNKNOWN)
     mine = w.view()
     page, own, none = html(tmp_path, pages=[{"id": ca.UNKNOWN, "data": other}, {"id": "openai", "data": mine}, {"id": "openai-2", "data": w.view("openai-2")}])["pages"]
-    assert "단가 없음" in text(page) and "토큰 못 읽음 1건" in text(page) and "$0.00" not in text(page)
-    assert "못 읽은 줄이 1개" in text(page) and "다른 기기, 웹, 앱" in text(page) and "2026-12-29 확인" in text(page)
+    assert "단가 없음" in text(page) and "토큰 읽기 실패 1건" in text(page) and "$0.00" not in text(page)
+    assert "읽지 못한 줄이 1개" in text(page) and "다른 기기, 웹, 앱" in text(page) and "2026-12-29 확인" in text(page)
     assert "shop / otter" in own and "Fix login" in own and 'aria-pressed="true">7일' in own
-    assert "0 이 아니라 모르는 것" in text(none)
+    assert "0이 아니라 모르는 상태" in text(none)
 
 
 @needs_node
 @pytest.mark.parametrize("state,words", [("missing", "파일을 찾지 못했습니다"), ("unreadable", "읽지 못했습니다"),
-                                         ("reading", "아직 다 차지 않았습니다"), ("off", "꺼져 있습니다")])
+                                         ("reading", "아직 집계가 끝나지 않았습니다"), ("off", "꺼져 있습니다")])
 def test_page_says_why_it_has_no_numbers(w, tmp_path, state, words):
     w.calls.tick()
     data = w.view()
@@ -850,10 +850,10 @@ def test_card_line(w, tmp_path):
     two = dict(card, id="openai-2")
     odd = text(" / ".join(html(tmp_path, cards=[[lost, two], [full, card, True], [full, two, True], [None, card, True], [empty, card, True]])["cards"]))
     assert re.findall(r"7일 API 환산 (.+?) (?:갱신|/)", odd.replace("(갱신 실패)", "(실패)")) == [
-        "못 읽음", "$0.01 (실패)", "이어진 기록 없음 (실패)", "못 읽음", "기록 없음 (실패)"]
-    assert "$0.01 (못 읽은 것 있음)" in text(cards[4])
-    assert all("7일 API 환산 못 읽음" in text(c) for c in cards[5:])
-    assert "7일 API 환산 못 읽음" in text(cards[0])
+        "읽기 실패", "$0.01 (실패)", "이어진 기록 없음 (실패)", "읽기 실패", "기록 없음 (실패)"]
+    assert "$0.01 (일부 읽기 실패)" in text(cards[4])
+    assert all("7일 API 환산 읽기 실패" in text(c) for c in cards[5:])
+    assert "7일 API 환산 읽기 실패" in text(cards[0])
     assert "7일 API 환산 $0.01" in text(cards[1]) and 'href="#/provider/openai"' in cards[1]
     assert "이어진 기록 없음" in text(cards[2])
     assert "API 환산" not in cards[3]
